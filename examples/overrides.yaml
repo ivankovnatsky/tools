@@ -8,9 +8,13 @@
 # `config.yaml` lexicographically: `config.yaml` loads first, then
 # `overrides.yaml` replaces any overlapping scalar keys while leaving
 # untouched keys alone.
+#
+# Only keys the reconcilers actually read are shown (see the `paths`
+# comment block in config.yaml for the full list).
 
 paths:
-  bun: /Volumes/External/Data/bun
-  npm: /Volumes/External/Data/npm
-  uv: /Volumes/External/Data/uv/tools
-  gitRepos: /Volumes/External/Data/Sources
+  bun: /Volumes/External/Data/bun/bin
+  bunBin: /Volumes/External/Data/bun/bin
+  npmBin: /Volumes/External/Data/npm/bin
+  uvBin: /Volumes/External/Data/uv/bin
+  uvToolDir: /Volumes/External/Data/uv/tools
