@@ -10,12 +10,11 @@ tools that ship with the OS and live at stable, hand-writable paths.
 Tier-2 tool managers (`bun`, `uv`, `nodejs`, `python`) still come
 through the config dict for now.
 
-The long-term direction is "tools drops nix" — Linux is treated as a
-generic Unix distribution (Debian, Arch, Fedora, ...) using
-`/usr/bin/<tool>`. NixOS is recognised as a Linux variant with its
-own stable system-profile paths (`/run/current-system/sw/bin/<tool>`)
-so existing NixOS hosts (e.g. `desktop`) keep working while the migration
-proceeds slowly. NixOS detection uses the `/etc/NIXOS` marker file.
+Linux is treated as a generic distribution (Arch, Debian, Fedora, ...)
+using `/usr/bin/<tool>`; all of them merge /bin and /sbin into /usr, and
+Arch also links /usr/sbin to /usr/bin, so the `/usr/sbin` paths below
+resolve on every one. NixOS is recognised by its `/etc/NIXOS` marker and
+uses its system-profile paths (`/run/current-system/sw/bin/<tool>`).
 """
 
 import os
@@ -43,10 +42,18 @@ _LINUX = {
     "curl": "/usr/bin/curl",
     "bash": "/bin/bash",
     "perl": "/usr/bin/perl",
+    "systemctl": "/usr/bin/systemctl",
+    "loginctl": "/usr/bin/loginctl",
+    "udevadm": "/usr/bin/udevadm",
+    "pacman": "/usr/bin/pacman",
+    "useradd": "/usr/sbin/useradd",
+    "usermod": "/usr/sbin/usermod",
+    "userdel": "/usr/sbin/userdel",
+    "groupadd": "/usr/sbin/groupadd",
 }
 
 # NixOS variant of Linux: stable system-profile paths, no per-build
-# hash baked in. Resolved when /etc/NIXOS is present.
+# hash baked in. Only what desktop uses today; dropped when it leaves NixOS.
 _NIXOS = {
     "git": "/run/current-system/sw/bin/git",
     "curl": "/run/current-system/sw/bin/curl",
@@ -55,12 +62,20 @@ _NIXOS = {
 }
 
 
-def _table():
+def system_kind() -> str:
+    """The path table in use: darwin, nixos, or linux (any other Linux, Arch included)."""
     if sys.platform == "darwin":
-        return _DARWIN
+        return "darwin"
     if os.path.exists("/etc/NIXOS"):
-        return _NIXOS
-    return _LINUX
+        return "nixos"
+    return "linux"
+
+
+_TABLES = {"darwin": _DARWIN, "nixos": _NIXOS, "linux": _LINUX}
+
+
+def _table():
+    return _TABLES[system_kind()]
 
 
 def system_path(name: str) -> str | None:
@@ -77,7 +92,7 @@ def system_bin(name: str) -> str:
     table = _table()
     if name not in table:
         raise KeyError(
-            f"system_paths: no entry for {name!r} on {sys.platform} (known: {sorted(table)})"
+            f"system_paths: no entry for {name!r} on {system_kind()} (known: {sorted(table)})"
         )
     path = table[name]
     if not os.path.exists(path):

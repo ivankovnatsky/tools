@@ -467,7 +467,7 @@ class TrashError(OSError):
 
 
 def trash_argv(path: str) -> List[str]:
-    """Command that moves ``path`` to the invoking user's Trash.
+    """Command that moves ``path`` to the Trash (root's own on Linux, see trash_env).
 
     macOS: ``/usr/bin/trash`` (macOS 15+). Linux: ``gio trash``, else
     ``trash-put``. The path is made absolute, so it is never read as an option.
@@ -483,7 +483,27 @@ def trash_argv(path: str) -> List[str]:
     trash_put = shutil.which("trash-put")
     if trash_put:
         return [trash_put, path]
-    raise TrashError(errno.ENOENT, "no trash tool found (need gio or trash-put on PATH)", path)
+    raise TrashError(
+        errno.ENOENT,
+        "no trash tool found (need gio from glib2 or trash-put from trash-cli on PATH)",
+        path,
+    )
+
+
+def trash_env(euid: Optional[int] = None, environ=None, getpwuid=pwd.getpwuid):
+    """Environment for the Linux trash tool; None means inherit.
+
+    gio and trash-put pick the home Trash from $XDG_DATA_HOME or $HOME, and under
+    sudo $HOME is the invoking user's, so root gets its own home and no
+    XDG_DATA_HOME: root never writes in the user's home.
+    """
+    euid = os.geteuid() if euid is None else euid
+    if sys.platform == "darwin" or euid != 0:
+        return None
+    env = dict(os.environ if environ is None else environ)
+    env.pop("XDG_DATA_HOME", None)
+    env["HOME"] = getpwuid(0).pw_dir
+    return env
 
 
 def trash(path: str) -> bool:
@@ -493,7 +513,7 @@ def trash(path: str) -> bool:
         return False
     argv = trash_argv(path)
     try:
-        result = subprocess.run(argv, capture_output=True, text=True)
+        result = subprocess.run(argv, capture_output=True, text=True, env=trash_env())
     except OSError as e:
         raise TrashError(e.errno, f"cannot run {argv[0]}: {e.strerror}", path) from None
     if result.returncode != 0:

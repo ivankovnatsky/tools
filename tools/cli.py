@@ -9,6 +9,7 @@ import click
 from tools import privilege, selection
 from tools.config import (
     ConfigError,
+    check_platform_sections,
     deep_merge,
     load_config,
     load_config_dir,
@@ -125,6 +126,7 @@ def _load_merged_config(config_paths: list[str], sources: list | None = None) ->
             sys.exit(1)
         config = deep_merge(config, loaded)
     try:
+        check_platform_sections(config)
         return resolve_config(config, _resolve_config_dir(config_paths), sources=sources)
     except ConfigError as exc:
         log(f"Config error: {exc}", Color.RED)

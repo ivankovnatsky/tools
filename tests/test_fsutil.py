@@ -4,6 +4,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import trash_fake
@@ -175,6 +176,39 @@ class TrashArgvTest(unittest.TestCase):
             with self.assertRaises(fsutil.TrashError) as cm:
                 fsutil.trash_argv("/x")
         self.assertIn("no trash tool", str(cm.exception))
+
+
+class TrashEnvTest(unittest.TestCase):
+    def _env(self, platform, euid):
+        environ = {"HOME": "/home/jane", "XDG_DATA_HOME": "/home/jane/.data", "PATH": "/usr/bin"}
+        root = SimpleNamespace(pw_dir="/root")
+        with mock.patch.object(fsutil.sys, "platform", platform):
+            return fsutil.trash_env(euid, environ, getpwuid={0: root}.__getitem__)
+
+    def test_linux_root_trashes_into_its_own_home(self):
+        self.assertEqual(self._env("linux", 0), {"HOME": "/root", "PATH": "/usr/bin"})
+
+    def test_user_and_macos_inherit(self):
+        self.assertIsNone(self._env("linux", 1000))
+        self.assertIsNone(self._env("darwin", 0))
+
+    def test_trash_runs_the_tool_with_it(self):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            mock.patch.object(fsutil, "trash_env", return_value={"HOME": "/root"}),
+            mock.patch.object(fsutil, "trash_argv", return_value=["fake-trash"]),
+            mock.patch.object(fsutil.subprocess, "run") as run,
+        ):
+            path = os.path.join(d, "f")
+            open(path, "w").close()
+
+            def fake_run(*args, **kwargs):
+                os.rename(path, path + ".trashed")
+                return SimpleNamespace(returncode=0)
+
+            run.side_effect = fake_run
+            self.assertTrue(fsutil.trash(path))
+        self.assertEqual(run.call_args.kwargs["env"], {"HOME": "/root"})
 
 
 class TrashTest(unittest.TestCase):

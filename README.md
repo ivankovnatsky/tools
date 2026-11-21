@@ -205,6 +205,8 @@ section does: a later `files:` entry wins on the same target, and a `brews`
 
 Each file may only use known top-level keys (every section, plus `stateFile`,
 `paths`, `vars`, `include`); anything else fails the load, naming the file.
+The macOS-only sections (`brew`, `settingsctl`, `launchd`, `defaults`, `dock`,
+`nixDarwin`) fail the load on any other OS.
 
 A section, or a key in it listing what it manages (`uv.packages`,
 `launchd.agents`, `brew.casks`, `dock.apps`, ...), left with nothing under it
@@ -1283,10 +1285,12 @@ delete repos with uncommitted, unpushed, stashed, or local-ref-only work.
 Files and directories tools removes from disk go to the Trash, never straight
 to deletion: `files`, `sops`, `templates`, `fetch`, `env`, `skills` copies,
 `gitRepos` checkouts, `go` binaries, launchd plists and a `users` home with
-`deleteHome`. macOS uses `/usr/bin/trash` (macOS 15+); Linux uses `gio trash`,
-else `trash-put`. With no trash tool the removal fails and the entry stays
+`deleteHome`. macOS uses `/usr/bin/trash` (macOS 15+); Linux uses `gio trash`
+(glib2), else `trash-put` (trash-cli). With no trash tool the removal fails and the entry stays
 tracked for the next deploy. Under `sudo tools deploy`, removals made as root
-(daemon plists, user homes) go to root's Trash (`/var/root/.Trash`). Removed
+(daemon plists, user homes) go to root's Trash (`/var/root/.Trash`); on Linux
+to root's XDG Trash (`/root/.local/share/Trash`, or `.Trash-0` at the top of
+another mount, per the freedesktop.org Trash spec). Removed
 symlinks (`links`, skill links) and empty directories tools created are
 unlinked directly, as they hold no data. Package managers' own uninstalls
 (`brew`, `npm`, `uv`, `bun`, `pi`, `cargo`, `flatpak`, `ollama rm`) and a

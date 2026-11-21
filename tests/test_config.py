@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from tools import cli
 from tools import config as config_mod
 from tools.config import (
     SECTIONS,
@@ -283,6 +284,34 @@ class IncludeTest(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 load_config(os.path.join(d, "a.json"))
+
+
+class PlatformSectionsTest(unittest.TestCase):
+    def test_macos_sections_are_refused_on_linux(self):
+        config = {"npm": {}, "brew": None, "launchd": {}, "users": {}}
+        with self.assertRaises(ConfigError) as cm:
+            config_mod.check_platform_sections(config, "linux")
+        msg = str(cm.exception)
+        self.assertIn("'brew', 'launchd'", msg)
+        self.assertNotIn("users", msg)
+        self.assertIn("linux", msg)
+
+    def test_macos_accepts_them_and_linux_accepts_the_rest(self):
+        config_mod.check_platform_sections({s: {} for s in SECTIONS}, "darwin")
+        rest = {s: {} for s in SECTIONS if s not in config_mod.DARWIN_SECTIONS}
+        config_mod.check_platform_sections(rest, "linux")
+
+    def test_cli_load_exits_on_them(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.yaml")
+            _write(path, "dock: {}\n")
+            with (
+                mock.patch.object(config_mod.sys, "platform", "linux"),
+                mock.patch.object(cli, "log") as log,
+            ):
+                with self.assertRaises(SystemExit):
+                    cli._load_merged_config([path])
+        self.assertIn("'dock'", log.call_args.args[0])
 
 
 class TopLevelKeysTest(unittest.TestCase):

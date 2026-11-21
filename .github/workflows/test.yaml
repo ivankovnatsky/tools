@@ -22,6 +22,28 @@ jobs:
       - uses: cachix/install-nix-action@v31
       - run: nix flake check
 
+  arch:
+    # Arch's own python, git and /usr/bin layout instead of the Nix sandbox.
+    runs-on: ubuntu-26.04
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install dependencies
+        # The image ships without pacman keys (archlinux-docker README).
+        run: |
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm --needed git python python-click python-yaml
+      - uses: actions/checkout@v7
+      - name: Run unit tests
+        # As root every permission check passes and tools refuses to run.
+        run: |
+          useradd --create-home ci
+          chown -R ci "$GITHUB_WORKSPACE"
+          runuser -u ci -- python -m unittest discover -s tests -v
+
   lint:
     # ruff's result depends on neither the OS nor the interpreter version,
     # so one job is enough.

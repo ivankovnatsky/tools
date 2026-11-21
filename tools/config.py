@@ -1,6 +1,7 @@
 import json
 import os
 import socket
+import sys
 from typing import Any, Dict, List, Optional
 
 SUPPORTED_SUFFIXES = (".json", ".yaml", ".yml", ".toml")
@@ -40,6 +41,9 @@ SECTIONS = (
 SETTINGS_KEYS = ("stateFile", "paths", "vars", "include")
 TOP_LEVEL_KEYS = frozenset(SECTIONS + SETTINGS_KEYS)
 _RENAMED_KEYS = {"services": "mgmt"}
+
+# Sections with no Linux implementation; a Linux config naming one is an error.
+DARWIN_SECTIONS = ("brew", "settingsctl", "launchd", "defaults", "dock", "nixDarwin")
 
 
 _PACKAGE_SECTIONS = ("bun", "npm", "uv", "go", "cargo", "pi")
@@ -245,6 +249,19 @@ def _unique_key_loader():
 
     _UNIQUE_KEY_LOADER = UniqueKeyLoader
     return UniqueKeyLoader
+
+
+def check_platform_sections(config: Dict[str, Any], platform: Optional[str] = None) -> None:
+    """Reject macOS-only sections in a config deployed anywhere else."""
+    platform = sys.platform if platform is None else platform
+    if platform == "darwin":
+        return
+    found = [s for s in DARWIN_SECTIONS if s in config]
+    if found:
+        raise ConfigError(
+            f"macOS-only section(s) {', '.join(repr(s) for s in found)} on {platform}; "
+            "drop them from this host's config"
+        )
 
 
 def _load_raw(path: str) -> Dict[str, Any]:
