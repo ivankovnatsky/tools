@@ -1,11 +1,67 @@
 """Declarative sync operations: devices, folders, local device name, and cmd_sync."""
 
+import os
 import sys
 import json
 import logging
 import traceback
 
+import bcrypt
+
 from utils import hash_password, get_client
+
+
+# `declarative --dry-run` exits with this when it would change something, 0 when not.
+PENDING_EXIT = 10
+CHANGES = []
+
+
+def _change(message):
+    CHANGES.append(message)
+    logging.info(message)
+
+
+def _read(path):
+    with open(os.path.expanduser(path)) as f:
+        return f.read().strip()
+
+
+def resolve_config(config):
+    """Expand file-based keys into the inline shape the sync functions use.
+
+    gui.usernameFile/passwordFile become username/password. With
+    deviceDefinitionsFile (a JSON {name: deviceID} registry), `devices` is a
+    list of names: it and every name in a folder's devices are looked up there,
+    and an unknown name is an error before any write.
+    """
+    config = dict(config)
+    gui = config.get("gui")
+    if gui:
+        gui = dict(gui)
+        for key in ("username", "password"):
+            path = gui.pop(f"{key}File", None)
+            if path:
+                gui[key] = _read(path)
+        config["gui"] = gui
+    registry_file = config.pop("deviceDefinitionsFile", None)
+    if registry_file:
+        with open(os.path.expanduser(registry_file)) as f:
+            registry = json.load(f)
+        names = list(config.get("devices") or [])
+        for folder in (config.get("folders") or {}).values():
+            names += folder.get("devices") or []
+        unknown = sorted({n for n in names if n not in registry})
+        if unknown:
+            raise ValueError(f"devices not in {registry_file}: {', '.join(unknown)}")
+        resolved = {n: registry[n] for n in dict.fromkeys(names)}
+        # Without a `devices` list, existing peers are left alone; the registry
+        # only resolves folder device names.
+        config["devices" if "devices" in config else "deviceNames"] = resolved
+    return config
+
+
+def _local_device_id(client):
+    return (client.get_system_status() or {}).get("myID")
 
 
 def sync_devices(client, devices_config, dry_run=False):
@@ -31,9 +87,7 @@ def sync_devices(client, devices_config, dry_run=False):
         if device_id in current_devices:
             current_name = current_devices[device_id].get("name", "")
             if current_name != device_name:
-                logging.info(
-                    f"    UPDATE: {current_name} -> {device_name} ({device_id[:7]}...)"
-                )
+                _change(f"    UPDATE: {current_name} -> {device_name} ({device_id[:7]}...)")
                 if not dry_run:
                     client.update_device(device_id, {"name": device_name})
                     logging.info("      ✓ Device name updated")
@@ -44,18 +98,19 @@ def sync_devices(client, devices_config, dry_run=False):
                     f"    OK: {device_name} ({device_id[:7]}...) already configured"
                 )
         else:
-            logging.info(f"    ADD: {device_name} ({device_id[:7]}...)")
+            _change(f"    ADD: {device_name} ({device_id[:7]}...)")
             if not dry_run:
                 client.add_device(device_id, device_name)
                 logging.info("      ✓ Device added")
             else:
                 logging.info("      [DRY-RUN] Would add device")
 
-    # Remove devices that are in Syncthing but not in config
+    # Remove devices that are in Syncthing but not in config; never this node.
+    local_id = _local_device_id(client)
     for device_id, device in current_devices.items():
-        if device_id not in configured_device_ids:
+        if device_id not in configured_device_ids and device_id != local_id:
             device_name = device.get("name", "Unknown")
-            logging.info(f"    REMOVE: {device_name} ({device_id[:7]}...)")
+            _change(f"    REMOVE: {device_name} ({device_id[:7]}...)")
             if not dry_run:
                 client.remove_device(device_id)
                 logging.info("      ✓ Device removed")
@@ -79,6 +134,8 @@ def sync_folders(client, folders_config, devices_config, dry_run=False):
         if f and isinstance(f, dict) and "id" in f
     }
     configured_folder_ids = set(folders_config.keys())
+    # Syncthing lists this node on every folder; leaving it out never converges.
+    local_id = _local_device_id(client)
 
     # Build device name to ID mapping for resolving device references
     device_name_to_id = {name: dev_id for name, dev_id in devices_config.items()}
@@ -111,6 +168,8 @@ def sync_folders(client, folders_config, devices_config, dry_run=False):
             new_label = folder_cfg.get("label", folder_id)
             new_path = folder_cfg["path"]
             new_devices = set(resolved_device_ids)
+            if local_id:
+                new_devices.add(local_id)
 
             # Check if anything changed
             if (
@@ -118,10 +177,18 @@ def sync_folders(client, folders_config, devices_config, dry_run=False):
                 or current_path != new_path
                 or current_devices != new_devices
             ):
-                logging.info(f"    UPDATE: {folder_id}")
+                _change(f"    UPDATE: {folder_id}")
                 if not dry_run:
-                    # Build device list for API
-                    devices_list = [{"deviceID": dev_id} for dev_id in new_devices]
+                    # Keep existing entries (encryptionPassword, introducedBy).
+                    existing = {
+                        d.get("deviceID"): d
+                        for d in current_folder.get("devices", [])
+                        if d and isinstance(d, dict)
+                    }
+                    devices_list = [
+                        existing.get(dev_id, {"deviceID": dev_id})
+                        for dev_id in sorted(new_devices)
+                    ]
                     update_data = {
                         "label": new_label,
                         "path": new_path,
@@ -134,7 +201,7 @@ def sync_folders(client, folders_config, devices_config, dry_run=False):
             else:
                 logging.info(f"    OK: {folder_id} already configured")
         else:
-            logging.info(f"    ADD: {folder_id}")
+            _change(f"    ADD: {folder_id}")
             if not dry_run:
                 # Build device list for API
                 devices_list = [{"deviceID": dev_id} for dev_id in resolved_device_ids]
@@ -149,15 +216,17 @@ def sync_folders(client, folders_config, devices_config, dry_run=False):
             else:
                 logging.info("      [DRY-RUN] Would add folder")
 
-        # Sync per-folder ignore patterns
-        desired_ignores = folder_cfg.get("ignorePatterns", [])
-        try:
-            resp = client.get_folder_ignores(folder_id)
-            current_ignores = resp.get("ignore", []) if resp else []
-        except Exception:
+        # Sync per-folder ignore patterns; absent or null means unmanaged (keep .stignore).
+        desired_ignores = folder_cfg.get("ignorePatterns")
+        if desired_ignores is None:
+            continue
+        if dry_run and folder_id not in current_folders:
             current_ignores = []
+        else:
+            resp = client.get_folder_ignores(folder_id)
+            current_ignores = (resp or {}).get("ignore") or []
         if current_ignores != desired_ignores:
-            logging.info(f"    SET ignores: {folder_id}")
+            _change(f"    SET ignores: {folder_id}")
             if not dry_run:
                 client.set_folder_ignores(folder_id, desired_ignores)
                 logging.info("      ✓ Folder ignores updated")
@@ -170,7 +239,7 @@ def sync_folders(client, folders_config, devices_config, dry_run=False):
     for folder_id, folder in current_folders.items():
         if folder_id not in configured_folder_ids:
             folder_label = folder.get("label", folder_id)
-            logging.info(f"    REMOVE: {folder_label} ({folder_id})")
+            _change(f"    REMOVE: {folder_label} ({folder_id})")
             if not dry_run:
                 client.remove_folder(folder_id)
                 logging.info("      ✓ Folder removed")
@@ -215,9 +284,7 @@ def sync_local_device_name(client, device_name: str, dry_run=False):
         logging.info(f"    OK: Local device name already set to '{device_name}'")
         return
 
-    logging.info(
-        f"    UPDATE: '{current_name}' -> '{device_name}' ({local_device_id[:7]}...)"
-    )
+    _change(f"    UPDATE: '{current_name}' -> '{device_name}' ({local_device_id[:7]}...)")
     if not dry_run:
         client.update_device(local_device_id, {"name": device_name})
         logging.info("      ✓ Local device name updated")
@@ -225,12 +292,25 @@ def sync_local_device_name(client, device_name: str, dry_run=False):
         logging.info("      [DRY-RUN] Would update local device name")
 
 
+def _password_matches(password, remote_hash):
+    """True when the server already holds this password (plain or bcrypt hash)."""
+    if not remote_hash:
+        return False
+    if password.startswith("$2"):
+        return password == remote_hash
+    try:
+        return bcrypt.checkpw(password.encode("utf-8"), remote_hash.encode("utf-8"))
+    except ValueError:
+        return False
+
+
 def cmd_sync(base_url, api_key, config_xml, config_file, dry_run=False, restart=False):
     """Sync GUI credentials and devices from configuration file."""
+    CHANGES.clear()
     try:
         # Load configuration
         with open(config_file, "r") as f:
-            config = json.load(f)
+            config = resolve_config(json.load(f))
 
         client = get_client(
             base_url=base_url,
@@ -248,8 +328,8 @@ def cmd_sync(base_url, api_key, config_xml, config_file, dry_run=False, restart=
         # Sync GUI credentials if present
         if "gui" in config and config["gui"] is not None:
             gui_config = config["gui"]
-            username = gui_config.get("username")
-            password = gui_config.get("password")
+            username = gui_config.get("username") or None
+            password = gui_config.get("password") or None
 
             if username or password:
                 logging.info("  Updating GUI credentials...")
@@ -265,13 +345,20 @@ def cmd_sync(base_url, api_key, config_xml, config_file, dry_run=False, restart=
                         password_hash = hash_password(password)
                         logging.info("    Hashed plain text password with bcrypt")
 
-                if not dry_run:
-                    client.update_gui_config(
-                        username=username, password_hash=password_hash
-                    )
-                    logging.info("    ✓ GUI credentials updated")
+                current = client.get_gui_config() or {}
+                if username and username == current.get("user"):
+                    username = None
+                if password and _password_matches(password, current.get("password")):
+                    password_hash = None
+                if username is None and password_hash is None:
+                    logging.info("    OK: GUI credentials already configured")
                 else:
-                    logging.info("    [DRY-RUN] Would update GUI credentials")
+                    _change("    UPDATE: GUI credentials")
+                    if not dry_run:
+                        client.update_gui_config(
+                            username=username, password_hash=password_hash
+                        )
+                        logging.info("    ✓ GUI credentials updated")
 
         # Sync devices if present (fully declarative - add and remove)
         if "devices" in config:
@@ -279,17 +366,19 @@ def cmd_sync(base_url, api_key, config_xml, config_file, dry_run=False, restart=
 
         # Sync folders if present (fully declarative - add and remove)
         if "folders" in config:
-            devices_config = config.get("devices", {})
+            devices_config = config.get("devices") or config.get("deviceNames") or {}
             sync_folders(client, config["folders"], devices_config, dry_run=dry_run)
 
         if dry_run:
             logging.info("")
             logging.info("Dry-run complete - no changes made")
+            if CHANGES:
+                sys.exit(PENDING_EXIT)
         else:
             logging.info("")
             logging.info("Sync complete!")
 
-            if restart:
+            if restart and CHANGES:
                 logging.info("Restarting Syncthing...")
                 client.restart_syncthing()
                 logging.info("Restart initiated")

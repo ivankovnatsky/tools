@@ -9,7 +9,15 @@ import json
 
 import click
 
-from sync import sync_lidarr, sync_radarr, sync_sonarr, sync_prowlarr
+from sync import (
+    CHANGES,
+    PENDING_EXIT,
+    resolve_secret_files,
+    sync_lidarr,
+    sync_prowlarr,
+    sync_radarr,
+    sync_sonarr,
+)
 
 
 @click.group()
@@ -28,11 +36,12 @@ def sync(config_file, dry_run):
     """Sync *arr configuration from JSON file."""
     try:
         with open(config_file, "r") as f:
-            config = json.load(f)
+            config = resolve_secret_files(json.load(f))
     except Exception as e:
         click.echo(f"Error loading config file: {e}", err=True)
         sys.exit(1)
 
+    CHANGES.clear()
     try:
         if "lidarr" in config:
             sync_lidarr(config["lidarr"], dry_run=dry_run)
@@ -49,6 +58,8 @@ def sync(config_file, dry_run):
         if dry_run:
             click.echo("", err=True)
             click.echo("Dry-run complete - no changes made.", err=True)
+            if CHANGES:
+                sys.exit(PENDING_EXIT)
         else:
             click.echo("", err=True)
             click.echo("Sync complete!", err=True)

@@ -108,10 +108,12 @@ def delete_cmd(base_url, email, password, system_id):
 def sync_cmd(config_file, dry_run):
     """Sync systems from configuration file.
 
-    Reads credentials from sops-rendered files (beszel-email, beszel-password,
-    discord-webhook-beszel) under ~/.local/state/tools/secrets/ when it
-    exists, else ~/.config/sops-nix/secrets/. base_url is read from the
-    config JSON.
+    Credentials come from the config's email_file, password_file and
+    discord_webhook_file, else from sops-rendered files (beszel-email,
+    beszel-password, discord-webhook-beszel) under
+    ~/.local/state/tools/secrets/ when it exists, else
+    ~/.config/sops-nix/secrets/. base_url is read from the config JSON;
+    base_url_files maps NAME to a file whose contents replace @NAME@ in it.
     """
     with open(config_file) as f:
         config = json.load(f)
@@ -119,10 +121,16 @@ def sync_cmd(config_file, dry_run):
     if not base_url:
         click.echo("Error: config file missing 'base_url' field", err=True)
         sys.exit(1)
+    for name, path in (config.get("base_url_files") or {}).items():
+        base_url = base_url.replace(f"@{name}@", _require_secret(path, f"@{name}@"))
 
-    email = _require_secret(DEFAULT_EMAIL_PATH, "email")
-    password = _require_secret(DEFAULT_PASSWORD_PATH, "password")
-    discord_webhook = read_secret_file(DEFAULT_DISCORD_WEBHOOK_PATH)
+    email = _require_secret(config.get("email_file") or DEFAULT_EMAIL_PATH, "email")
+    password = _require_secret(
+        config.get("password_file") or DEFAULT_PASSWORD_PATH, "password"
+    )
+    discord_webhook = read_secret_file(
+        config.get("discord_webhook_file") or DEFAULT_DISCORD_WEBHOOK_PATH
+    )
 
     client = BeszelClient(base_url, email, password)
     cmd_sync(config_file, dry_run, discord_webhook, client)

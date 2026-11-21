@@ -1,10 +1,65 @@
 """Sync logic for *arr services (Radarr, Sonarr, Lidarr, Prowlarr)."""
 
 import copy
+import os
 
 import click
 
 from clients import ArrClient, ProwlarrClient
+
+
+SECRET_KEYS = ("apiKey", "username", "password")
+
+# `sync --dry-run` exits with this when it would change something, 0 when not.
+PENDING_EXIT = 10
+CHANGES = []
+
+
+def _change(message):
+    CHANGES.append(message)
+    click.echo(message, err=True)
+
+
+def _update(name, parts):
+    """An UPDATE row; one that only re-sends a masked secret is not a pending change.
+
+    The server returns secrets masked, so they can't be compared and are re-sent
+    with every apply.
+    """
+    message = f"  UPDATE: {name} ({', '.join(parts)})"
+    if set(parts) <= {"password", "apiKey"}:
+        click.echo(f"{message} [masked, re-sent on apply]", err=True)
+    else:
+        _change(message)
+
+
+def resolve_secret_files(value):
+    """Replace every `<key>File` (apiKey, username, password) with the file's contents."""
+    if isinstance(value, list):
+        return [resolve_secret_files(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    out = {}
+    for k, v in value.items():
+        if k in {f"{s}File" for s in SECRET_KEYS}:
+            if v:
+                with open(os.path.expanduser(v)) as f:
+                    out[k[: -len("File")]] = f.read().strip()
+        else:
+            out[k] = resolve_secret_files(v)
+    return out
+
+
+def _merge_fields(current_fields, new_fields):
+    """Set our fields on the server's list; a Servarr PUT resets any field left out."""
+    merged = [dict(f) for f in current_fields]
+    by_name = {f.get("name"): f for f in merged}
+    for field in new_fields:
+        if field["name"] in by_name:
+            by_name[field["name"]]["value"] = field["value"]
+        else:
+            merged.append(dict(field))
+    return merged
 
 
 def _build_transmission_fields(config, category_field="movieCategory"):
@@ -162,7 +217,7 @@ def _sync_host_config(client, desired_config: dict, dry_run: bool):
             update_parts.append(f"bindAddress: {current_bind} -> {desired_bind}")
 
     if needs_update:
-        click.echo(f"  UPDATE: host config ({', '.join(update_parts)})", err=True)
+        _change(f"  UPDATE: host config ({', '.join(update_parts)})")
         if not dry_run:
             # Update only the fields we want to change, preserve rest
             update_data = current_config.copy()
@@ -212,16 +267,18 @@ def _sync_downloadclients(
                         update_parts.append(field_name)
 
             if needs_update:
-                click.echo(f"  UPDATE: {name} ({', '.join(update_parts)})", err=True)
+                _update(name, update_parts)
                 if not dry_run:
                     # Build full update payload
                     update_data = current.copy()
-                    update_data["fields"] = new_fields
+                    update_data["fields"] = _merge_fields(
+                        current.get("fields", []), new_fields
+                    )
                     client.update_downloadclient(current["id"], update_data)
             else:
                 click.echo(f"  OK: {name} (no changes)", err=True)
         else:
-            click.echo(f"  CREATE: {name}", err=True)
+            _change(f"  CREATE: {name}")
             if not dry_run:
                 # Build create payload
                 create_data = {
@@ -252,7 +309,7 @@ def _sync_rootfolders(
     # Delete root folders not in desired config
     for path, current in current_folders.items():
         if path not in desired_folders_set:
-            click.echo(f"  DELETE: {path} (not in config)", err=True)
+            _change(f"  DELETE: {path} (not in config)")
             if not dry_run:
                 client.delete_rootfolder(current["id"])
 
@@ -261,7 +318,7 @@ def _sync_rootfolders(
         if desired_path in current_folders:
             click.echo(f"  OK: {desired_path} (already exists)", err=True)
         else:
-            click.echo(f"  CREATE: {desired_path}", err=True)
+            _change(f"  CREATE: {desired_path}")
             if not dry_run:
                 if extra_kwargs:
                     name = desired_path.rstrip("/").rsplit("/", 1)[-1] or desired_path
@@ -278,7 +335,7 @@ def _sync_applications(client: ProwlarrClient, desired_apps: list, dry_run: bool
     # Delete applications not in desired config
     for name, current in current_apps.items():
         if name not in desired_apps_map:
-            click.echo(f"  DELETE: {name} (not in config)", err=True)
+            _change(f"  DELETE: {name} (not in config)")
             if not dry_run:
                 client.delete_application(current["id"])
 
@@ -315,21 +372,23 @@ def _sync_applications(client: ProwlarrClient, desired_apps: list, dry_run: bool
                         update_parts.append(field_name)
 
             # Check syncLevel
-            if desired.get("syncLevel") != current.get("syncLevel"):
+            if desired.get("syncLevel", "fullSync") != current.get("syncLevel"):
                 needs_update = True
                 update_parts.append("syncLevel")
 
             if needs_update:
-                click.echo(f"  UPDATE: {name} ({', '.join(update_parts)})", err=True)
+                _update(name, update_parts)
                 if not dry_run:
                     update_data = current.copy()
                     update_data["syncLevel"] = desired.get("syncLevel", "fullSync")
-                    update_data["fields"] = new_fields
+                    update_data["fields"] = _merge_fields(
+                        current.get("fields", []), new_fields
+                    )
                     client.update_application(current["id"], update_data)
             else:
                 click.echo(f"  OK: {name} (no changes)", err=True)
         else:
-            click.echo(f"  CREATE: {name}", err=True)
+            _change(f"  CREATE: {name}")
             if not dry_run:
                 # Determine implementation based on name
                 name_lower = name.lower()
@@ -378,7 +437,7 @@ def _sync_indexers(client: ProwlarrClient, desired_indexers: list, dry_run: bool
     # Delete indexers not in desired config
     for name, current in current_indexers.items():
         if name not in desired_indexers_map:
-            click.echo(f"  DELETE: {name} (not in config)", err=True)
+            _change(f"  DELETE: {name} (not in config)")
             if not dry_run:
                 client.delete_indexer(current["id"])
 
@@ -417,7 +476,7 @@ def _sync_indexers(client: ProwlarrClient, desired_indexers: list, dry_run: bool
                 update_parts.append("password")
 
             if needs_update:
-                click.echo(f"  UPDATE: {name} ({', '.join(update_parts)})", err=True)
+                _update(name, update_parts)
                 if not dry_run:
                     update_data = current.copy()
                     update_data["enable"] = desired.get("enable", True)
@@ -455,10 +514,7 @@ def _sync_indexers(client: ProwlarrClient, desired_indexers: list, dry_run: bool
                 )
                 continue
 
-            click.echo(
-                f"  CREATE: {name} (definitionName: {desired['definitionName']})",
-                err=True,
-            )
+            _change(f"  CREATE: {name} (definitionName: {desired['definitionName']})")
             if not dry_run:
                 # Use schema to get correct implementation for this indexer
                 schema = schema_map.get(desired["definitionName"])

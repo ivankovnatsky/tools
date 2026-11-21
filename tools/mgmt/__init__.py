@@ -1,178 +1,340 @@
-"""`mgmt:` section: reconcile running services through their HTTP APIs.
+"""`mgmt:` section: run the standalone `<service>-mgmt` packages (packages/*-mgmt).
 
-Each service module exposes ``parse(raw, base_dir) -> Spec`` (validation, the
-only step that sees config-shaped data) and ``reconcile(spec, ctx)`` (API
-logic on typed specs, with I/O injected through ``Context``). This module is
-the thin adapter between the config layer and those two.
+Each service's config is translated into that package's config file (or flags),
+written to a private temp file and passed to its CLI, the way the nix-config
+`*-mgmt` modules do. Secrets stay `*File` paths: the packages read them; tools
+never does.
 """
 
-import copy
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
 from tools.log import Color, log
-from tools.mgmt import arr, beszel, forgejo, jellyfin, nextdns, syncthing
-from tools.mgmt.engine import Context
-from tools.mgmt.http import ServiceError
-from tools.mgmt.keys import KeyFileError, load_key, loose_mode
 
-# Order matters only for readability of output; services are independent.
-SERVICES = {
-    "arr": arr,
-    "beszel": beszel,
-    "forgejo": forgejo,
-    "jellyfin": jellyfin,
-    "nextdns": nextdns,
-    "syncthing": syncthing,
+INLINE_SECRET_KEYS = {"apiKey", "password", "token", "webhook", "discordWebhook"}
+_PATH_KEYS = {"configDir"}
+_PATH_MAPS = {"baseUrlFiles", "varsFiles"}
+_EXPAND_KEYS = {"workPath", "forgejoBin"}
+
+ARR_URLS = {
+    "radarr": "http://localhost:7878",
+    "sonarr": "http://localhost:8989",
+    "lidarr": "http://localhost:8686",
+    "prowlarr": "http://localhost:9696",
+}
+
+
+class MgmtError(Exception):
+    """A service's config cannot be turned into a package run."""
+
+
+# A package's `--dry-run` exits 0 when it would change nothing and this when it would.
+PENDING_EXIT = 10
+
+
+@dataclass
+class Job:
+    """One package run: `<service>-mgmt <argv> [--config-file <payload>] [--dry-run]`."""
+
+    service: str
+    label: str
+    argv: List[str]
+    payload: Optional[Dict] = None
+
+
+# -- config -> package input ------------------------------------------------
+
+
+def config_path(value: str, base_dir: Optional[str]) -> str:
+    if not value:
+        return value
+    value = os.path.expanduser(value)
+    if base_dir and not os.path.isabs(value):
+        value = os.path.join(base_dir, value)
+    return value
+
+
+def _resolve(value, base_dir: Optional[str], where: str):
+    """Copy of `value` with every path key resolved; inline secrets are an error."""
+    if isinstance(value, list):
+        return [_resolve(v, base_dir, f"{where}[{i}]") for i, v in enumerate(value)]
+    if not isinstance(value, dict):
+        return value
+    out = {}
+    for key, v in value.items():
+        if key in INLINE_SECRET_KEYS:
+            raise MgmtError(f"{where}: inline secret {key!r} is not allowed; use {key}File")
+        if isinstance(v, str) and (key.endswith("File") or key in _PATH_KEYS):
+            out[key] = config_path(v, base_dir)
+        elif isinstance(v, str) and key in _EXPAND_KEYS:
+            out[key] = os.path.expanduser(v)
+        elif key in _PATH_MAPS and isinstance(v, dict):
+            out[key] = {k: config_path(str(p), base_dir) for k, p in v.items()}
+        else:
+            out[key] = _resolve(v, base_dir, f"{where}.{key}")
+    return out
+
+
+def _check_keys(raw: Dict, allowed, where: str) -> None:
+    unknown = sorted(set(raw) - set(allowed))
+    if unknown:
+        raise MgmtError(f"{where}: unknown key(s) {', '.join(map(str, unknown))}")
+
+
+def _mapping(raw, where: str) -> Dict:
+    if not isinstance(raw, dict):
+        raise MgmtError(f"{where} must be a mapping, got {type(raw).__name__}")
+    return raw
+
+
+def _arr(raw: Dict, base_dir) -> List[Job]:
+    _check_keys(raw, ARR_URLS, "arr")
+    payload = {}
+    for app, sub in raw.items():
+        if sub is None:
+            continue
+        where = f"arr.{app}"
+        sub = _resolve(_mapping(sub, where), base_dir, where)
+        if app == "prowlarr":
+            lists = {"indexers", "applications"}
+        else:
+            lists = {"downloadClients", "rootFolders"}
+        _check_keys(sub, {"baseUrl", "apiKeyFile", "bindAddress"} | lists, where)
+        sub = {k: v for k, v in sub.items() if v is not None}
+        if "bindAddress" in sub:
+            sub["hostConfig"] = {"bindAddress": sub.pop("bindAddress")}
+        sub.setdefault("baseUrl", ARR_URLS[app])
+        payload[app] = sub
+    return [Job("arr", "arr", ["sync"], payload)]
+
+
+def _beszel(raw: Dict, base_dir) -> List[Job]:
+    raw = _resolve(raw, base_dir, "beszel")
+    _check_keys(
+        raw,
+        {"baseUrl", "baseUrlFiles", "emailFile", "passwordFile", "discordWebhookFile"}
+        | {"systems", "userSettings"},
+        "beszel",
+    )
+    if not raw.get("baseUrl") or raw.get("systems") is None:
+        raise MgmtError("beszel: baseUrl and systems are required")
+    payload = {
+        "base_url": raw["baseUrl"],
+        # beszel-mgmt compares ports as strings.
+        "systems": [{**s, "port": str(s["port"])} if "port" in s else s for s in raw["systems"]],
+    }
+    for key, out in (
+        ("baseUrlFiles", "base_url_files"),
+        ("emailFile", "email_file"),
+        ("passwordFile", "password_file"),
+        ("discordWebhookFile", "discord_webhook_file"),
+        ("userSettings", "user_settings"),
+    ):
+        if raw.get(key):
+            payload[out] = raw[key]
+    return [Job("beszel", "beszel", ["sync"], payload)]
+
+
+def _forgejo(raw: Dict, base_dir) -> List[Job]:
+    raw = _resolve(raw, base_dir, "forgejo")
+    _check_keys(
+        raw,
+        {"baseUrl", "forgejoBin", "configFile", "workPath", "tokenFile", "users", "repositories"},
+        "forgejo",
+    )
+    raw["baseUrl"] = raw.get("baseUrl") or "http://localhost:3300"
+    raw["forgejoBin"] = raw.get("forgejoBin") or "/opt/homebrew/bin/forgejo"
+    return [Job("forgejo", "forgejo", ["sync"], raw)]
+
+
+def _jellyfin(raw: Dict, base_dir) -> List[Job]:
+    raw = _resolve(raw, base_dir, "jellyfin")
+    _check_keys(raw, {"baseUrl", "apiKeyFile", "bindAddress", "libraries"}, "jellyfin")
+    payload = {"baseUrl": raw.get("baseUrl") or "http://localhost:8096"}
+    if raw.get("apiKeyFile"):
+        payload["apiKeyFile"] = raw["apiKeyFile"]
+    if raw.get("bindAddress") is not None:
+        payload["networkConfig"] = {"localNetworkAddresses": [raw["bindAddress"]]}
+    if raw.get("libraries") is not None:
+        libraries = []
+        for lib in raw["libraries"]:
+            lib = dict(lib)
+            options = {
+                k: lib.pop(k)
+                for k in ("enableRealtimeMonitor", "automaticRefreshIntervalDays")
+                if k in lib
+            }
+            libraries.append({**lib, **({"libraryOptions": options} if options else {})})
+        payload["libraries"] = libraries
+    return [Job("jellyfin", "jellyfin", ["sync"], payload)]
+
+
+def _nextdns(raw: Dict, base_dir) -> List[Job]:
+    _check_keys(raw, {"profiles"}, "nextdns")
+    jobs = []
+    for name, profile in _mapping(raw.get("profiles") or {}, "nextdns.profiles").items():
+        where = f"nextdns.profiles.{name}"
+        p = _resolve(_mapping(profile, where), base_dir, where)
+        _check_keys(p, {"profileFile", "apiKeyFile", "profileIdFile", "vars", "varsFiles"}, where)
+        if not p.get("profileFile"):
+            raise MgmtError(f"{where}.profileFile is required")
+        argv = ["update", "--name", str(name), "--profile-file", p["profileFile"]]
+        for key, flag in (("apiKeyFile", "--api-key-file"), ("profileIdFile", "--profile-id-file")):
+            if p.get(key):
+                argv += [flag, p[key]]
+        for k, v in (p.get("vars") or {}).items():
+            argv += ["--var", f"{k}={v}"]
+        for k, v in (p.get("varsFiles") or {}).items():
+            argv += ["--var-file", f"{k}={v}"]
+        jobs.append(Job("nextdns", f"nextdns {name}", argv))
+    return jobs
+
+
+def _syncthing(raw: Dict, base_dir) -> List[Job]:
+    raw = _resolve(raw, base_dir, "syncthing")
+    _check_keys(
+        raw,
+        {"baseUrl", "configDir", "localDeviceName", "gui", "devices"}
+        | {"deviceDefinitionsFile", "folders", "restart"},
+        "syncthing",
+    )
+    if not raw.get("configDir"):
+        raise MgmtError("syncthing.configDir is required (the API key is read from config.xml)")
+    argv = [
+        "declarative",
+        "--base-url",
+        raw.get("baseUrl") or "http://localhost:8384",
+        "--config-xml",
+        os.path.join(raw["configDir"], "config.xml"),
+    ]
+    if raw.get("restart"):
+        argv.append("--restart")
+    payload = {
+        k: raw[k]
+        for k in ("gui", "devices", "deviceDefinitionsFile", "folders", "localDeviceName")
+        if raw.get(k) is not None
+    }
+    return [Job("syncthing", "syncthing", argv, payload)]
+
+
+SERVICES: Dict[str, Callable[[Dict, Optional[str]], List[Job]]] = {
+    "arr": _arr,
+    "beszel": _beszel,
+    "forgejo": _forgejo,
+    "jellyfin": _jellyfin,
+    "nextdns": _nextdns,
+    "syncthing": _syncthing,
 }
 
 
 def has_work(config) -> bool:
-    """Gate: an absent or empty section means no-op and no network calls.
-
-    State is not consulted here: a dropped service only needs
-    `release_mgmt`, which makes no network calls.
-    """
+    """Gate: an absent or empty section means no-op and no network calls."""
     if not isinstance(config, dict):
         return bool(config)  # malformed: run so it is reported, not ignored
     return any(v is not None for v in config.values())
 
 
-def _released(config, state: Dict, apply: bool) -> List[Tuple[str, List[str]]]:
-    """Services in state but no longer configured: shown, their state dropped.
-
-    Remote objects are never deleted on the strength of state.
-    """
-    if config is None:
-        config = {}
+def plan(config, base_dir: Optional[str]) -> Tuple[List[Job], List[Tuple[str, str]]]:
+    """Jobs for every configured service, and (service, error) for those that can't run."""
     if not isinstance(config, dict):
-        return []  # malformed: reported by run_mgmt, nothing released
-    results = []
-    for name in sorted(state):
-        if name in SERVICES and config.get(name) is None:
-            row = f"  = {name} removed from config; remote objects are kept"
-            results.append((name, [row]))
-            if apply:
-                log(f"{name}:", Color.BLUE)
-                log(row, Color.YELLOW)
-                del state[name]
-    return results
-
-
-def release_mgmt(config, state: Dict) -> None:
-    """Deploy side of a dropped section: forget its state, touch nothing remote."""
-    _released(config, state.get("mgmt", {}), apply=True)
-
-
-def released_rows(config, state: Dict) -> List[Tuple[str, List[str]]]:
-    rows = _released(config, copy.deepcopy(state.get("mgmt", {})), apply=False)
-    return [(name, [f"  {row}" for row in r]) for name, r in rows]
-
-
-def run_mgmt(
-    config: Dict,
-    state: Dict,
-    *,
-    apply: bool,
-    base_dir: Optional[str] = None,
-    context_factory: Optional[Callable[..., Context]] = None,
-    fingerprint_key: Optional[bytes] = None,
-    secrets_dir: Optional[str] = None,
-    secrets_dir_error: Optional[str] = None,
-) -> Tuple[List[Tuple[str, List[str]]], bool]:
-    """Plan (apply=False) or apply every configured service.
-
-    Returns per-service change rows and overall success. One service failing
-    (unreachable, auth, bad spec) never stops the others. ``secrets_dir`` is
-    the sops section's ``secretsDir``; None, with ``secrets_dir_error`` saying
-    why, when that section is invalid or has no secrets.
-    """
-    make = context_factory or Context
-    results: List[Tuple[str, List[str]]] = []
-    ok = True
-    if not isinstance(config, dict):
-        return [("mgmt", ["  ! mgmt must be a mapping"])], False
-    for name in config:
-        if name not in SERVICES and config[name] is not None:
-            results.append((name, [f"  ! unknown service {name!r}"]))
-            if apply:
-                log(f"mgmt: unknown service {name!r}", Color.RED)
-            ok = False
-    for name, module in SERVICES.items():
-        if config.get(name) is None:  # absent: unmanaged (null is held earlier)
+        return [], [("mgmt", "mgmt must be a mapping")]
+    jobs: List[Job] = []
+    errors: List[Tuple[str, str]] = []
+    for name, raw in config.items():
+        if raw is None:
+            continue  # null (children commented out) is unmanaged
+        if name not in SERVICES:
+            errors.append((str(name), f"unknown service {name!r}"))
             continue
-        section_state = state.setdefault(name, {})
-        ctx = make(name, apply=apply, state=section_state, fingerprint_key=fingerprint_key)
         try:
-            if module is nextdns:
-                spec = module.parse(config[name], base_dir, secrets_dir, secrets_dir_error)
-            else:
-                spec = module.parse(config[name], base_dir)
-            module.reconcile(spec, ctx)
-        except ServiceError as e:
-            ctx.fail(str(e))
-        except Exception as e:  # noqa: BLE001 - one service's bug must not stop the others
-            ctx.fail(f"unexpected {type(e).__name__}: {e}")
-        if ctx.changes:
-            results.append((name, ctx.changes))
-        ok &= ctx.ok
-    results += _released(config, state, apply)
-    return results, ok
+            jobs += SERVICES[name](_mapping(raw, name), base_dir)
+        except (MgmtError, KeyError, TypeError, AttributeError) as e:
+            errors.append((name, str(e) if isinstance(e, MgmtError) else f"bad config: {e!r}"))
+    return jobs, errors
 
 
-def diff_mgmt(
-    config: Dict,
-    config_dir: str,
-    state: Dict,
-    key_file: Optional[str] = None,
-    secrets_dir: Optional[str] = None,
-    secrets_dir_error: Optional[str] = None,
-) -> List[Tuple[str, List[str]]]:
-    scratch = copy.deepcopy(state.get("mgmt", {}))
-    # diff never creates the key: without one every masked secret reads as changed.
+# -- running ------------------------------------------------------------------
+
+
+def binary(service: str) -> Optional[str]:
+    """`<service>-mgmt` on PATH, else next to the running `tools` (a uv tool bin dir)."""
+    name = f"{service}-mgmt"
+    found = shutil.which(name)
+    if found:
+        return found
+    sibling = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), name)
+    return sibling if os.path.isfile(sibling) and os.access(sibling, os.X_OK) else None
+
+
+def _run(job: Job, dry_run: bool) -> Tuple[int, str]:
+    """(exit code, output). Output is captured for a dry run, streamed otherwise."""
+    exe = binary(job.service)
+    if exe is None:
+        return 127, f"{job.service}-mgmt not found on PATH or next to tools"
+    argv = [exe] + job.argv
+    payload_file = None
     try:
-        key = load_key(key_file, create=False) if key_file else None
-    except KeyFileError as e:
-        return [("mgmt", [f"    ! {e}"])]
-    results, _ = run_mgmt(
-        config,
-        scratch,
-        apply=False,
-        base_dir=config_dir,
-        fingerprint_key=key,
-        secrets_dir=secrets_dir,
-        secrets_dir_error=secrets_dir_error,
-    )
-    out = [(name, [f"  {row}" for row in rows]) for name, rows in results]
-    mode = loose_mode(key_file) if key and key_file else None
-    if mode is not None:
-        # diff is read-only; deploy tightens it.
-        out.insert(0, ("mgmt", [f"    ~ {key_file} mode {mode:04o} -> 0600"]))
+        if job.payload is not None:
+            fd, payload_file = tempfile.mkstemp(prefix=f"{job.service}-mgmt.", suffix=".json")
+            with os.fdopen(fd, "w") as f:
+                json.dump(job.payload, f)
+            argv += ["--config-file", payload_file]
+        if dry_run:
+            argv.append("--dry-run")
+            result = subprocess.run(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            )
+            return result.returncode, result.stdout
+        return subprocess.run(argv).returncode, ""
+    except OSError as e:
+        return 127, f"{job.service}-mgmt: {e.strerror or e}"
+    finally:
+        if payload_file:
+            os.unlink(payload_file)
+
+
+def diff_mgmt(config: Dict, config_dir: str) -> List[Tuple[str, List[str]]]:
+    """Dry-run output of each service with pending changes; converged ones are left out."""
+    jobs, errors = plan(config, config_dir)
+    out = [(name, [f"    ! {msg}"]) for name, msg in errors]
+    for job in jobs:
+        code, output = _run(job, dry_run=True)
+        if code == 0:
+            continue
+        rows = [f"    {line}" for line in output.splitlines() if line.strip()]
+        if code != PENDING_EXIT:
+            rows.append(f"    ! {job.service}-mgmt dry-run failed (exit {code})")
+        out.append((job.label, rows))
     return out
 
 
-def install_mgmt(
-    config: Dict,
-    config_dir: str,
-    state: Dict,
-    key_file: Optional[str] = None,
-    secrets_dir: Optional[str] = None,
-    secrets_dir_error: Optional[str] = None,
-) -> bool:
-    try:
-        key = load_key(key_file, create=True) if key_file else None
-    except KeyFileError as e:
-        # Without a usable key masked secrets would be re-pushed every run.
-        log(f"mgmt: {e}", Color.RED)
-        return False
-    _, ok = run_mgmt(
-        config,
-        state.setdefault("mgmt", {}),
-        apply=True,
-        base_dir=config_dir,
-        fingerprint_key=key,
-        secrets_dir=secrets_dir,
-        secrets_dir_error=secrets_dir_error,
-    )
+def install_mgmt(config: Dict, config_dir: str, state: Dict) -> bool:
+    """Run every configured service; one failing never stops the others."""
+    # mgmt keeps no state; drop what an older tools version left.
+    state.pop("mgmt", None)
+    jobs, errors = plan(config, config_dir)
+    ok = not errors
+    for name, msg in errors:
+        log(f"mgmt: {name}: {msg}", Color.RED)
+    for job in jobs:
+        log(f"mgmt: {job.label}", Color.BLUE)
+        code, output = _run(job, dry_run=False)
+        if output:
+            log(output, Color.RED)
+        if code != 0:
+            log(f"mgmt: {job.label}: {job.service}-mgmt failed (exit {code})", Color.RED)
+            ok = False
     if not ok:
-        log("mgmt: one or more services failed (see ! rows above)", Color.RED)
+        log("mgmt: one or more services failed (see above)", Color.RED)
     return ok
+
+
+def release_mgmt(state: Dict) -> None:
+    """No services configured: drop leftover state; nothing remote is touched."""
+    state.pop("mgmt", None)

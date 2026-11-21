@@ -19,10 +19,9 @@ from tools.config import (
 )
 from tools.diff import ALL_SECTIONS, show_diff
 from tools.log import Color, log, set_verbose
+from tools.mgmt import config_path as mgmt_config_path
 from tools.mgmt import has_work as mgmt_has_work
 from tools.mgmt import install_mgmt, release_mgmt
-from tools.mgmt import spec as mgmt_spec
-from tools.mgmt.keys import key_path as mgmt_key_path
 from tools.state import (
     ROOT_KEY,
     load_json,
@@ -948,15 +947,9 @@ def _run_sections(
 
     # Talks to service APIs; gated so an absent section makes no network calls.
     if "mgmt" in active and mgmt_has_work(config.get("mgmt")):
-        success &= install_mgmt(
-            config.get("mgmt"),
-            config_dir,
-            state,
-            mgmt_key_path(state_file) if state_file else None,
-            **sops_section.secrets_dir_kwargs(config.get("sops")),
-        )
+        success &= install_mgmt(config.get("mgmt"), config_dir, state)
     elif "mgmt" in active:
-        release_mgmt(config.get("mgmt"), state)
+        release_mgmt(state)
 
     # Last: dock entries point at apps brew casks may have just installed.
     # Restarts wait for both: a Dock killed mid-deploy can drop a later
@@ -1114,11 +1107,11 @@ def _written_paths(config: dict) -> set[str]:
     """Paths every deploy rewrites, which a watch must not react to."""
     state_file = os.path.expanduser(config.get("stateFile") or "~/.local/state/tools/state.json")
     state_file = os.path.realpath(state_file)
-    return {state_file, os.path.realpath(mgmt_key_path(state_file))}
+    return {state_file}
 
 
 # mgmt path keys besides `*File`; forgejo's workPath and forgejoBin are not sources.
-_MGMT_PATH_KEYS = {"configDir", "profileIdDir"}
+_MGMT_PATH_KEYS = {"configDir"}
 _MGMT_PATH_MAPS = {"baseUrlFiles", "varsFiles"}
 
 
@@ -1157,9 +1150,8 @@ def _source_paths(config: dict, config_dir: str) -> list[str]:
                 yield from mgmt_paths(v)
 
     for value in mgmt_paths(config.get("mgmt")):
-        path = mgmt_spec.path({"p": value}, "p", "mgmt", config_dir)
-        if path:
-            paths.append(path)
+        if value:
+            paths.append(mgmt_config_path(value, config_dir))
     return paths
 
 

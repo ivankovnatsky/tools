@@ -11,6 +11,8 @@ USER_AGENT = "beszel-mgmt/1.0.0"
 
 class BeszelClient:
     def __init__(self, base_url: str, email: str, password: str, timeout: int = 120):
+        # Pending changes found by `sync_from_file(dry_run=True)`.
+        self.changes = []
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.headers = {"User-Agent": USER_AGENT}
@@ -99,8 +101,15 @@ class BeszelClient:
 
     def list_systems(self):
         """List all systems."""
-        data = self._api_call("GET", "/api/collections/systems/records")
-        return data.get("items", [])
+        items, page = [], 1
+        while True:
+            data = self._api_call(
+                "GET", f"/api/collections/systems/records?page={page}&perPage=200"
+            )
+            items += data.get("items", [])
+            if page >= data.get("totalPages", 1):
+                return items
+            page += 1
 
     def get_system(self, system_id: str):
         """Get single system details."""
@@ -148,7 +157,11 @@ class BeszelClient:
             return None
         return items[0]
 
-    def setup_discord_notification(self, discord_webhook_url: str):
+    def _change(self, message: str):
+        self.changes.append(message)
+        click.echo(message, err=True)
+
+    def setup_discord_notification(self, discord_webhook_url: str, dry_run: bool = False):
         """Setup Discord notification via Shoutrrr webhook."""
         try:
             # Convert Discord webhook URL to Shoutrrr format
@@ -173,7 +186,9 @@ class BeszelClient:
 
                 # Add Discord webhook
                 webhooks.append(shoutrrr_url)
-                click.echo("Adding Discord webhook to existing settings", err=True)
+                self._change("  UPDATE: add Discord webhook")
+                if dry_run:
+                    return
 
                 # Update user settings (preserve unrelated keys like chartTime)
                 updated_settings = dict(settings)
@@ -187,7 +202,9 @@ class BeszelClient:
                 click.echo("Discord webhook configured successfully", err=True)
             else:
                 # Create new user settings
-                click.echo("Creating new user settings with Discord webhook", err=True)
+                self._change("  CREATE: user settings with Discord webhook")
+                if dry_run:
+                    return
                 settings = {"emails": [], "webhooks": [shoutrrr_url]}
 
                 self._api_call(
@@ -200,7 +217,7 @@ class BeszelClient:
         except Exception as e:
             raise Exception(f"Failed to setup Discord notification: {e}")
 
-    def apply_user_settings(self, settings_patch: dict):
+    def apply_user_settings(self, settings_patch: dict, dry_run: bool = False):
         """Merge given keys into the user's settings JSON (e.g. chartTime)."""
         user_settings = self.get_user_settings()
 
@@ -212,6 +229,9 @@ class BeszelClient:
             if all(settings.get(k) == v for k, v in settings_patch.items()):
                 click.echo("User settings already up to date", err=True)
                 return
+            self._change(f"  UPDATE: user settings {settings_patch}")
+            if dry_run:
+                return
 
             updated_settings = dict(settings)
             updated_settings.update(settings_patch)
@@ -221,6 +241,9 @@ class BeszelClient:
                 data={"settings": updated_settings},
             )
         else:
+            self._change(f"  CREATE: user settings {settings_patch}")
+            if dry_run:
+                return
             self._api_call(
                 "POST",
                 "/api/collections/user_settings/records",
@@ -245,13 +268,13 @@ class BeszelClient:
             raise ValueError('Config file must contain "systems" array')
 
         # Setup Discord notification if webhook URL is provided
-        if discord_webhook and not dry_run:
-            self.setup_discord_notification(discord_webhook)
+        if discord_webhook:
+            self.setup_discord_notification(discord_webhook, dry_run=dry_run)
 
         # Apply declarative user settings (e.g. chartTime) if provided
         user_settings_patch = config.get("user_settings")
-        if user_settings_patch and not dry_run:
-            self.apply_user_settings(user_settings_patch)
+        if user_settings_patch:
+            self.apply_user_settings(user_settings_patch, dry_run=dry_run)
 
         desired_systems = {s["name"]: s for s in config["systems"]}
         current_systems = {s["name"]: s for s in self.list_systems()}
@@ -272,7 +295,7 @@ class BeszelClient:
                 ) or desired.get("port", "45876") != current.get("port")
 
                 if needs_update:
-                    click.echo(f"  UPDATE: {name}", err=True)
+                    self._change(f"  UPDATE: {name}")
                     if not dry_run:
                         self.update_system(
                             current["id"],
@@ -282,7 +305,7 @@ class BeszelClient:
                 else:
                     click.echo(f"  OK: {name} (no changes)", err=True)
             else:
-                click.echo(f"  CREATE: {name}", err=True)
+                self._change(f"  CREATE: {name}")
                 if not dry_run:
                     self.create_system(
                         name=name,
@@ -295,7 +318,7 @@ class BeszelClient:
         if extra_systems:
             for name in extra_systems:
                 system_id = current_systems[name]["id"]
-                click.echo(f"  DELETE: {name}", err=True)
+                self._change(f"  DELETE: {name}")
                 if not dry_run:
                     self.delete_system(system_id)
 

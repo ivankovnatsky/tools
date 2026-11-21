@@ -124,39 +124,29 @@ class DeployGatingTest(unittest.TestCase):
 
         curl.assert_called_once()
 
-    def test_launchd_and_mgmt_get_sops_secrets_dir(self):
+    def test_launchd_gets_sops_secrets_dir(self):
         config = {
             "sops": {
                 "secretsDir": "/state/secrets",
                 "secrets": {"t": {"key": "a", "sopsFile": "/f"}},
             },
             "launchd": {"services": {"s": {"command": "x"}}},
-            "mgmt": {"nextdns": {}},
         }
-        with (
-            mock.patch.object(cli, "install_launchd", return_value=True) as ld,
-            mock.patch.object(cli, "install_mgmt", return_value=True) as svc,
-        ):
-            self._deploy(config, {}, ("launchd", "mgmt"))
+        with mock.patch.object(cli, "install_launchd", return_value=True) as ld:
+            self._deploy(config, {}, ("launchd",))
 
-        for call in (ld, svc):
-            self.assertEqual(call.call_args.kwargs["secrets_dir"], "/state/secrets")
+        self.assertEqual(ld.call_args.kwargs["secrets_dir"], "/state/secrets")
 
-    def test_invalid_sops_reaches_launchd_and_mgmt_as_none(self):
+    def test_invalid_sops_reaches_launchd_as_none(self):
         config = {
             "sops": {"secretsDir": "rel", "secrets": {"t": {"key": "a", "sopsFile": "/f"}}},
             "launchd": {"services": {"s": {"command": "x"}}},
-            "mgmt": {"nextdns": {}},
         }
-        with (
-            mock.patch.object(cli, "install_launchd", return_value=True) as ld,
-            mock.patch.object(cli, "install_mgmt", return_value=True) as svc,
-        ):
-            self._deploy(config, {}, ("launchd", "mgmt"))
+        with mock.patch.object(cli, "install_launchd", return_value=True) as ld:
+            self._deploy(config, {}, ("launchd",))
 
-        for call in (ld, svc):
-            self.assertIsNone(call.call_args.kwargs["secrets_dir"])
-            self.assertIn("absolute path", call.call_args.kwargs["secrets_dir_error"])
+        self.assertIsNone(ld.call_args.kwargs["secrets_dir"])
+        self.assertIn("absolute path", ld.call_args.kwargs["secrets_dir_error"])
 
     def test_show_diff_passes_secrets_dir(self):
         import tempfile
@@ -172,16 +162,11 @@ class DeployGatingTest(unittest.TestCase):
                 "stateFile": f"{d}/state.json",
                 "sops": sops_raw,
                 "launchd": {"services": {"s": {"command": "x"}}},
-                "mgmt": {"nextdns": {}},
             }
-            with (
-                mock.patch.object(diff, "diff_launchd", return_value=[]) as ld,
-                mock.patch.object(diff, "diff_mgmt", return_value=[]) as svc,
-            ):
-                diff.show_diff(config, d, ("launchd", "mgmt"))
+            with mock.patch.object(diff, "diff_launchd", return_value=[]) as ld:
+                diff.show_diff(config, d, ("launchd",))
 
-        for call in (ld, svc):
-            self.assertEqual(call.call_args.kwargs["secrets_dir"], "/state/secrets")
+        self.assertEqual(ld.call_args.kwargs["secrets_dir"], "/state/secrets")
 
     def test_section_failure_propagates(self):
         state = {"gitRepos": {"installed": ["~/repo"]}}

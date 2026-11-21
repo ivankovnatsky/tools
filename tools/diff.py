@@ -11,8 +11,6 @@ from tools.fsutil import respell
 from tools.log import Color, log
 from tools.mgmt import diff_mgmt
 from tools.mgmt import has_work as mgmt_has_work
-from tools.mgmt import released_rows as mgmt_released_rows
-from tools.mgmt.keys import key_path as mgmt_key_path
 from tools.user import bun as bun_section
 from tools.user import cargo as cargo_section
 from tools.user import git_repos as git_repos_section
@@ -655,8 +653,6 @@ def show_diff(
 
     state = {}
     state_file = os.path.expanduser(config.get("stateFile") or "~/.local/state/tools/state.json")
-    # Deploy keeps the key beside the migrated state file, not a legacy one.
-    mgmt_key = mgmt_key_path(state_file)
     # Read the same state deploy would act on — including a not-yet-migrated
     # legacy location — but without copying anything: diff is a dry run and
     # must not modify the filesystem.
@@ -953,17 +949,8 @@ def show_diff(
     if restarts:
         sections.append(("restart", [f"  ~ restart {proc}" for proc in restarts]))
 
-    if "mgmt" in active:
-        if mgmt_has_work(config.get("mgmt")):
-            subsections = diff_mgmt(
-                config.get("mgmt"),
-                config_dir,
-                state,
-                mgmt_key,
-                **sops_section.secrets_dir_kwargs(config.get("sops")),
-            )
-        else:
-            subsections = mgmt_released_rows(config.get("mgmt"), state)
+    if "mgmt" in active and mgmt_has_work(config.get("mgmt")):
+        subsections = diff_mgmt(config.get("mgmt"), config_dir)
         if subsections:
             sections.append(("mgmt", subsections))
 

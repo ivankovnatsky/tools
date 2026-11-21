@@ -362,7 +362,6 @@ class SourcePathsTest(unittest.TestCase):
                         "p": {
                             "profileFile": "tpl/p.json",
                             "apiKeyFile": "/s/key",
-                            "profileIdDir": "ids",
                             "vars": {"a": ".", "b": "tpl"},
                             "varsFiles": {"c": "v/c"},
                         }
@@ -379,7 +378,7 @@ class SourcePathsTest(unittest.TestCase):
         paths = cli._source_paths(config, "/c")
         self.assertEqual(
             sorted(paths),
-            ["/c/h", "/c/ids", "/c/st", "/c/tpl/p.json", "/c/v/c", "/s/key"],
+            ["/c/h", "/c/st", "/c/tpl/p.json", "/c/v/c", "/s/key"],
         )
 
     def test_mgmt_skips_non_string_keys(self):
@@ -458,7 +457,7 @@ class WatchCommandTest(unittest.TestCase):
             state = self._state_config(d)
 
             def deploy(*_, **__):
-                for path in (state, state + ".tmp", os.path.join(d, "state", "mgmt.key")):
+                for path in (state, state + ".tmp"):
                     with open(path, "a") as f:
                         f.write("x")
                 return True

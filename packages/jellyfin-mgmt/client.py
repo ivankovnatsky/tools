@@ -103,17 +103,16 @@ class JellyfinClient:
             current_paths: List of current paths in the library
             desired_paths: List of desired paths
         """
-        # Remove paths that are no longer needed
-        paths_to_remove = set(current_paths) - set(desired_paths)
-        for path in paths_to_remove:
-            self.remove_media_path(name, path)
-
-        # Add new paths
-        paths_to_add = set(desired_paths) - set(current_paths)
+        # Add before removing: a failed add raises, so the library is never
+        # left without paths.
+        paths_to_add = [p for p in desired_paths if p not in set(current_paths)]
         for i, path in enumerate(paths_to_add):
             # Only refresh on the last path
             refresh = i == len(paths_to_add) - 1
             self.add_media_path(name, path, refresh=refresh)
+
+        for path in set(current_paths) - set(desired_paths):
+            self.remove_media_path(name, path)
 
     def delete_library(self, name: str):
         """Delete a library."""

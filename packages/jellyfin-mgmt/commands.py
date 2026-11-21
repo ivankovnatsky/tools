@@ -5,7 +5,7 @@ import json
 import click
 
 from client import JellyfinClient
-from sync import sync_from_config
+from sync import CHANGES, PENDING_EXIT, sync_from_config
 
 
 @click.group()
@@ -69,6 +69,8 @@ def cmd_sync(config_file, dry_run):
         if dry_run:
             click.echo("", err=True)
             click.echo("Dry-run complete - no changes made.", err=True)
+            if CHANGES:
+                sys.exit(PENDING_EXIT)
         else:
             click.echo("", err=True)
             click.echo("Sync complete!", err=True)

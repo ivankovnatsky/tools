@@ -5,6 +5,9 @@ import json
 
 import click
 
+# `sync --dry-run` exits with this when it would change something, 0 when not.
+PENDING_EXIT = 10
+
 
 def cmd_list(output_format, client):
     """List all systems."""
@@ -71,6 +74,8 @@ def cmd_sync(config_file, dry_run, discord_webhook, client):
         client.sync_from_file(
             config_file, dry_run=dry_run, discord_webhook=discord_webhook
         )
+        if dry_run and client.changes:
+            sys.exit(PENDING_EXIT)
     except Exception as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)

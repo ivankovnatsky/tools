@@ -44,6 +44,91 @@ def _read_file(path: str) -> str | None:
         return None
 
 
+def parse_vars(variables, var_files) -> dict:
+    """{KEY: value} from --var KEY=VALUE and --var-file KEY=PATH (contents, newlines dropped)."""
+    out = {}
+    for item, from_file in [(v, False) for v in variables] + [(v, True) for v in var_files]:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            raise click.BadParameter(f"expected KEY=VALUE, got {item!r}")
+        if from_file:
+            with open(os.path.expanduser(value)) as f:
+                value = f.read().replace("\n", "")
+        out[key] = value
+    return out
+
+
+def substitute(value, variables: dict):
+    """Replace @KEY@ inside every JSON string (never in the raw text, so no JSON injection)."""
+    if isinstance(value, str):
+        for key, replacement in variables.items():
+            value = value.replace(f"@{key}@", replacement)
+        return value
+    if isinstance(value, list):
+        return [substitute(v, variables) for v in value]
+    if isinstance(value, dict):
+        return {substitute(k, variables): substitute(v, variables) for k, v in value.items()}
+    return value
+
+
+# `update --dry-run` exits with this when it would change something, 0 when not.
+PENDING_EXIT = 10
+BLOCKLIST_METADATA = {"name", "website", "description", "entries", "updatedOn"}
+
+
+def covers(current, desired) -> bool:
+    """True when writing `desired` over `current` would change nothing.
+
+    Dicts: every desired key matches. Lists of {"id": ...} objects: the same
+    ids, each desired object covered by its current one. Other values: equal.
+    """
+    if isinstance(desired, dict):
+        return isinstance(current, dict) and all(
+            k in current and covers(current[k], v) for k, v in desired.items()
+        )
+    if isinstance(desired, list):
+        if not isinstance(current, list):
+            return False
+        if all(isinstance(d, dict) and "id" in d for d in desired):
+            by_id = {c.get("id"): c for c in current if isinstance(c, dict)}
+            return set(by_id) == {d["id"] for d in desired} and all(
+                covers(by_id[d["id"]], d) for d in desired
+            )
+        return sorted(map(json.dumps, current)) == sorted(map(json.dumps, desired))
+    return current == desired
+
+
+def plan_profile(current: dict, profile: dict) -> list:
+    """What `update` would change on a profile whose GET /profiles/<id> data is `current`."""
+    changes = []
+    for section in ("security", "privacy", "parentalControl", "settings"):
+        if section not in profile:
+            continue
+        desired = json.loads(json.dumps(profile[section]))
+        for blocklist in desired.get("blocklists", []) if section == "privacy" else []:
+            for key in BLOCKLIST_METADATA:
+                blocklist.pop(key, None)
+        if not covers(current.get(section), desired):
+            changes.append(f"  Would update {section}")
+    for section in ("denylist", "allowlist"):
+        if section not in profile:
+            continue
+        desired = {e["id"] for e in profile[section] if e.get("active", True)}
+        have = {e["id"] for e in current.get(section) or []}
+        if desired != have:
+            changes.append(
+                f"  Would sync {section}: +{sorted(desired - have)} -{sorted(have - desired)}"
+            )
+    if "rewrites" in profile:
+        desired = {(r["name"], r["content"]) for r in profile["rewrites"]}
+        have = {(r["name"], r["content"]) for r in current.get("rewrites") or []}
+        if desired != have:
+            changes.append(
+                f"  Would sync rewrites: +{sorted(desired - have)} -{sorted(have - desired)}"
+            )
+    return changes
+
+
 def pin_dns(hostname: str, resolver_ip: str) -> None:
     """Resolve hostname via resolver_ip and pin socket.getaddrinfo for it.
 
@@ -305,12 +390,24 @@ def sync(api_key, profile_id, profile_file, dry_run):
     "(default: per-name file under the secrets dir)",
 )
 @click.option(
+    "--var",
+    "variables",
+    multiple=True,
+    help="KEY=VALUE: replace @KEY@ in the profile's strings",
+)
+@click.option(
+    "--var-file",
+    "var_files",
+    multiple=True,
+    help="KEY=PATH: replace @KEY@ in the profile's strings with the file's contents",
+)
+@click.option(
     "--dry-run",
     is_flag=True,
     default=False,
     help="Show what would be updated without making changes",
 )
-def update(name, profile_file, api_key_file, profile_id_file, dry_run):
+def update(name, profile_file, api_key_file, profile_id_file, variables, var_files, dry_run):
     """Update profile using nested endpoints (section by section).
 
     Reads the API key from --api-key-file (default <secrets>/nextdns-api-key,
@@ -352,11 +449,17 @@ def update(name, profile_file, api_key_file, profile_id_file, dry_run):
                 err=True,
             )
     client = NextDNSClient(api_key)
+    failures = []
+
+    def fail(message):
+        failures.append(message)
+        click.echo(message, err=True)
+
     try:
         # Load and validate profile JSON BEFORE touching the remote API,
         # so a malformed file can never leak an empty bootstrap profile.
         with open(profile_file, "r") as f:
-            profile_data = json.load(f)
+            profile_data = substitute(json.load(f), parse_vars(variables, var_files))
 
         # Support both raw API response {"data": {...}} and wrapped {"profile": {"data": {...}}}
         if "data" in profile_data:
@@ -380,9 +483,19 @@ def update(name, profile_file, api_key_file, profile_id_file, dry_run):
                         f"Would create profile '{name}' (skipped due to --dry-run)",
                         err=True,
                     )
-                    return
+                    sys.exit(PENDING_EXIT)
                 profile_id = client.create_profile(name=name)
                 click.echo(f"Created profile '{name}' → {profile_id}", err=True)
+
+        if dry_run:
+            current = client.get_profile(profile_id).get("data") or {}
+            changes = plan_profile(current, profile)
+            for line in changes:
+                click.echo(line)
+            click.echo("Dry-run complete - no changes made.")
+            if changes:
+                sys.exit(PENDING_EXIT)
+            return
 
         click.echo(f"Updating profile {profile_id} using nested endpoints...")
 
@@ -431,10 +544,7 @@ def update(name, profile_file, api_key_file, profile_id_file, dry_run):
                                     )
                                     click.echo("  ✓ Updated parentalControl/categories")
                                 except Exception as e:
-                                    click.echo(
-                                        f"  ✗ Failed to update parentalControl/categories: {e}",
-                                        err=True,
-                                    )
+                                    fail(f"  ✗ Failed to update parentalControl/categories: {e}")
                             if parental_services is not None:
                                 try:
                                     client._api_call(
@@ -444,12 +554,9 @@ def update(name, profile_file, api_key_file, profile_id_file, dry_run):
                                     )
                                     click.echo("  ✓ Updated parentalControl/services")
                                 except Exception as e:
-                                    click.echo(
-                                        f"  ✗ Failed to update parentalControl/services: {e}",
-                                        err=True,
-                                    )
+                                    fail(f"  ✗ Failed to update parentalControl/services: {e}")
                     except Exception as e:
-                        click.echo(f"  ✗ Failed to update {section}: {e}", err=True)
+                        fail(f"  ✗ Failed to update {section}: {e}")
 
         # Update denylist
         if "denylist" in profile:
@@ -495,7 +602,7 @@ def update(name, profile_file, api_key_file, profile_id_file, dry_run):
                         f"  ✓ Updated denylist (+{len(to_add)} -{len(to_remove)})"
                     )
                 except Exception as e:
-                    click.echo(f"  ✗ Failed to update denylist: {e}", err=True)
+                    fail(f"  ✗ Failed to update denylist: {e}")
 
         # Update allowlist
         if "allowlist" in profile:
@@ -541,7 +648,7 @@ def update(name, profile_file, api_key_file, profile_id_file, dry_run):
                         f"  ✓ Updated allowlist (+{len(to_add)} -{len(to_remove)})"
                     )
                 except Exception as e:
-                    click.echo(f"  ✗ Failed to update allowlist: {e}", err=True)
+                    fail(f"  ✗ Failed to update allowlist: {e}")
 
         # Update rewrites
         if "rewrites" in profile:
@@ -603,7 +710,7 @@ def update(name, profile_file, api_key_file, profile_id_file, dry_run):
                         f"  ✓ Updated rewrites (+{len(to_add)} -{len(to_remove)})"
                     )
                 except Exception as e:
-                    click.echo(f"  ✗ Failed to update rewrites: {e}", err=True)
+                    fail(f"  ✗ Failed to update rewrites: {e}")
 
         # Update settings last
         if "settings" in profile:
@@ -618,10 +725,13 @@ def update(name, profile_file, api_key_file, profile_id_file, dry_run):
                     )
                     click.echo("  ✓ Updated settings")
                 except Exception as e:
-                    click.echo(f"  ✗ Failed to update settings: {e}", err=True)
+                    fail(f"  ✗ Failed to update settings: {e}")
 
         if dry_run:
             click.echo("Dry-run complete - no changes made.")
+        elif failures:
+            click.echo(f"Error: {len(failures)} section(s) failed", err=True)
+            sys.exit(1)
         else:
             click.echo("Profile updated successfully!")
 

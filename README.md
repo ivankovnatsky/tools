@@ -111,8 +111,8 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
 - Then, as root: `files` entries the user cannot write, `launchd` daemons,
   `defaults` `system:` keys, `settingsctl` host settings and `users` login
   shells. Their records go under `root` in the user's state file, saved by a
-  child dropped to the user, so the file stays the user's. Root writes nothing else under the user's home,
-  nor the `mgmt` key: a daemon whose plist, log dir, log files or
+  child dropped to the user, so the file stays the user's. Root writes nothing else under the user's home:
+  a daemon whose plist, log dir, log files or
   `workingDirectory` falls under it is an error (other daemons still deploy).
   Root goes second because daemons and host settings run what the user phase
   installs (brew, uv).
@@ -169,8 +169,7 @@ tools watch --config PATH... [--scope SECTION]... [--approve]
   ```json
   { "ignore_patterns": ["README.md", ".direnv", "*.sync-conflict-*", "*.swp"] }
   ```
-- The state file and `mgmt.key` next to it (and their `.lock` and `.tmp`
-  siblings) are never watched. Other deploy targets inside a watched directory make each
+- The state file (and its `.lock` and `.tmp` siblings) is never watched. Other deploy targets inside a watched directory make each
   deploy trigger the next; keep them outside.
 - Log lines are prefixed `[tools watch]`. `--tmux` runs it in tmux window
   `tools-watch` of session `<hostname>` (reused if already running) and switches
@@ -1161,9 +1160,9 @@ plist:
 
 ## mgmt
 
-`mgmt:` configures running services through their HTTP APIs (ported from the
-nix-config `*-mgmt` tools). One sub-key per service; a missing sub-key is not
-managed and an absent section makes no network calls.
+`mgmt:` configures running services by running their standalone packages
+(`packages/<service>-mgmt`, the same programs nix-config's `*-mgmt` modules
+run). One sub-key per service; an absent section runs nothing.
 
 ```yaml
 mgmt:
@@ -1186,90 +1185,36 @@ mgmt:
 
 Full shapes for `arr` (radarr/sonarr/lidarr/prowlarr), `beszel`, `forgejo`,
 `jellyfin`, `nextdns` and `syncthing` are in
-[examples/config.yaml](examples/config.yaml). Every service also takes `timeout`
-(default 30s), `retries` (5), `retryDelay` (2s, doubled) and `prune`.
+[examples/config.yaml](examples/config.yaml).
 
-- Secrets are file paths only (`*File`); values are redacted as `***` and never stored.
-- Masked secrets are compared against an HMAC of the last value pushed to that endpoint (key in `mgmt.key`, 0600).
-- Only differences are written; updates merge into the full remote object.
-- `diff` reads only (no retries, no file changes); `deploy` retries reads but not writes.
-- A bad read shape, a duplicate identity, or an unresolved name aborts that service before any write.
-- Input files of every arr app and NextDNS profile are read before the first write; a bad one holds the whole service.
-- One failing service doesn't stop the others.
+Each service's config becomes that package's input, the way the nix-config
+module builds it, and deploy runs:
 
-Config is desired state: `diff` shows every create (`+`), change (`~`) and
-removal (`-`) deploy would make, including ids dropped by a replacing write
-(NextDNS blocklists and parental-control lists, Syncthing folder devices).
-Exceptions, each shown by `diff`:
+| Service | Command |
+| --- | --- |
+| arr | `arr-mgmt sync --config-file F` |
+| beszel | `beszel-mgmt sync --config-file F` |
+| forgejo | `forgejo-mgmt sync --config-file F` |
+| jellyfin | `jellyfin-mgmt sync --config-file F` |
+| nextdns | `nextdns-mgmt update --name P --profile-file ... --var K=V --var-file K=PATH`, once per profile |
+| syncthing | `syncthing-mgmt declarative --base-url U --config-xml <configDir>/config.xml --config-file F [--restart]` |
 
-- Removing every remote object of a kind needs `prune: true`; without it the service fails with `! refusing to remove all ...`.
-- Dropping a whole service never deletes remote objects: `= <service> removed from config; remote objects are kept`, shown until the next deploy forgets its state.
-- Items of a never-deleted kind (table below) that leave the config are shown once as `= <item> removed from config, kept (...)`. State holds an HMAC of each identity, so a name moved into a `*File` is still the same item.
-
-| Service   | Deleted when not listed                                   | Never deleted (shown as `=`)          | Never deleted, not tracked                           |
-| --------- | --------------------------------------------------------- | ------------------------------------- | ---------------------------------------------------- |
-| arr       | `rootFolders`; Prowlarr `indexers`, `applications`        | download clients                      |                                                      |
-| beszel    | `systems`                                                 |                                       | Discord webhook (a replaced one stays)               |
-| forgejo   | older `tools-admin-*`/`tools-user-*` tokens on rotation   | users, repositories                   | GPG keys, tokens with other names                    |
-| jellyfin  | media paths inside a listed library                       | libraries                             |                                                      |
-| nextdns   | `denylist`, `allowlist`, `rewrites` in the profile file   | profiles                              |                                                      |
-| syncthing | `devices` (plus folder-named devices), `folders`          |                                       | the local device                                     |
-
-Set only on create, never diffed afterwards: arr download client
-`enable`/`priority`/`remove*`, Prowlarr application `enable`, Jellyfin library
-`type`, Forgejo repository `autoInit` and existing users' email and password.
-
-### Differences from nix-config
-
-Business logic matches the `*-mgmt` tools. Differences below are safety or
-correctness only.
-
-All services:
-
-| Behaviour | Original | tools | Why |
-| --- | --- | --- | --- |
-| Absent/null list key | Nix module sent `[]` | unmanaged | no accidental wipe |
-| Delete every object of a kind | allowed | needs `prune: true` | guards commented-out config |
-| Replacement order | remove, then add | add, then remove; skip removes if an add failed | never left with neither |
-| Unexpected read shape | treated as empty | aborts the service | no writes from a bad picture |
-| Input files | read as needed | all read before the first write | no half-applied run |
-| Item or service dropped from config | silent | `=` row in `diff` | nothing kept silently |
-| 2xx body with `errors` | success | failed write | no deletes after a rejected add |
-| Duplicate identities | last one wins | error before writes | ambiguous target |
-| Inline secrets | allowed | `*File` only | no secrets in config |
-| Unchanged sections | written every run | written only when different | idempotent |
-| One service fails | whole run stops | others continue | isolation |
-
-| Service | Behaviour | Original | tools | Why |
-| --- | --- | --- | --- | --- |
-| arr | Masked password/apiKey | pushed every run | pushed when the file changes | convergence |
-| arr | Update PUT fields | our fields only | merged into server fields | keeps unmanaged settings |
-| arr | Root folder paths | exact match | trailing slash ignored | convergence |
-| arr | Bad input file in one app | other apps still written | no app written | no half-applied run |
-| beszel | System listing | first page only | all pages | no duplicate creates |
-| forgejo | Token names | fixed `forgejo-mgmt` | `tools-admin-*`/`tools-user-*`, older ones deleted | a lost token can be recreated |
-| forgejo | Admin token without `tokenFile` | minted every run | same, but not shown as a diff | parity without noise |
-| forgejo | GPG key gpg can't parse | upload tried, 422 ignored | config error | 422 also means malformed |
-| forgejo | User token | printed to the log | written to `tokenFile` (0600) | no token in logs |
-| forgejo | `gpgKeyFile` on an admin | ignored | config error | not silently unmanaged |
-| jellyfin | Path compare | exact | trailing slash ignored | convergence |
-| jellyfin | Null lists from server | crash | empty | robustness |
-| jellyfin | Path containing a comma | split by Jellyfin | config error | query-string paths split on commas |
-| nextdns | `@NAME@` vars | `sed` on JSON text | replaced inside JSON strings | no JSON injection |
-| nextdns | Domain/rewrite match | case-sensitive | case-insensitive | no delete/re-add churn |
-| nextdns | Profile name matches several | first one | error | wrong-profile writes |
-| nextdns | Bad input file in one profile | other profiles still written | no profile written | no half-applied run |
-| nextdns | Id file without `profileIdFile` | fixed `~/.config/sops-nix/secrets` | `profileIdDir` (default `sops.secretsDir`, which must be valid and hold secrets; null disables) | reads ids tools' sops wrote |
-| syncthing | Local device | removable | never removed | keeps the node reachable |
-| syncthing | Local device name | `devices` rename after `localDeviceName` | `localDeviceName` wins when set | no rename loop |
-| syncthing | Device IDs | exact string | canonical form | no delete/re-add |
-| syncthing | Folder device list | replaced | merged | keeps per-device settings |
-| syncthing | Unknown device name | used as a raw ID | error | real device not removed |
-| syncthing | Raw ID not configured | written, dropped by server | folder held | convergence |
-| syncthing | Folder path | exact match | trailing slash ignored | convergence |
-| syncthing | Absent label/`ignorePatterns` | reset every run | unmanaged | no `.stignore` wipe |
-| syncthing | GUI password | bcrypt locally, every run | plaintext, server hashes, on change | no bcrypt dependency |
-| syncthing | `restart` | every run | only after changes | idempotent |
+- `F` is a 0600 temp file removed after the run. It holds only paths and
+  plain settings: secrets are `*File` paths the package reads itself; an
+  inline secret key (`apiKey`, `password`, ...) is a config error.
+- Relative `*File`, `configDir`, `baseUrlFiles` and `varsFiles` paths resolve
+  against the config directory; `~` is expanded in those and in forgejo's
+  `workPath`/`forgejoBin`.
+- `<service>-mgmt` is looked up on `PATH`, then next to the running `tools`
+  (where a `uv` section that installs the packages puts them).
+- `tools diff` runs each package with `--dry-run`. A package exits 0 when it
+  would change nothing (the service is left out of the preview) and 10 when
+  it would (its output is shown as pending); any other exit is a failure.
+  arr's masked secrets (passwords, API keys) can't be compared, so they are
+  re-sent on every deploy without counting as pending.
+- A config error or a failing package fails that service; the others still run.
+- What each service creates, updates or deletes is the package's behaviour;
+  see its source.
 
 ## State and ownership
 

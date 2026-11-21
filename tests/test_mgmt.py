@@ -1,24 +1,455 @@
-import contextlib
-import io
+import json
+import os
+import shutil
+import stat
+import sys
+import tempfile
 import unittest
-import urllib.error
 from unittest import mock
 
-from mgmt_fakes import FakeServer, Harness
+import trash_fake
 
-from tools import cli
+from tools import cli, mgmt
 from tools import diff as diff_mod
-from tools.mgmt.http import ApiClient, Unreachable
 
-URL = "http://svc.example.com"
-U = URL
-KEY = "/secrets/jellyfin-key"
+setUpModule = trash_fake.start
+tearDownModule = trash_fake.stop
+
+# Records argv and the --config-file payload, prints a line, exits $FAKE_EXIT_<SERVICE> (0).
+FAKE = """#!{python}
+import json, os, sys
+argv = sys.argv[1:]
+payload = None
+if "--config-file" in argv:
+    path = argv[argv.index("--config-file") + 1]
+    payload = json.load(open(path))
+    payload_mode = oct(os.stat(path).st_mode & 0o777)
+else:
+    payload_mode = None
+name = os.path.basename(sys.argv[0])
+with open(os.path.join(os.environ["FAKE_LOG"], name + ".jsonl"), "a") as f:
+    f.write(json.dumps({{"argv": argv, "payload": payload, "mode": payload_mode}}) + "\\n")
+print(f"  UPDATE: something in {{name}}")
+sys.exit(int(os.environ.get("FAKE_EXIT_" + name.split("-")[0].upper(), "0")))
+"""
+
+SERVICES = ("arr", "beszel", "forgejo", "jellyfin", "nextdns", "syncthing")
 
 
-def jellyfin(**extra):
+def server_config():
+    """The shape tools-config's server machine uses (values made up)."""
     return {
-        "jellyfin": {"baseUrl": URL, "apiKeyFile": KEY, "retryDelay": 1, "libraries": [], **extra}
+        "arr": {
+            "radarr": {
+                "baseUrl": "http://127.0.0.1:7878",
+                "apiKeyFile": "/s/radarr",
+                "bindAddress": "*",
+                "downloadClients": [
+                    {
+                        "name": "Transmission",
+                        "host": "127.0.0.1",
+                        "usernameFile": "/s/tu",
+                        "passwordFile": "/s/tp",
+                        "category": "radarr",
+                    }
+                ],
+                "rootFolders": ["/media/Movies"],
+            },
+            "prowlarr": {
+                "apiKeyFile": "/s/prowlarr",
+                "indexers": [{"name": "X", "definitionName": "x", "usernameFile": "/s/xu"}],
+                "applications": [{"name": "Radarr", "baseUrl": "u", "apiKeyFile": "/s/radarr"}],
+            },
+        },
+        "beszel": {
+            "baseUrl": "https://beszel.@DOMAIN@",
+            "baseUrlFiles": {"DOMAIN": "/s/domain"},
+            "emailFile": "/s/email",
+            "passwordFile": "/s/password",
+            "discordWebhookFile": "/s/hook",
+            "userSettings": {"chartTime": "12h"},
+            "systems": [{"name": "server", "host": "127.0.0.1", "port": 45876}],
+        },
+        "forgejo": {
+            "baseUrl": "http://127.0.0.1:3300",
+            "configFile": "/r/app.ini",
+            "workPath": "~/forgejo",
+            "tokenFile": "~/forgejo/mgmt-token",
+            "users": [
+                {
+                    "usernameFile": "/s/u",
+                    "admin": True,
+                    "emailFile": "/s/e",
+                    "passwordFile": "/s/p",
+                },
+                {"usernameFile": "/s/u2", "passwordFile": "/s/p2", "tokenFile": "tok"},
+            ],
+            "repositories": [{"name": "home", "ownerFile": "/s/u2"}],
+        },
+        "jellyfin": {
+            "baseUrl": "http://127.0.0.1:8096",
+            "apiKeyFile": "/s/jellyfin",
+            "bindAddress": "0.0.0.0",
+            "libraries": [
+                {
+                    "name": "Movies",
+                    "type": "movies",
+                    "paths": ["/media/Movies"],
+                    "enableRealtimeMonitor": True,
+                    "automaticRefreshIntervalDays": 7,
+                },
+                {"name": "Shows", "type": "tvshows", "paths": ["/media/TV"]},
+            ],
+        },
+        "nextdns": {
+            "profiles": {
+                "pro": {
+                    "profileFile": "templates/nextdns-profile.json",
+                    "apiKeyFile": "/s/nextdns",
+                    "profileIdFile": "/s/pro-id",
+                    "vars": {"miniIp": "192.0.2.4"},
+                    "varsFiles": {"externalDomain": "/s/domain"},
+                },
+                "desktop": {"profileFile": "templates/nextdns-profile.json", "apiKeyFile": "/s/nextdns"},
+            }
+        },
+        "syncthing": {
+            "baseUrl": "http://127.0.0.1:8384",
+            "configDir": "~/Library/Application Support/Syncthing",
+            "localDeviceName": "server",
+            "deviceDefinitionsFile": "/s/devices",
+            "devices": ["server", "desktop"],
+            "folders": {"Notes": {"path": "~/Notes", "devices": ["server", "desktop"]}},
+            "restart": False,
+        },
     }
+
+
+class PlanTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.home)
+        patcher = mock.patch.dict(os.environ, {"HOME": self.home})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def jobs(self, config):
+        jobs, errors = mgmt.plan(config, "/cfg")
+        self.assertEqual(errors, [])
+        return {j.label: j for j in jobs}
+
+    def test_server_shape_maps_onto_each_package(self):
+        jobs = self.jobs(server_config())
+        self.assertEqual(
+            sorted(jobs),
+            ["arr", "beszel", "forgejo", "jellyfin", "nextdns desktop", "nextdns pro", "syncthing"],
+        )
+
+        arr = jobs["arr"].payload
+        self.assertEqual(jobs["arr"].argv, ["sync"])
+        self.assertEqual(arr["radarr"]["hostConfig"], {"bindAddress": "*"})
+        self.assertNotIn("bindAddress", arr["radarr"])
+        self.assertEqual(arr["radarr"]["downloadClients"][0]["passwordFile"], "/s/tp")
+        self.assertEqual(arr["prowlarr"]["baseUrl"], "http://localhost:9696")
+
+        beszel = jobs["beszel"].payload
+        self.assertEqual(beszel["base_url"], "https://beszel.@DOMAIN@")
+        self.assertEqual(beszel["base_url_files"], {"DOMAIN": "/s/domain"})
+        self.assertEqual(beszel["email_file"], "/s/email")
+        self.assertEqual(beszel["discord_webhook_file"], "/s/hook")
+        self.assertEqual(beszel["user_settings"], {"chartTime": "12h"})
+        self.assertEqual(beszel["systems"][0]["port"], "45876")
+
+        forgejo = jobs["forgejo"]
+        self.assertEqual(forgejo.payload["workPath"], f"{self.home}/forgejo")
+        self.assertEqual(forgejo.payload["tokenFile"], f"{self.home}/forgejo/mgmt-token")
+        self.assertEqual(forgejo.payload["users"][1]["tokenFile"], "/cfg/tok")
+        self.assertEqual(forgejo.payload["forgejoBin"], "/opt/homebrew/bin/forgejo")
+
+        jf = jobs["jellyfin"].payload
+        self.assertEqual(jf["networkConfig"], {"localNetworkAddresses": ["0.0.0.0"]})
+        self.assertEqual(
+            jf["libraries"][0],
+            {
+                "name": "Movies",
+                "type": "movies",
+                "paths": ["/media/Movies"],
+                "libraryOptions": {
+                    "enableRealtimeMonitor": True,
+                    "automaticRefreshIntervalDays": 7,
+                },
+            },
+        )
+        self.assertNotIn("libraryOptions", jf["libraries"][1])
+
+        pro = jobs["nextdns pro"]
+        self.assertIsNone(pro.payload)
+        self.assertEqual(
+            pro.argv,
+            ["update", "--name", "pro", "--profile-file", "/cfg/templates/nextdns-profile.json"]
+            + ["--api-key-file", "/s/nextdns", "--profile-id-file", "/s/pro-id"]
+            + ["--var", "miniIp=192.0.2.4", "--var-file", "externalDomain=/s/domain"],
+        )
+        self.assertNotIn("--profile-id-file", jobs["nextdns desktop"].argv)
+
+        st = jobs["syncthing"]
+        self.assertEqual(
+            st.argv,
+            ["declarative", "--base-url", "http://127.0.0.1:8384", "--config-xml"]
+            + [f"{self.home}/Library/Application Support/Syncthing/config.xml"],
+        )
+        self.assertEqual(st.payload["deviceDefinitionsFile"], "/s/devices")
+        self.assertEqual(st.payload["devices"], ["server", "desktop"])
+        self.assertEqual(st.payload["folders"]["Notes"]["path"], "~/Notes")
+
+    def test_syncthing_restart_flag(self):
+        config = {"syncthing": {"configDir": "/st", "restart": True}}
+        self.assertIn("--restart", self.jobs(config)["syncthing"].argv)
+
+    def test_errors_hold_only_their_service(self):
+        config = {
+            "jellyfin": {"apiKey": "inline"},
+            "beszel": {"baseUrl": "u", "systems": [], "typo": 1},
+            "bogus": {},
+            "arr": None,
+            "syncthing": {"configDir": "/st"},
+        }
+        jobs, errors = mgmt.plan(config, "/cfg")
+        self.assertEqual([j.label for j in jobs], ["syncthing"])
+        self.assertEqual(
+            dict(errors),
+            {
+                "jellyfin": "jellyfin: inline secret 'apiKey' is not allowed; use apiKeyFile",
+                "beszel": "beszel: unknown key(s) typo",
+                "bogus": "unknown service 'bogus'",
+            },
+        )
+
+    def test_nested_inline_secret_is_rejected(self):
+        config = {"arr": {"prowlarr": {"applications": [{"name": "R", "apiKey": "k"}]}}}
+        _, errors = mgmt.plan(config, "/cfg")
+        self.assertIn("arr.prowlarr.applications[0]: inline secret 'apiKey'", errors[0][1])
+
+    def test_required_keys(self):
+        for config, msg in (
+            ({"beszel": {"baseUrl": "u"}}, "beszel: baseUrl and systems are required"),
+            ({"syncthing": {}}, "syncthing.configDir is required"),
+            ({"syncthing": {"configDir": ""}}, "syncthing.configDir is required"),
+            ({"nextdns": {"profiles": {"p": {}}}}, "nextdns.profiles.p.profileFile is required"),
+            (
+                {"nextdns": {"profiles": {"p": {"profileFile": ""}}}},
+                "nextdns.profiles.p.profileFile is required",
+            ),
+        ):
+            with self.subTest(msg):
+                _, errors = mgmt.plan(config, "/cfg")
+                self.assertIn(msg, errors[0][1])
+
+    def test_empty_optional_file_paths_stay_empty(self):
+        config = {
+            "nextdns": {
+                "profiles": {"p": {"profileFile": "p.json", "apiKeyFile": "", "profileIdFile": ""}}
+            },
+            "jellyfin": {"apiKeyFile": ""},
+            "beszel": {"baseUrl": "u", "systems": [], "discordWebhookFile": ""},
+        }
+        jobs = self.jobs(config)
+        self.assertEqual(
+            jobs["nextdns p"].argv, ["update", "--name", "p", "--profile-file", "/cfg/p.json"]
+        )
+        self.assertNotIn("apiKeyFile", jobs["jellyfin"].payload)
+        self.assertNotIn("discord_webhook_file", jobs["beszel"].payload)
+
+    def test_arr_null_fields_are_unmanaged_or_defaulted(self):
+        config = {
+            "arr": {
+                "radarr": {
+                    "baseUrl": None,
+                    "apiKeyFile": "/s/radarr",
+                    "bindAddress": None,
+                    "downloadClients": None,
+                    "rootFolders": None,
+                },
+                "prowlarr": {
+                    "baseUrl": None,
+                    "apiKeyFile": "/s/prowlarr",
+                    "indexers": None,
+                    "applications": [],
+                },
+            }
+        }
+        arr = self.jobs(config)["arr"].payload
+        self.assertEqual(
+            arr["radarr"], {"apiKeyFile": "/s/radarr", "baseUrl": "http://localhost:7878"}
+        )
+        self.assertEqual(
+            arr["prowlarr"],
+            {"apiKeyFile": "/s/prowlarr", "baseUrl": "http://localhost:9696", "applications": []},
+        )
+
+    def test_null_base_urls_use_defaults(self):
+        jobs = self.jobs(
+            {"jellyfin": {"baseUrl": None}, "forgejo": {"baseUrl": None, "forgejoBin": None}}
+        )
+        self.assertEqual(jobs["jellyfin"].payload["baseUrl"], "http://localhost:8096")
+        self.assertEqual(jobs["forgejo"].payload["baseUrl"], "http://localhost:3300")
+        self.assertEqual(jobs["forgejo"].payload["forgejoBin"], "/opt/homebrew/bin/forgejo")
+
+    def test_syncthing_null_base_url_uses_default(self):
+        st = self.jobs({"syncthing": {"baseUrl": None, "configDir": "/st"}})["syncthing"]
+        self.assertEqual(
+            st.argv,
+            [
+                "declarative",
+                "--base-url",
+                "http://localhost:8384",
+                "--config-xml",
+                "/st/config.xml",
+            ],
+        )
+
+    def test_malformed_section(self):
+        self.assertEqual(mgmt.plan(["x"], "/cfg"), ([], [("mgmt", "mgmt must be a mapping")]))
+
+    def test_has_work(self):
+        self.assertFalse(mgmt.has_work(None))
+        self.assertFalse(mgmt.has_work({}))
+        self.assertFalse(mgmt.has_work({"arr": None}))
+        self.assertTrue(mgmt.has_work({"arr": {}}))
+        self.assertTrue(mgmt.has_work(["x"]))
+
+
+class RunTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.bin = os.path.join(self.tmp, "bin")
+        self.log = os.path.join(self.tmp, "log")
+        self.tmpdir = os.path.join(self.tmp, "tmp")
+        for d in (self.bin, self.log, self.tmpdir, os.path.join(self.tmp, "home")):
+            os.makedirs(d)
+        for service in SERVICES:
+            path = os.path.join(self.bin, f"{service}-mgmt")
+            with open(path, "w") as f:
+                f.write(FAKE.format(python=sys.executable))
+            os.chmod(path, stat.S_IRWXU)
+        env = {
+            "PATH": f"{self.bin}:/usr/bin:/bin",
+            "FAKE_LOG": self.log,
+            "HOME": os.path.join(self.tmp, "home"),
+            "TMPDIR": self.tmpdir,
+            "XDG_CONFIG_HOME": os.path.join(self.tmp, "home", ".config"),
+        }
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        tempfile.tempdir = None
+        self.addCleanup(setattr, tempfile, "tempdir", None)
+
+    def calls(self, service):
+        path = os.path.join(self.log, f"{service}-mgmt.jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [json.loads(line) for line in f]
+
+    def test_deploy_runs_each_package_and_cleans_up(self):
+        state = {"mgmt": {"arr": {"fingerprints": {"x": "y"}}}}
+        self.assertTrue(mgmt.install_mgmt(server_config(), "/cfg", state))
+        self.assertNotIn("mgmt", state)
+        arr = self.calls("arr")
+        self.assertEqual(len(arr), 1)
+        self.assertEqual(arr[0]["argv"][:2], ["sync", "--config-file"])
+        self.assertNotIn("--dry-run", arr[0]["argv"])
+        self.assertEqual(arr[0]["mode"], "0o600")
+        self.assertEqual(arr[0]["payload"]["radarr"]["apiKeyFile"], "/s/radarr")
+        self.assertEqual(len(self.calls("nextdns")), 2)
+        self.assertEqual(os.listdir(self.tmpdir), [])
+
+    def test_one_failure_does_not_stop_the_others(self):
+        with mock.patch.dict(os.environ, {"FAKE_EXIT_BESZEL": "3"}):
+            with mock.patch("tools.mgmt.log") as log:
+                self.assertFalse(mgmt.install_mgmt(server_config(), "/cfg", {}))
+        logged = " ".join(str(c.args[0]) for c in log.call_args_list)
+        self.assertIn("beszel: beszel-mgmt failed (exit 3)", logged)
+        for service in SERVICES:
+            self.assertTrue(self.calls(service), service)
+
+    def test_config_error_fails_but_others_run(self):
+        config = {"jellyfin": {"apiKey": "x"}, "syncthing": {"configDir": "/st"}}
+        with mock.patch("tools.mgmt.log"):
+            self.assertFalse(mgmt.install_mgmt(config, "/cfg", {}))
+        self.assertEqual(self.calls("jellyfin"), [])
+        self.assertEqual(len(self.calls("syncthing")), 1)
+
+    def test_missing_binary_fails(self):
+        os.remove(os.path.join(self.bin, "jellyfin-mgmt"))
+        with (
+            mock.patch("tools.mgmt.log") as log,
+            mock.patch.object(sys, "argv", [os.path.join(self.tmp, "nowhere", "tools")]),
+        ):
+            self.assertFalse(mgmt.install_mgmt({"jellyfin": {"apiKeyFile": "/k"}}, "/c", {}))
+        logged = " ".join(str(c.args[0]) for c in log.call_args_list)
+        self.assertIn("jellyfin-mgmt not found", logged)
+        self.assertEqual(os.listdir(self.tmpdir), [])
+
+    def test_binary_next_to_tools_when_not_on_path(self):
+        with (
+            mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
+            mock.patch.object(sys, "argv", [os.path.join(self.bin, "tools")]),
+        ):
+            self.assertEqual(mgmt.binary("arr"), os.path.join(self.bin, "arr-mgmt"))
+            self.assertTrue(mgmt.install_mgmt({"arr": {"radarr": {}}}, "/c", {}))
+        self.assertEqual(len(self.calls("arr")), 1)
+
+    def test_diff_shows_only_pending_services(self):
+        pending = {"FAKE_EXIT_JELLYFIN": "10", "FAKE_EXIT_FORGEJO": "10"}
+        with mock.patch.dict(os.environ, pending):
+            rows = dict(mgmt.diff_mgmt(server_config(), "/cfg"))
+        self.assertEqual(
+            rows,
+            {
+                "jellyfin": ["      UPDATE: something in jellyfin-mgmt"],
+                "forgejo": ["      UPDATE: something in forgejo-mgmt"],
+            },
+        )
+        for service in SERVICES:
+            calls = self.calls(service)
+            self.assertTrue(calls, service)
+            for call in calls:
+                self.assertEqual(call["argv"][-1], "--dry-run", service)
+        self.assertEqual(os.listdir(self.tmpdir), [])
+
+    def test_diff_reports_failures(self):
+        with mock.patch.dict(os.environ, {"FAKE_EXIT_JELLYFIN": "1"}):
+            rows = dict(mgmt.diff_mgmt({"jellyfin": {}, "bogus": {}}, "/cfg"))
+        self.assertEqual(rows["jellyfin"][-1], "    ! jellyfin-mgmt dry-run failed (exit 1)")
+        self.assertEqual(rows["bogus"], ["    ! unknown service 'bogus'"])
+
+    def test_show_diff_is_clean_when_packages_converged(self):
+        config = {"stateFile": f"{self.tmp}/state.json", "mgmt": {"jellyfin": {}}}
+        with mock.patch.object(diff_mod, "log") as log:
+            self.assertTrue(diff_mod.show_diff(config, self.tmp, ("mgmt",)))
+        self.assertNotIn("mgmt:", [c.args[0] for c in log.call_args_list])
+        with mock.patch.dict(os.environ, {"FAKE_EXIT_JELLYFIN": "10"}):
+            self.assertFalse(diff_mod.show_diff(config, self.tmp, ("mgmt",)))
+        self.assertEqual(len(self.calls("jellyfin")), 2)
+
+    def test_payload_write_failure_holds_only_that_service(self):
+        real = mgmt.tempfile.mkstemp
+
+        def mkstemp(prefix="", suffix=""):
+            if prefix.startswith("jellyfin"):
+                raise OSError(28, "No space left on device")
+            return real(prefix=prefix, suffix=suffix)
+
+        config = {"jellyfin": {}, "syncthing": {"configDir": "/st"}}
+        with mock.patch.object(mgmt.tempfile, "mkstemp", side_effect=mkstemp):
+            with mock.patch("tools.mgmt.log") as log:
+                self.assertFalse(mgmt.install_mgmt(config, "/cfg", {}))
+        logged = " ".join(str(c.args[0]) for c in log.call_args_list)
+        self.assertIn("jellyfin-mgmt: No space left on device", logged)
+        self.assertEqual(len(self.calls("syncthing")), 1)
 
 
 class GatingTest(unittest.TestCase):
@@ -36,394 +467,15 @@ class GatingTest(unittest.TestCase):
     def test_absent_section_is_a_no_op(self):
         self._deploy({}, {}).assert_not_called()
 
-    def test_state_alone_does_not_trigger_network(self):
-        # Nothing is deleted on the strength of state, so stale fingerprints
-        # must not wake the reconciler.
+    def test_empty_section_is_a_no_op_and_drops_old_state(self):
         state = {"mgmt": {"arr": {"fingerprints": {"x": "y"}}}}
-        self._deploy({}, state).assert_not_called()
-
-    def test_all_null_services_is_a_no_op(self):
-        self._deploy({"mgmt": {"jellyfin": None, "arr": None}}, {}).assert_not_called()
-
-    def test_null_service_is_unmanaged_next_to_real_one(self):
-        h = Harness(files={KEY: "k"})
-        h.server.on("GET", "/Library/VirtualFolders", [])
-        rows, ok, _ = h.run({**jellyfin(), "beszel": None, "bogus": None})
-        self.assertTrue(ok, rows)
-        self.assertEqual(rows, [])
-
-    def test_dropped_service_is_shown_once_and_released(self):
-        h = Harness(files={KEY: "k"})
-        h.server.on("GET", "/Library/VirtualFolders", [])
-        state = {"arr": {"fingerprints": {"x": "y"}}, "jellyfin": {}}
-        row = "  = arr removed from config; remote objects are kept"
-        rows, ok, _ = h.run(jellyfin(), state=state, apply=False)
-        self.assertTrue(ok, rows)
-        self.assertEqual(rows, [row])
-        with contextlib.redirect_stdout(io.StringIO()):
-            rows, ok, state = h.run(jellyfin(), state=state)
-        self.assertEqual(rows, [row])
-        self.assertNotIn("arr", state)
-        rows, _, _ = h.run(jellyfin(), state=state)
-        self.assertEqual(rows, [])
-
-    def test_absent_section_releases_state_without_network(self):
-        state = {"mgmt": {"arr": {"fingerprints": {"x": "y"}}}}
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            self._deploy({}, state).assert_not_called()
-        self.assertEqual(state["mgmt"], {})
-        self.assertIn("arr removed from config", out.getvalue())
-
-    def test_diff_shows_dropped_service_without_network(self):
-        import json
-        import os
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as tmp:
-            state_file = os.path.join(tmp, "state.json")
-            with open(state_file, "w") as f:
-                json.dump({"mgmt": {"beszel": {}}}, f)
-            out = io.StringIO()
-            with (
-                mock.patch.object(diff_mod, "diff_mgmt") as d,
-                contextlib.redirect_stdout(out),
-            ):
-                clean = diff_mod.show_diff({"stateFile": state_file}, "/tmp")
-            d.assert_not_called()
-            self.assertFalse(clean)
-            self.assertIn("beszel removed from config", out.getvalue())
-            with open(state_file) as f:
-                self.assertEqual(json.load(f), {"mgmt": {"beszel": {}}})
-
-    def test_present_section_runs(self):
-        self._deploy({"mgmt": jellyfin()}, {}).assert_called_once()
-
-    def test_diff_skips_absent_section(self):
-        with (
-            mock.patch.object(diff_mod, "diff_mgmt") as d,
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            diff_mod.show_diff({"stateFile": "/nonexistent/state.json"}, "/tmp")
-        d.assert_not_called()
-
-    def test_diff_renders_service_rows_and_reports_pending(self):
-        out = io.StringIO()
-        with (
-            mock.patch.object(diff_mod, "diff_mgmt", return_value=[("jellyfin", ["    + x"])]),
-            contextlib.redirect_stdout(out),
-        ):
-            clean = diff_mod.show_diff(
-                {"stateFile": "/nonexistent/state.json", "mgmt": jellyfin()}, "/tmp"
-            )
-        self.assertFalse(clean)
-        self.assertIn("jellyfin:", out.getvalue())
-
-    def test_failure_propagates_to_deploy(self):
-        with (
-            mock.patch.object(cli, "load_json", return_value={}),
-            mock.patch.object(cli, "migrate_state_file"),
-            mock.patch.object(cli, "save_json"),
-            mock.patch.object(cli, "state_lock"),
-            mock.patch.object(cli, "install_mgmt", return_value=False),
-        ):
-            self.assertFalse(cli._deploy({"mgmt": jellyfin()}, "/tmp"))
-
-
-class ReachabilityTest(unittest.TestCase):
-    def setUp(self):
-        self.h = Harness(files={KEY: "k3y-secret\n"})
-        self.h.server.down = True
-
-    def test_unreachable_retries_with_backoff_then_fails(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            rows, ok, _ = self.h.run({"jellyfin": {**jellyfin()["jellyfin"], "retries": 3}})
-        self.assertFalse(ok)
-        self.assertEqual(self.h.sleeps, [1, 2, 4])
-        self.assertTrue(any("unreachable after 4 attempt(s)" in r for r in rows))
-
-    def test_diff_does_not_wait_for_a_down_service(self):
-        rows, ok, _ = self.h.run(jellyfin(), apply=False)
-        self.assertEqual(self.h.sleeps, [])
-        self.assertEqual(len(self.h.server.calls), 1)
-        self.assertTrue(any("! " in r and "unreachable" in r for r in rows))
-
-    def test_one_service_down_does_not_stop_others(self):
-        # An unknown service fails on its own; jellyfin is still attempted.
-        config = {**jellyfin(), "bogus": {}}
-        with contextlib.redirect_stdout(io.StringIO()):
-            rows, ok, _ = self.h.run(config)
-        self.assertFalse(ok)
-        self.assertTrue(any("unknown service 'bogus'" in r for r in rows))
-        self.assertTrue(any("unreachable" in r for r in rows))
-
-    def test_writes_are_not_retried(self):
-        server = FakeServer()
-        server.down = True
-        sleeps = []
-        client = ApiClient(URL, label="t", retries=3, opener=server, sleep=sleeps.append)
-        with self.assertRaises(Unreachable):
-            client.request("POST", "/x", {"a": 1})
-        self.assertEqual(len(server.calls), 1)
-        self.assertEqual(sleeps, [])
-
-    def test_503_is_retried_for_reads(self):
-        server = FakeServer()
-        replies = iter([(503, None), (200, {"ok": True})])
-        server.on("GET", "/x", lambda b, q: next(replies))
-        client = ApiClient(URL, label="t", retries=2, opener=server, sleep=lambda s: None)
-        self.assertEqual(client.request("GET", "/x"), {"ok": True})
-
-
-class AuthAndSecretsTest(unittest.TestCase):
-    def test_auth_failure_fails_service_without_retry(self):
-        h = Harness(files={KEY: "k3y-secret"})
-        h.server.on("GET", "/Library/VirtualFolders", {"message": "nope"}, status=401)
-        rows, ok, _ = h.run(jellyfin(libraries=[]), apply=False)
-        self.assertFalse(ok)
-        self.assertEqual(len(h.server.calls), 1)
-        self.assertTrue(any("authentication failed (HTTP 401" in r for r in rows))
-
-    def test_inline_secret_is_rejected(self):
-        h = Harness()
-        rows, ok, _ = h.run({"jellyfin": {"baseUrl": URL, "apiKey": "plain"}}, apply=False)
-        self.assertFalse(ok)
-        self.assertEqual(h.server.calls, [])
-        self.assertTrue(any("use apiKeyFile" in r for r in rows))
-
-    def test_missing_secret_file_names_path_only(self):
-        h = Harness()
-        rows, ok, _ = h.run(jellyfin(), apply=False)
-        self.assertFalse(ok)
-        self.assertTrue(any(KEY in r for r in rows))
-        self.assertEqual(h.server.calls, [])
-
-    def test_secret_base_url_is_redacted(self):
-        h = Harness(files={KEY: "k", "/secrets/domain": "hidden-domain.example.org\n"})
-        h.server.down = True
-        cfg = jellyfin(baseUrl="http://jf.@DOMAIN@", baseUrlFiles={"DOMAIN": "/secrets/domain"})
-        rows, _, _ = h.run(cfg, apply=False)
-        self.assertTrue(h.server.urls[0].startswith("http://jf.hidden-domain.example.org/"))
-        self.assertFalse(any("hidden-domain" in r for r in rows))
-
-    def test_diff_never_mutates_state(self):
-        h = Harness(files={KEY: "k"})
-        h.server.on("GET", "/Library/VirtualFolders", [])
-        state = {"mgmt": {}}
-        with contextlib.redirect_stdout(io.StringIO()):
-            from tools.mgmt import diff_mgmt
-
-            with mock.patch("tools.mgmt.Context", h.factory):
-                diff_mgmt(jellyfin(libraries=[]), "/tmp", state)
-        self.assertEqual(state, {"mgmt": {}})
-
-
-class TruncationTest(unittest.TestCase):
-    def test_long_server_error_redacted_before_truncation(self):
-        from tools.mgmt.engine import MAX_LINE, Context
-
-        ctx = Context("x", apply=False, state={}, reader=lambda p: "s3cr3t-value-long")
-        ctx.secret("/s", "x")
-        ctx.fail("a" * (MAX_LINE - 10) + "s3cr3t-value-long")
-        (row,) = ctx.changes
-        self.assertNotIn("s3cr3t", row)
-        self.assertLessEqual(len(row), MAX_LINE + 4)
-
-
-class HttpErrorDetailTest(unittest.TestCase):
-    def test_error_body_detail_is_reported(self):
-        server = FakeServer().on("GET", "/x", {"message": "bad thing"}, status=400)
-        client = ApiClient(URL, label="t", opener=server)
-        with self.assertRaisesRegex(Exception, "HTTP 400.*bad thing"):
-            client.request("GET", "/x")
-
-    def test_allowed_status_returns_none(self):
-        server = FakeServer()
-        client = ApiClient(URL, label="t", opener=server)
-        from tools.mgmt.http import ABSENT
-
-        self.assertIs(client.request("GET", "/missing", allow=(404,)), ABSENT)
-
-    def test_urlerror_reason_reported(self):
-        def opener(req, timeout=None):
-            raise urllib.error.URLError("dns failure")
-
-        client = ApiClient(URL, label="t", opener=opener)
-        with self.assertRaisesRegex(Unreachable, "dns failure"):
-            client.request("GET", "/x")
-
-
-class FingerprintKeyTest(unittest.TestCase):
-    def setUp(self):
-        import tempfile
-
-        self._tmp = tempfile.TemporaryDirectory()
-        self.dir = self._tmp.name
-
-    def tearDown(self):
-        self._tmp.cleanup()
-
-    def test_key_created_0600_once_and_reused(self):
-        import os
-        import stat
-
-        from tools.mgmt.keys import key_path, load_key
-
-        path = key_path(os.path.join(self.dir, "state.json"))
-        self.assertIsNone(load_key(path, create=False))
-        self.assertFalse(os.path.exists(path))
-        key = load_key(path, create=True)
-        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
-        self.assertEqual(load_key(path, create=True), key)
-
-    def test_digest_is_keyed_hmac_not_plain_hash(self):
-        import hashlib
-
-        from tools.mgmt.engine import Context
-
-        a = Context("x", apply=True, state={}, fingerprint_key=b"a" * 64)
-        b = Context("x", apply=True, state={}, fingerprint_key=b"b" * 64)
-        a.record_secret(U, "id", "hunter2")
-        b.record_secret(U, "id", "hunter2")
-        da, db = a.state["fingerprints"]["id"], b.state["fingerprints"]["id"]
-        self.assertNotEqual(da, db)
-        self.assertNotIn(hashlib.sha256(b"hunter2").hexdigest(), (da, db))
-        self.assertNotIn("salt", a.state)
-        self.assertFalse(a.secret_changed(U, "id", "hunter2"))
-        self.assertFalse(a.secret_changed("HTTP://Svc.example.com/", "id", "hunter2"))
-        self.assertTrue(a.secret_changed("http://other.example.com", "id", "hunter2"))
-        self.assertTrue(a.secret_changed(U, "id", "other"))
-
-    def test_without_key_secrets_read_as_changed_and_nothing_recorded(self):
-        from tools.mgmt.engine import Context
-
-        ctx = Context("x", apply=True, state={"fingerprints": {"id": "zz"}})
-        self.assertTrue(ctx.secret_changed(U, "id", "v"))
-        ctx.record_secret(U, "id", "v")
-        self.assertEqual(ctx.state["fingerprints"], {"id": "zz"})
-
-    def test_state_file_written_0600(self):
-        import os
-        import stat
-
-        from tools.state import save_json
-
-        path = os.path.join(self.dir, "state.json")
-        with open(path, "w") as f:
-            f.write("{}")
-        os.chmod(path, 0o644)
-        save_json(path, {"a": 1})
-        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
-
-    def test_diff_does_not_create_key_but_deploy_does(self):
-        import os
-
-        from tools.mgmt import diff_mgmt, install_mgmt
-
-        key = os.path.join(self.dir, "mgmt.key")
-        h = Harness(files={KEY: "k"})
-        h.server.on("GET", "/Library/VirtualFolders", [])
-        with (
-            mock.patch("tools.mgmt.Context", h.factory),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            diff_mgmt(jellyfin(), "/tmp", {}, key)
-            self.assertFalse(os.path.exists(key))
-            install_mgmt(jellyfin(), "/tmp", {}, key)
-        self.assertTrue(os.path.exists(key))
-
-    def test_diff_leaves_loose_key_mode_and_reports_it(self):
-        import os
-        import stat
-
-        from tools.mgmt import diff_mgmt, install_mgmt
-
-        key = os.path.join(self.dir, "mgmt.key")
-        with open(key, "w") as f:
-            f.write("k" * 64)
-        os.chmod(key, 0o644)
-        before = os.stat(key)
-        listing = sorted(os.listdir(self.dir))
-        h = Harness(files={KEY: "k"})
-        h.server.on("GET", "/Library/VirtualFolders", [])
-        with (
-            mock.patch("tools.mgmt.Context", h.factory),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            out = diff_mgmt(jellyfin(), "/tmp", {}, key)
-            after = os.stat(key)
-            self.assertEqual(stat.S_IMODE(after.st_mode), 0o644)
-            self.assertEqual(
-                (after.st_mtime_ns, after.st_ctime_ns), (before.st_mtime_ns, before.st_ctime_ns)
-            )
-            self.assertEqual(sorted(os.listdir(self.dir)), listing)
-            self.assertTrue(any("0644 -> 0600" in r for _, rows in out for r in rows), out)
-            install_mgmt(jellyfin(), "/tmp", {}, key)
-        self.assertEqual(stat.S_IMODE(os.stat(key).st_mode), 0o600)
-
-
-class KeyFileErrorTest(unittest.TestCase):
-    def setUp(self):
-        import tempfile
-
-        self._tmp = tempfile.TemporaryDirectory()
-        self.key = f"{self._tmp.name}/mgmt.key"
-
-    def tearDown(self):
-        self._tmp.cleanup()
-
-    def test_truncated_key_is_an_error_row_not_a_crash(self):
-        from tools.mgmt import diff_mgmt, install_mgmt
-
-        with open(self.key, "w") as f:
-            f.write("short")
-        rows = diff_mgmt(jellyfin(), "/tmp", {}, self.key)
-        self.assertTrue(any("empty or truncated" in r for _, rs in rows for r in rs))
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertFalse(install_mgmt(jellyfin(), "/tmp", {}, self.key))
-
-    def test_deploy_continues_other_sections_on_bad_key(self):
-        with open(self.key, "w") as f:
-            f.write("")
-        with (
-            mock.patch.object(cli, "load_json", return_value={}),
-            mock.patch.object(cli, "migrate_state_file"),
-            mock.patch.object(cli, "save_json"),
-            mock.patch.object(cli, "state_lock"),
-            mock.patch.object(cli, "mgmt_key_path", return_value=self.key),
-            mock.patch.object(cli, "install_flatpak_packages", return_value=True) as fp,
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            ok = cli._deploy({"mgmt": jellyfin()}, "/tmp")
-        self.assertFalse(ok)
-        fp.assert_called_once()
-
-    def test_create_race_uses_the_winners_key(self):
-        import os
-
-        from tools.mgmt import keys
-
-        real_link = os.link
-
-        def racing_link(src, dst):
-            with open(dst, "w") as f:
-                f.write("w" * 64)
-            raise FileExistsError(17, "File exists", dst)
-
-        with mock.patch.object(keys.os, "link", racing_link):
-            self.assertEqual(keys.load_key(self.key, create=True), b"w" * 64)
-        self.assertEqual(os.listdir(self._tmp.name), ["mgmt.key"])
-        self.assertIs(os.link, real_link)
-
-
-class SubstitutionRedactionTest(unittest.TestCase):
-    def test_base_url_file_with_inner_newline_is_redacted(self):
-        h = Harness(files={KEY: "k", "/secrets/domain": "hid\nden.example.org\n"})
-        h.server.on("GET", "/Library/VirtualFolders", {"message": "x"}, status=500)
-        cfg = jellyfin(baseUrl="http://jf.@DOMAIN@/x", baseUrlFiles={"DOMAIN": "/secrets/domain"})
-        rows, ok, _ = h.run(cfg, apply=False)
-        self.assertFalse(ok)
-        self.assertTrue(h.server.urls[0].startswith("http://jf.hidden.example.org/"))
-        self.assertFalse(any("hidden.example" in r for r in rows), rows)
+        self._deploy({"mgmt": {}}, state).assert_not_called()
+        self.assertNotIn("mgmt", state)
+
+    def test_configured_section_runs(self):
+        install = self._deploy({"mgmt": {"jellyfin": {}}}, {})
+        install.assert_called_once()
+        self.assertEqual(install.call_args.args[:2], ({"jellyfin": {}}, "/tmp"))
 
 
 if __name__ == "__main__":

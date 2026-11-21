@@ -1,8 +1,30 @@
 """Declarative sync logic for Jellyfin libraries and network configuration."""
 
+import os
 import sys
 
 from client import JellyfinClient
+
+
+# `sync --dry-run` exits with this when it would change something, 0 when not.
+PENDING_EXIT = 10
+CHANGES = []
+
+
+def _change(message):
+    CHANGES.append(message)
+    print(message, file=sys.stderr)
+
+
+def read_api_key(config):
+    """`apiKey` inline, or read from the `apiKeyFile` path."""
+    if config.get("apiKeyFile"):
+        with open(os.path.expanduser(config["apiKeyFile"])) as f:
+            key = f.read().strip()
+        if not key:
+            raise ValueError(f"apiKeyFile {config['apiKeyFile']} is empty")
+        return key
+    return config["apiKey"]
 
 
 def sync_from_config(config, dry_run=False):
@@ -10,7 +32,8 @@ def sync_from_config(config, dry_run=False):
     Sync libraries and network configuration.
     Creates missing items, updates existing ones.
     """
-    client = JellyfinClient(config["baseUrl"], config["apiKey"])
+    CHANGES.clear()
+    client = JellyfinClient(config["baseUrl"], read_api_key(config))
 
     # Sync network configuration (bind address)
     if "networkConfig" in config:
@@ -31,7 +54,7 @@ def _sync_network_config(client: JellyfinClient, network_config: dict, dry_run: 
     print("=== Network Configuration Sync ===", file=sys.stderr)
 
     if set(current_addresses) != set(desired_addresses):
-        print("  UPDATE: LocalNetworkAddresses", file=sys.stderr)
+        _change("  UPDATE: LocalNetworkAddresses")
         print(f"    Current: {current_addresses}", file=sys.stderr)
         print(f"    Desired: {desired_addresses}", file=sys.stderr)
         if not dry_run:
@@ -81,25 +104,20 @@ def _sync_libraries(
             paths_changed = current_paths != desired_paths
 
             if paths_changed:
-                print(
-                    f"  UPDATE: {name} (paths: {current_paths} -> {desired_paths})",
-                    file=sys.stderr,
-                )
+                _change(f"  UPDATE: {name} (paths: {current_paths} -> {desired_paths})")
                 if not dry_run:
                     client.update_library_paths(name, current_paths_list, paths)
             else:
                 print(f"  OK: {name} (no changes)", file=sys.stderr)
         else:
-            print(f"  CREATE: {name} (type: {library_type})", file=sys.stderr)
+            _change(f"  CREATE: {name} (type: {library_type})")
             if not dry_run:
                 client.create_library(
                     name=name, paths=paths, collection_type=library_type
                 )
 
     # Sync library options (after all libraries are created/updated)
-    if "libraryOptions" in desired or any(
-        "libraryOptions" in lib for lib in desired_libraries.values()
-    ):
+    if any("libraryOptions" in lib for lib in desired_libraries.values()):
         print("", file=sys.stderr)
         print("=== Library Options Sync ===", file=sys.stderr)
         for name, desired in desired_libraries.items():
@@ -143,7 +161,7 @@ def _sync_libraries(
                     )
 
             if options_changed:
-                print(f"  UPDATE: {name} library options", file=sys.stderr)
+                _change(f"  UPDATE: {name} library options")
                 for change in changes:
                     print(f"    {change}", file=sys.stderr)
                 if not dry_run:
