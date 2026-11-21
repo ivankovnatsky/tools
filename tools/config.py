@@ -217,6 +217,49 @@ def _unique_key_loader():
             self._check_duplicate_keys(node)
             return super().construct_document(node)
 
+        def flatten_mapping(self, node):
+            # PyYAML 6.0.4 dedupes merged pairs by key-string identity, so an
+            # interned key from `<<:` beats a nested mapping's own override.
+            # Keep the 6.0.3 semantics so results don't depend on the version.
+            merge = []
+            index = 0
+            while index < len(node.value):
+                key_node, value_node = node.value[index]
+                if key_node.tag == "tag:yaml.org,2002:merge":
+                    del node.value[index]
+                    if isinstance(value_node, yaml.MappingNode):
+                        self.flatten_mapping(value_node)
+                        merge.extend(value_node.value)
+                    elif isinstance(value_node, yaml.SequenceNode):
+                        submerge = []
+                        for subnode in value_node.value:
+                            if not isinstance(subnode, yaml.MappingNode):
+                                raise yaml.constructor.ConstructorError(
+                                    "while constructing a mapping",
+                                    node.start_mark,
+                                    f"expected a mapping for merging, but found {subnode.id}",
+                                    subnode.start_mark,
+                                )
+                            self.flatten_mapping(subnode)
+                            submerge.append(subnode.value)
+                        for value in reversed(submerge):
+                            merge.extend(value)
+                    else:
+                        raise yaml.constructor.ConstructorError(
+                            "while constructing a mapping",
+                            node.start_mark,
+                            "expected a mapping or list of mappings for merging,"
+                            f" but found {value_node.id}",
+                            value_node.start_mark,
+                        )
+                elif key_node.tag == "tag:yaml.org,2002:value":
+                    key_node.tag = "tag:yaml.org,2002:str"
+                    index += 1
+                else:
+                    index += 1
+            if merge:
+                node.value = merge + node.value
+
         def _check_duplicate_keys(self, root):
             stack, visited = [root], set()
             while stack:
