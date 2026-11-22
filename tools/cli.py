@@ -1035,6 +1035,43 @@ def apply(config, scope, only, approve, update):
 
 
 @main.command()
+@click.argument("configs", nargs=-1, required=True, type=click.Path())
+@click.option(
+    "--platform",
+    type=click.Choice(["darwin", "linux"]),
+    help="Platform to check sections against (default: this machine's).",
+)
+@click.option(
+    "--config-dir",
+    type=click.Path(file_okay=False),
+    help="Directory relative sources resolve against (default: a directory argument "
+    "itself, else the file's directory).",
+)
+def validate(configs, platform, config_dir):
+    """Check config files load and validate, without reading the system."""
+    failed = 0
+    for path in configs:
+        try:
+            if os.path.isdir(path):
+                loaded = load_config_dir(path)
+            else:
+                loaded = load_config(path)
+            check_platform_sections(loaded, platform)
+            base = os.path.abspath(config_dir) if config_dir else _resolve_config_dir([path])
+            resolved = resolve_config(loaded, base)
+            held = null_section_errors(resolved)
+            if held:
+                raise ConfigError("; ".join(e for errs in held.values() for e in errs))
+        except (ConfigError, OSError, TypeError, ValueError) as exc:
+            failed += 1
+            log(f"FAIL {path}: {exc}", Color.RED)
+        else:
+            log(f"ok   {path}", Color.GREEN)
+    if failed:
+        sys.exit(1)
+
+
+@main.command()
 @click.option("--config", multiple=True, default=["."])
 @click.option(
     "--scope", multiple=True, type=click.Choice(ALL_SECTIONS), help="Diff only these sections."
