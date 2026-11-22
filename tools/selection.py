@@ -360,6 +360,8 @@ class _Files:
                 item["onChange"] = e.on_change
             if e.on_update:
                 item["onUpdate"] = e.on_update
+            if e.check:
+                item["check"] = e.check
             if e.skip:
                 item["skip"] = True
             if not e.backup:

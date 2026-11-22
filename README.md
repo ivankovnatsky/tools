@@ -108,9 +108,10 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
   uid 0 back). That child is a plain `tools deploy --approve` as the user: same
   config resolution, the user's state file, `HOME`/`USER`/`LOGNAME`/`SHELL`
   from the user's account, no `TMPDIR` or `SUDO_*` variables.
-- Then, as root: `files` entries the user cannot write, `launchd` daemons,
-  `defaults` `system:` keys, `settingsctl` host settings and `users` login
-  shells. Their records go under `root` in the user's state file, saved by a
+- Then, as root, in this order (`ROOT_SECTIONS` in `tools/privilege.py`):
+  `nixDarwin`, `files` entries the user cannot write, `users` login shells,
+  `settingsctl` host settings, then those files' `onChange` hooks, then
+  `launchd` daemons and `defaults` `system:` keys. Their records go under `root` in the user's state file, saved by a
   child dropped to the user, so the file stays the user's. Root writes nothing else under the user's home:
   a daemon whose plist, log dir, log files or
   `workingDirectory` falls under it is an error (other daemons still deploy).
@@ -237,8 +238,8 @@ Notable keys:
   can write the directory where the walk stopped. Otherwise it is a root-owned
   system file, deployed only
   by `sudo tools deploy` and tracked in root's records. It takes only `source`,
-  `target`, `mode` and `secrets`; a target in a directory a non-root user can
-  change is refused. A target not owned by root is replaced even when its
+  `target`, `mode`, `secrets` and `onChange` (run as root, see below); a target
+  in a directory a non-root user can change is refused. A target not owned by root is replaced even when its
   content matches. As the user, deploy and diff leave it alone and print one
   note listing the system files that differ (and any it cannot read to
   check). The usual move-aside rule applies
@@ -277,7 +278,47 @@ Notable keys:
   changed; templates run theirs after every phase). Unchanged deploys,
   removals and `tools diff` never run it; diff lists it as `run onChange`. A
   failing command fails the deploy, the written file stays, and the command is
-  retried on each deploy until it succeeds or is no longer declared.
+  retried on each deploy until it succeeds or is no longer declared. Commands
+  retried from an earlier deploy run first, then new ones in entry order
+  (directory entries first); keep a check and the command it guards in one
+  `onChange` (`a && b`). On a system entry it runs as root once the root
+  phase has written everything before its first service section (`launchd`
+  daemons, later systemd; `ROOT_SERVICES` in `tools/privilege.py`), as NixOS
+  runs its triggers after activation and before units; root retries only
+  commands system entries declare. Removing an entry does not run its hook.
+  That is how changed `/etc` files are applied, e.g.:
+
+  ```yaml
+  files:
+    - { source: etc/locale.gen, target: /etc/locale.gen, onChange: locale-gen }
+    - source: etc/sysctl.d/90-desktop.conf
+      target: /etc/sysctl.d/90-desktop.conf
+      onChange: sysctl --system
+    - source: etc/udev/rules.d/90-desktop.rules
+      target: /etc/udev/rules.d/90-desktop.rules
+      check: udevadm verify %s
+      onChange: udevadm control --reload && udevadm trigger
+    - source: etc/sysusers.d/desktop.conf
+      target: /etc/sysusers.d/desktop.conf
+      onChange: systemd-sysusers
+    - source: etc/tmpfiles.d/desktop.conf
+      target: /etc/tmpfiles.d/desktop.conf
+      onChange: systemd-tmpfiles --create /etc/tmpfiles.d/desktop.conf
+    - source: etc/ssh/sshd_config.d/desktop.conf
+      target: /etc/ssh/sshd_config.d/desktop.conf
+      check: sshd -t -f %s
+      onChange: systemctl try-reload-or-restart sshd
+  ```
+- `check: "<shell command with %s>"` (on `source`/`target` entries, user or
+  system) runs before new content is written: tools writes the content to a
+  private temp file (0600, same basename), runs the command via `/bin/sh -c`
+  with every `%s` replaced by that path (quoted), and writes the target only
+  when it exits 0. On failure the old file stays, the entry fails (so its
+  `onChange` does not run) and the deploy fails; the next deploy checks again.
+  A chmod-only or unchanged deploy runs no check; `tools diff` lists it as
+  `check first:` and never runs it. A check sees only the new file: one that
+  depends on other files (an `Include`, a `source` line) is checked against
+  what is on disk now. See "Sensitive Linux targets" below.
 - `onUpdate: "<shell command>"` (on `files:` entries) runs only on
   `deploy --update` with `files` in scope, after the section converges, whether
   or not the entry changed: once per distinct command, however many entries or
@@ -309,6 +350,25 @@ Notable keys:
   ```
 
 - `vars` — placeholder values for every other section; see below.
+
+### Sensitive Linux targets
+
+tools keeps no generations and offers no rollback, so it stops before it
+breaks: a change it cannot show is safe is refused, not applied. These targets
+can leave a host unbootable, unreachable or locked out; give them a `check:`
+when a checker exists, and deploy them on their own (`--only`) first:
+
+| Target | Breaks | `check:` |
+|---|---|---|
+| bootloader (`/boot/loader/`, `/etc/kernel/cmdline`) | boot | none; keep a known-good entry |
+| `/etc/mkinitcpio.conf(.d)`, initramfs | boot, LUKS unlock | `bash -n %s` (syntax only) |
+| `/etc/fstab` | boot (emergency shell) | `findmnt --verify --tab-file %s` |
+| `/etc/crypttab` | boot, LUKS unlock | none |
+| `/etc/modprobe.d`, `/etc/modules-load.d` | boot, GPU, network | none |
+| `/etc/ssh/sshd_config(.d)` | remote access | `sshd -t -f %s` |
+| network (`/etc/NetworkManager/`, `/etc/nftables.conf`, resolv.conf) | remote access, DNS | `nft -c -f %s` (nftables) |
+| `/etc/sudoers(.d)`, users, `/etc/shells`, PAM | admin access, login | `visudo -cf %s` (sudoers) |
+| `/etc/pacman.conf`, pacman keyring | updates, installs | `pacman-conf --config %s` (exit on a bad file unverified) |
 
 ## Vars and placeholders
 

@@ -623,23 +623,13 @@ def _run_root_sections(
     held = _hold_null_sections(config, active & set(privilege.ROOT_SECTIONS))
     active = active - held
     success = not held
-    # First: nix-darwin's /etc links and daemons go before files and daemons replace them.
-    if "nixDarwin" in active and nix_darwin_has_work(config.get("nixDarwin")):
-        success &= install_nix_darwin(
-            config.get("nixDarwin"), full_state if full_state is not None else state, root=True
-        )
-    # Before daemons, whose restartOn may name these files.
-    if "files" in active and files_has_system_work(config.get("files"), state):
-        success &= install_files(config.get("files") or [], config_dir, state, system=True)
-    # After files, which may write /etc/shells.
-    if "users" in active and users_has_work(config.get("users"), state):
-        success &= install_users(config.get("users"), state)
-    if "settingsctl" in active and settingsctl_has_root_work(config.get("settingsctl"), state):
-        success &= install_settingsctl(config.get("settingsctl"), config.get("paths"), state=state)
-    if "launchd" in active and launchd_has_work(config.get("launchd"), state):
+    restarts: list = []
+    hooks: list = []
+
+    def launchd() -> bool:
         # A daemon created, updated or retried here starts fresh: no second restart later.
         done: set = set()
-        success &= install_launchd(
+        ok = install_launchd(
             config.get("launchd"),
             state,
             **sops_section.secrets_dir_kwargs(config.get("sops")),
@@ -648,15 +638,59 @@ def _run_root_sections(
         )
         if owed is not None:
             secrets_flow.settle_restarts(owed, done)
-    restarts: list = []
-    try:
-        if "defaults" in active and defaults_has_work(config.get("defaults"), state):
-            success &= install_defaults(
+        return ok
+
+    # (has work, run) per section; privilege.ROOT_SECTIONS holds the order.
+    steps = {
+        "nixDarwin": (
+            lambda: nix_darwin_has_work(config.get("nixDarwin")),
+            lambda: install_nix_darwin(
+                config.get("nixDarwin"), full_state if full_state is not None else state, root=True
+            ),
+        ),
+        "files": (
+            lambda: files_has_system_work(config.get("files"), state),
+            lambda: install_files(
+                config.get("files") or [], config_dir, state, system=True, defer=hooks
+            ),
+        ),
+        "users": (
+            lambda: users_has_work(config.get("users"), state),
+            lambda: install_users(config.get("users"), state),
+        ),
+        "settingsctl": (
+            lambda: settingsctl_has_root_work(config.get("settingsctl"), state),
+            lambda: install_settingsctl(
+                config.get("settingsctl"), config.get("paths"), state=state
+            ),
+        ),
+        "launchd": (lambda: launchd_has_work(config.get("launchd"), state), launchd),
+        "defaults": (
+            lambda: defaults_has_work(config.get("defaults"), state),
+            lambda: install_defaults(
                 config.get("defaults"), state, restarts=restarts, persist=persist
-            )
+            ),
+        ),
+    }
+    try:
+        for name in privilege.ROOT_SECTIONS:
+            if name in privilege.ROOT_SERVICES:
+                success &= _run_deferred(hooks)
+            has_work, run = steps[name]
+            if name in active and has_work():
+                success &= run()
+        success &= _run_deferred(hooks)
     finally:
         _finish_restarts(restarts, deferred)
     return success
+
+
+def _run_deferred(hooks: list) -> bool:
+    """Run (and drain) the root files' onChange runs `install_files` deferred."""
+    ok = True
+    while hooks:
+        ok &= hooks.pop(0)()
+    return ok
 
 
 def _run_sections(

@@ -402,6 +402,7 @@ def _diff_files(
         _dir_kept,
         _is_real_dir,
         _ordered,
+        _own_entries,
         _released_dir,
         _removable,
         _removal_order,
@@ -509,6 +510,8 @@ def _diff_files(
                         changes.append(diff_text)
             elif fp.action == "chmod":
                 changes.append(f"  ~ chmod {target} -> {oct(effective_mode)}")
+            if e.check and fp.action in ("create", "update", "replace"):
+                changes.append(f"    check first: {e.check}")
 
         if len(changes) > before:
             changes += [f"    notify: {u}" for u in e.restart_units]
@@ -578,13 +581,14 @@ def _diff_files(
                 if backup:
                     changes.append(f"  ~ restore {backup} -> {target}")
 
-    retried = pending_hooks(state, "files", declared_hooks(entries))
+    own = _own_entries(entries, system)
+    retried = pending_hooks(state, "files", declared_hooks(own))
     for command in retried:
         hooks[command] = None
     for command in hooks:
         changes.append(f"  ~ run onChange: {command}")
         if command in retried:
-            changes += _retried_notify_rows(entries, command)
+            changes += _retried_notify_rows(own, command)
     changes += [f"  ~ run onUpdate: {c}" for c in on_update if c not in held_updates]
     return changes
 
@@ -975,36 +979,44 @@ def _root_sections(
     active = set(scope) if scope else set(privilege.ROOT_SECTIONS)
     sections = []
     active -= _held_sections(config, active & set(privilege.ROOT_SECTIONS), sections)
-    if "nixDarwin" in active and nix_darwin_has_work(config.get("nixDarwin")):
-        owned = full_state if full_state is not None else state
-        changes = diff_nix_darwin(config.get("nixDarwin"), owned, root=True)
-        if changes:
-            sections.append(("nixDarwin", changes))
-    if "files" in active and files_has_system_work(config.get("files"), state):
-        changes = _diff_files(config.get("files") or [], config_dir, state, system=True)
-        if changes:
-            sections.append(("files", changes))
-    if "users" in active and users_has_work(config.get("users"), state):
-        changes = diff_users(config.get("users"), state)
-        if changes:
-            sections.append(("users", changes))
-    if "settingsctl" in active and settingsctl_has_root_work(config.get("settingsctl"), state):
-        changes = diff_settingsctl(config.get("settingsctl"), config.get("paths"), state=state)
-        if changes:
-            sections.append(("settingsctl", changes))
-    if "launchd" in active and launchd_has_work(config.get("launchd"), state):
-        changes = diff_launchd(
-            config.get("launchd"),
-            state,
-            **sops_section.secrets_dir_kwargs(config.get("sops")),
-        )
-        if changes:
-            sections.append(("launchd", changes))
     restarts: List[str] = []
-    if "defaults" in active and defaults_has_work(config.get("defaults"), state):
-        changes = diff_defaults(config.get("defaults"), state, restarts=restarts)
-        if changes:
-            sections.append(("defaults", changes))
+    # (has work, diff) per section; privilege.ROOT_SECTIONS holds the order.
+    steps = {
+        "nixDarwin": (
+            lambda: nix_darwin_has_work(config.get("nixDarwin")),
+            lambda: diff_nix_darwin(
+                config.get("nixDarwin"), full_state if full_state is not None else state, root=True
+            ),
+        ),
+        "files": (
+            lambda: files_has_system_work(config.get("files"), state),
+            lambda: _diff_files(config.get("files") or [], config_dir, state, system=True),
+        ),
+        "users": (
+            lambda: users_has_work(config.get("users"), state),
+            lambda: diff_users(config.get("users"), state),
+        ),
+        "settingsctl": (
+            lambda: settingsctl_has_root_work(config.get("settingsctl"), state),
+            lambda: diff_settingsctl(config.get("settingsctl"), config.get("paths"), state=state),
+        ),
+        "launchd": (
+            lambda: launchd_has_work(config.get("launchd"), state),
+            lambda: diff_launchd(
+                config.get("launchd"), state, **sops_section.secrets_dir_kwargs(config.get("sops"))
+            ),
+        ),
+        "defaults": (
+            lambda: defaults_has_work(config.get("defaults"), state),
+            lambda: diff_defaults(config.get("defaults"), state, restarts=restarts),
+        ),
+    }
+    for name in privilege.ROOT_SECTIONS:
+        has_work, diff = steps[name]
+        if name in active and has_work():
+            changes = diff()
+            if changes:
+                sections.append((name, changes))
     if restarts:
         sections.append(("restart", [f"  ~ restart {proc}" for proc in restarts]))
     return sections

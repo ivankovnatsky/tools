@@ -17,7 +17,17 @@ import traceback
 from dataclasses import dataclass
 from typing import Callable, Mapping, Optional
 
-ROOT_SECTIONS = ("launchd", "defaults", "files", "settingsctl", "users", "nixDarwin")
+# The root phase runs these in this order (deploy and diff alike):
+# - nixDarwin first: its /etc links and daemons go before files and daemons replace them.
+# - files before users (/etc/shells) and launchd daemons, so a service starts or
+#   restarts once with what it reads in place.
+# A system package section belongs before files (files' onChange hooks run packaged
+# binaries such as mkinitcpio or udevadm); a service section (systemd) after users
+# and in ROOT_SERVICES.
+ROOT_SECTIONS = ("nixDarwin", "files", "users", "settingsctl", "launchd", "defaults")
+# Root files' onChange hooks run once everything before the first of these is written
+# (as NixOS runs triggers after activation, before units), else at the end.
+ROOT_SERVICES = ("launchd",)
 
 SUDO_USER_ERROR = (
     "tools must not run as root directly; run it as your user, "

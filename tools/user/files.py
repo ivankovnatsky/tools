@@ -1,6 +1,9 @@
 import hashlib
 import os
+import shutil
 import stat
+import subprocess
+import tempfile
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
 from tools import privilege
@@ -28,12 +31,14 @@ from tools.fsutil import (
 from tools.log import Color, debug, log
 from tools.user import secrets_flow
 from tools.util import (
+    add_pending_hooks,
     format_diff_bytes,
     looks_like_secret,
     parse_on_change,
     pending_hooks,
     run_hooks,
     settle_hooks,
+    sh_quote,
 )
 
 
@@ -239,6 +244,36 @@ def plan_file(
     return FilePlan("update", existing=existing)
 
 
+def _passes_check(check: str, target: str, desired: bytes) -> bool:
+    """Run ``check`` via ``/bin/sh -c`` with every ``%s`` set to a private temp copy of
+    the new content (same basename as target); True when it exits 0."""
+    tmpdir = None
+    try:
+        tmpdir = tempfile.mkdtemp(prefix="tools-check-")
+        path = os.path.join(tmpdir, os.path.basename(target))
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(desired)
+        command = check.replace("%s", sh_quote(path))
+        log(f"files: check ({target}): {check}", Color.BLUE)
+        code = subprocess.run(["/bin/sh", "-c", command]).returncode
+    except OSError as e:
+        log(f"files: check failed ({e}); not writing {target}: {check}", Color.RED)
+        return False
+    finally:
+        # tools' own private temp dir (the copy and anything the check left), not a
+        # managed file: deleted, not trashed.
+        if tmpdir:
+            try:
+                shutil.rmtree(tmpdir)
+            except OSError as e:
+                log(f"files: could not remove {tmpdir}: {e}", Color.YELLOW)
+    if code != 0:
+        log(f"files: check failed (exit {code}); {target} left as is: {check}", Color.RED)
+        return False
+    return True
+
+
 def _copy_file(
     source: str,
     target: str,
@@ -248,10 +283,12 @@ def _copy_file(
     record=None,
     owner: Optional[int] = None,
     backup: bool = True,
+    check: Optional[str] = None,
 ) -> Tuple[Optional[bool], str]:
     """Copy source to target atomically, applying mode if provided.
 
-    ``owner`` and ``backup``: see `plan_file`.
+    ``owner`` and ``backup``: see `plan_file`. ``check``: new content is written only
+    when it passes (`_passes_check`); a failed check is an error and leaves the target.
 
     Returns (result, source_hash) where result is:
     True if written, False on error, None if up to date.
@@ -275,6 +312,9 @@ def _copy_file(
     source_hash = hashlib.sha256(desired).hexdigest()
     desired_mode = mode if mode is not None else stat.S_IMODE(os.stat(source).st_mode)
     fp = plan_file(target, desired, desired_mode, record, owner, backup)
+    if check and fp.action in ("create", "update", "replace"):
+        if not _passes_check(check, target, desired):
+            return False, source_hash
     try:
         dirname = os.path.dirname(target)
         if fp.action == "create" and dirname:
@@ -333,7 +373,7 @@ def _copy_file(
 
 
 SYSTEM_HINT = "run sudo tools deploy --scope files"
-SYSTEM_KEYS = {"source", "target", "mode", "secrets"}
+SYSTEM_KEYS = {"source", "target", "mode", "secrets", "onChange", "check"}
 SYSTEM_KEY_ERROR = "`system` is not needed: targets the user cannot write are system files"
 _KEYS = {
     "dir",
@@ -344,6 +384,7 @@ _KEYS = {
     "secrets",
     "onChange",
     "onUpdate",
+    "check",
     "skip",
     "backup",
     "restartUnits",
@@ -352,7 +393,7 @@ _KEYS = {
 
 def _system_entry_error(entry: Dict) -> Optional[str]:
     """Why a system entry (target the user cannot write) is invalid: root writes
-    only plain source/target files."""
+    only plain source/target files, optionally with an onChange it runs as root."""
     extra = sorted(set(entry) - SYSTEM_KEYS)
     if extra:
         return f"a system entry takes only {sorted(SYSTEM_KEYS)}, not {extra}: {entry!r}"
@@ -505,6 +546,7 @@ class Entry(NamedTuple):
     backup: bool = True
     restart_units: Tuple[str, ...] = ()
     unmounted: Optional[str] = None
+    check: Optional[str] = None
 
 
 def declared_hooks(entries, skipped: bool = False) -> set:
@@ -520,6 +562,26 @@ def declared_hooks(entries, skipped: bool = False) -> set:
         for e in entries
         if isinstance(e, dict) and isinstance(e.get("onChange"), str) and _skipped(e) == skipped
     }
+
+
+def _own_entries(entries, system: bool) -> list:
+    """The raw entries of this run (root's system entries, or the user's), so root never
+    retries a user's command nor owes its restarts, and the other way round. Classify
+    before writing: a chmod can change the answer. A target on an unmounted volume
+    can't be classified; both runs keep it, so its pending hook stays held."""
+    if not isinstance(entries, list):
+        return []
+    return [
+        e
+        for e in entries
+        if not isinstance(e, dict)
+        or is_system_entry(e) == system
+        or (
+            "dir" not in e
+            and isinstance(e.get("target"), str)
+            and bool(e["target"] and unmounted_volume(e["target"]))
+        )
+    ]
 
 
 def _skipped(entry: Dict) -> bool:
@@ -586,7 +648,7 @@ def _resolve_entries(
 
     An entry whose target is an absolute path in a directory the invoking user
     cannot write (nearest existing ancestor) is a root-owned system file
-    (``source``, ``target``, ``mode?``, ``secrets?``),
+    (``source``, ``target``, ``mode?``, ``secrets?``, ``onChange?`` run as root),
     deployed only by root (`sudo tools deploy`). ``system`` selects which kind is
     resolved; the other kind is still validated.
 
@@ -630,8 +692,15 @@ def _resolve_entries(
         try:
             on_change = parse_on_change(entry.get("onChange"), f"entry {entry!r}")
             on_update = parse_on_change(entry.get("onUpdate"), f"entry {entry!r}", "onUpdate")
+            check = parse_on_change(entry.get("check"), f"entry {entry!r}", "check")
         except ValueError as e:
             errors.append(str(e))
+            continue
+        if check is not None and ("%s" not in check or "source" not in entry or "dir" in entry):
+            errors.append(
+                f"`check` needs `%s` (the new content's path) and a `source`/`target` entry: "
+                f"{entry!r}"
+            )
             continue
         try:
             units = tuple(secrets_flow.parse_restart_units(entry.get("restartUnits"), "files"))
@@ -736,6 +805,7 @@ def _resolve_entries(
                     skip,
                     backup,
                     units,
+                    check=check,
                 )
             )
             continue
@@ -767,7 +837,8 @@ def _owe_restarts(
     entries, resolved: List[Entry], rewritten: set, retried: set, state: Dict
 ) -> None:
     """restartUnits of entries rewritten this run, or whose earlier failed onChange was
-    retried (also when the entry no longer resolves), once their onChange succeeded."""
+    retried (also when the entry no longer resolves), once their onChange succeeded.
+    ``entries`` are this run's raw entries only (see `_own_entries`)."""
     failed = set(((state.get("onChange") or {}).get("files")) or {})
     owed: Dict[str, List[str]] = {}
     for e in resolved:
@@ -897,8 +968,12 @@ def install_files(
     private_root: Optional[str] = None,
     update: bool = False,
     system: bool = False,
+    defer: Optional[list] = None,
 ) -> bool:
     """Deploy files declared in the `files:` config section.
+
+    With ``defer`` (root's run), onChange hooks don't run here: they are recorded as
+    owed and a callable that runs them (returning success) is appended to ``defer``.
 
     ``system`` (root under `sudo tools deploy`, with root's state) deploys only
     entries whose target directory the user cannot write; otherwise those are left alone
@@ -927,6 +1002,9 @@ def install_files(
     resolved, errors = _resolve_entries(entries, config_dir, system)
     # Classified before anything is written: a chmod below can change the answer.
     others = other_run_targets(entries, config_dir, system)
+    own = _own_entries(entries, system)
+    declared_cmds = declared_hooks(own)
+    held_cmds = declared_hooks(own, skipped=True)
     for err in errors:
         log(f"files: {err}", Color.RED)
         success = False
@@ -981,6 +1059,7 @@ def install_files(
                 record=record,
                 owner=0 if system else None,
                 backup=e.backup,
+                check=e.check,
             )
             if source_hash and result is not False:
                 managed[target] = _record(target, source_hash)
@@ -1105,12 +1184,20 @@ def install_files(
         merged.update(managed)
         state["files"] = merged
 
-    retried = set(pending_hooks(state, "files", declared_hooks(entries)))
-    settled = settle_hooks(
-        state, "files", hooks, declared_hooks(entries), declared_hooks(entries, skipped=True)
-    )
-    success &= settled
-    _owe_restarts(entries, resolved, rewritten, retried, state)
+    retried = set(pending_hooks(state, "files", declared_cmds))
+
+    def settle() -> bool:
+        ok = settle_hooks(state, "files", hooks, declared_cmds, held_cmds)
+        _owe_restarts(own, resolved, rewritten, retried, state)
+        return ok
+
+    if defer is not None:
+        add_pending_hooks(state, "files", hooks)
+        defer.append(settle)
+        settled = True
+    else:
+        settled = settle()
+        success &= settled
 
     if update:
         # An entry that failed to resolve may declare the same command.

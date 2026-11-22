@@ -135,7 +135,7 @@ class ResolveTest(SystemFilesBase):
     def test_invalid_system_entries_are_errors_in_both_runs(self):
         source = {"source": "etc/shells"}
         bad = {
-            "onChange": {**source, "target": self.target, "onChange": "true"},
+            "restartUnits": {**source, "target": self.target, "restartUnits": ["launchd:x"]},
             "onUpdate": {**source, "target": self.target, "onUpdate": "true"},
             "directory": {"target": os.path.join(self.etc, "d"), "directory": True},
         }
@@ -244,6 +244,385 @@ class RootDeployTest(SystemFilesBase):
         self.assertTrue(ok)
         self.assertFalse(os.path.exists(user_target))
         self.assertEqual(list(state["files"]), [self.target])
+
+
+class RootHookTest(SystemFilesBase):
+    """onChange on a system entry runs as root, after root writes the file."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = os.path.join(self.tmp, "hooks.log")
+        _write(os.path.join(self.config_dir, "etc/locale.gen"), "en_US.UTF-8 UTF-8\n")
+        self.locale = os.path.join(self.etc, "locale.gen")
+        self.entries = [
+            {"source": "etc/locale.gen", "target": self.locale, "onChange": self.hook("gen")},
+            {**self.entries[0], "onChange": self.hook("shells")},
+        ]
+
+    def hook(self, name):
+        return f"echo {name} >> {self.log}"
+
+    def ran(self):
+        return _read(self.log).split() if os.path.exists(self.log) else []
+
+    def deploy(self, state, entries=None, system=True):
+        # Files the test writes count as root's, so an unchanged file stays unchanged.
+        with self.as_root(), mock.patch.object(files, "_uid", return_value=0):
+            return _quiet(
+                files.install_files,
+                self.entries if entries is None else entries,
+                self.config_dir,
+                state,
+                system=system,
+            )
+
+    def test_runs_after_write_in_entry_order_once(self):
+        self.assertEqual(files._resolve_entries(self.entries, self.config_dir, True)[1], [])
+        state = {}
+        with self.as_root():
+            rows, _ = _quiet(diff._diff_files, self.entries, self.config_dir, state, system=True)
+        self.assertIn(f"  ~ run onChange: {self.hook('gen')}", rows)
+        self.assertEqual(self.ran(), [])
+        ok, out = self.deploy(state)
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["gen", "shells"])
+        ok, out = self.deploy(state)
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["gen", "shells"])
+        _write(os.path.join(self.config_dir, "etc/locale.gen"), "uk_UA.UTF-8 UTF-8\n")
+        self.deploy(state)
+        self.assertEqual(self.ran(), ["gen", "shells", "gen"])
+
+    def test_user_run_never_runs_system_hooks(self):
+        state = {}
+        ok, out = self.deploy(state, system=False)
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), [])
+        rows, _ = _quiet(diff._diff_files, self.entries, self.config_dir, state)
+        self.assertFalse(any("run onChange" in r for r in rows), rows)
+
+    def test_failed_hook_is_retried_by_root(self):
+        flag = os.path.join(self.tmp, "flag")
+        hook = f"if [ -e {flag} ]; then {self.hook('gen')}; else touch {flag}; exit 3; fi"
+        entries = [{**self.entries[0], "onChange": hook}]
+        state = {}
+        ok, out = self.deploy(state, entries)
+        self.assertFalse(ok)
+        self.assertIn("onChange failed (exit 3)", out)
+        self.assertEqual(_read(self.locale), "en_US.UTF-8 UTF-8\n")
+        self.assertEqual(state["onChange"], {"files": {hook: [self.locale]}})
+        ok, out = self.deploy(state, entries)
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["gen"])
+        self.assertNotIn("onChange", state)
+
+    def test_root_does_not_retry_a_command_only_user_entries_declare(self):
+        user_target = os.path.join(self.home, "u.conf")
+        cmd = self.hook("user")
+        entries = [{"source": "etc/shells", "target": user_target, "onChange": cmd}]
+        state = {"onChange": {"files": {cmd: [self.target]}}}
+        with self.as_root():
+            rows, _ = _quiet(diff._diff_files, entries, self.config_dir, state, system=True)
+        self.assertEqual(rows, [])
+        ok, out = self.deploy(state, entries)
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), [])
+        self.assertNotIn("onChange", state)
+
+    def test_root_retry_owes_no_restarts_of_user_entries(self):
+        cmd = self.hook("gen")
+        user_target = os.path.join(self.home, "u.conf")
+        entries = self.entries[:1] + [
+            {
+                "source": "etc/shells",
+                "target": user_target,
+                "onChange": cmd,
+                "restartUnits": ["launchd:org.example.user"],
+            }
+        ]
+        _write(self.locale, "en_US.UTF-8 UTF-8\n")
+        state = {
+            "files": {},
+            "onChange": {"files": {cmd: [self.locale]}},
+        }
+        with self.as_root(), mock.patch.object(files, "_uid", return_value=0):
+            rows, _ = _quiet(diff._diff_files, entries, self.config_dir, state, system=True)
+        self.assertIn(f"  ~ run onChange: {cmd}", rows)
+        self.assertFalse(any("notify" in r for r in rows), rows)
+        ok, out = self.deploy(state, entries)
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["gen"])
+        self.assertEqual(secrets_flow.pending_restarts(state), {})
+
+    def test_user_run_does_not_retry_a_command_only_system_entries_declare(self):
+        cmd = self.hook("gen")
+        state = {"onChange": {"files": {cmd: ["(earlier deploy)"]}}}
+        ok, out = self.deploy(state, system=False)
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), [])
+        self.assertNotIn("onChange", state)
+
+
+class DeferredHookTest(RootHookTest):
+    """Root's run defers its hooks; they are owed in state until they run."""
+
+    def deploy_deferred(self, state):
+        later = []
+        with self.as_root(), mock.patch.object(files, "_uid", return_value=0):
+            ok, out = _quiet(
+                files.install_files, self.entries, self.config_dir, state, system=True, defer=later
+            )
+        return ok, out, later
+
+    def test_hooks_wait_for_the_caller_and_stay_owed(self):
+        state = {}
+        ok, out, later = self.deploy_deferred(state)
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), [])
+        self.assertEqual(
+            state["onChange"],
+            {"files": {self.hook("gen"): [self.locale], self.hook("shells"): [self.target]}},
+        )
+        self.assertEqual(len(later), 1)
+        ok, out = _quiet(later[0])
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["gen", "shells"])
+        self.assertNotIn("onChange", state)
+
+    def test_owed_hooks_run_on_the_next_deploy_when_the_first_never_ran_them(self):
+        state = {}
+        self.deploy_deferred(state)
+        ok, out, later = self.deploy_deferred(state)
+        self.assertTrue(ok, out)
+        _quiet(later[0])
+        self.assertEqual(self.ran(), ["gen", "shells"])
+        self.assertNotIn("onChange", state)
+
+    def test_a_fresh_hook_owes_no_restarts_of_a_rejected_entry_sharing_it(self):
+        cmd = self.hook("gen")
+        self.entries[1].update(onChange=cmd, restartUnits=["launchd:org.example.shells"])
+        state = {}
+        ok, out, later = self.deploy_deferred(state)
+        self.assertFalse(ok)
+        self.assertIn("not ['restartUnits']", out)
+        ok, out = _quiet(later[0])
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["gen"])
+        self.assertEqual(secrets_flow.pending_restarts(state), {})
+
+
+class CheckTest(SystemFilesBase):
+    """check: runs against a temp copy of the new content before the target is replaced."""
+
+    def setUp(self):
+        super().setUp()
+        self.target = os.path.join(self.home, "app.conf")
+        self.log = os.path.join(self.tmp, "check.log")
+        self.ran = os.path.join(self.tmp, "ran")
+        _write(os.path.join(self.config_dir, "app.conf"), "good\n")
+
+    def entry(self, check, **extra):
+        return {"source": "app.conf", "target": self.target, "check": check, **extra}
+
+    def deploy(self, entries, state):
+        return _quiet(files.install_files, entries, self.config_dir, state)
+
+    def test_passing_check_sees_the_new_content_then_writes(self):
+        check = f"grep -q good %s && basename %s >> {self.log} && cp %s {self.log}.copy"
+        state = {}
+        rows, _ = _quiet(diff._diff_files, [self.entry(check)], self.config_dir, state)
+        self.assertIn(f"    check first: {check}", rows)
+        self.assertFalse(os.path.exists(self.log))
+        ok, out = self.deploy([self.entry(check)], state)
+        self.assertTrue(ok, out)
+        self.assertEqual(_read(self.target), "good\n")
+        self.assertEqual(_read(self.log), "app.conf\n")
+        self.assertEqual(_read(self.log + ".copy"), "good\n")
+
+    def test_failing_check_keeps_the_old_file_and_skips_on_change(self):
+        _write(self.target, "old\n")
+        entry = self.entry("grep -q nope %s", onChange=f"touch {self.ran}")
+        state = {"files": {self.target: files._record(self.target, "x")}}
+        ok, out = self.deploy([entry], state)
+        self.assertFalse(ok)
+        self.assertIn("check failed (exit 1)", out)
+        self.assertEqual(_read(self.target), "old\n")
+        self.assertFalse(os.path.exists(self.target + ".tools"))
+        self.assertFalse(os.path.exists(self.ran))
+        self.assertNotIn("onChange", state)
+
+    def test_failing_check_never_creates_the_target(self):
+        ok, out = self.deploy([self.entry("false %s")], {})
+        self.assertFalse(ok)
+        self.assertFalse(os.path.exists(self.target))
+
+    def test_no_check_when_unchanged_or_chmod_only(self):
+        state = {}
+        self.assertTrue(self.deploy([self.entry("true %s")], state)[0])
+        check = f"echo ran >> {self.log}; true %s"
+        self.assertTrue(self.deploy([self.entry(check)], state)[0])
+        self.assertTrue(self.deploy([self.entry(check, mode="0600")], state)[0])
+        self.assertFalse(os.path.exists(self.log))
+
+    def test_temp_copy_is_removed(self):
+        check = f"echo %s > {self.log}"
+        self.assertTrue(self.deploy([self.entry(check)], {})[0])
+        path = _read(self.log).strip()
+        self.assertFalse(os.path.exists(path))
+        self.assertFalse(os.path.exists(os.path.dirname(path)))
+
+    def test_check_leftovers_and_unwritable_tmpdir_fail_only_the_entry(self):
+        check = f"touch %s.swp && echo %s > {self.log}"
+        self.assertTrue(self.deploy([self.entry(check)], {})[0])
+        self.assertFalse(os.path.exists(os.path.dirname(_read(self.log).strip())))
+        os.remove(self.target)
+        with mock.patch.object(files.tempfile, "mkdtemp", side_effect=PermissionError("ro")):
+            ok, out = self.deploy([self.entry("true %s")], {})
+        self.assertFalse(ok)
+        self.assertIn("check failed (ro)", out)
+        self.assertFalse(os.path.exists(self.target))
+
+    def test_invalid_check_is_a_config_error(self):
+        bad = [
+            self.entry("sshd -t"),
+            self.entry(""),
+            {"target": os.path.join(self.home, "d"), "directory": True, "check": "true %s"},
+            {"dir": "tree", "check": "true %s"},
+        ]
+        os.makedirs(os.path.join(self.config_dir, "tree"), exist_ok=True)
+        for entry in bad:
+            with self.subTest(entry=entry):
+                resolved, errors = files._resolve_entries([entry], self.config_dir)
+                self.assertEqual(resolved, [])
+                self.assertEqual(len(errors), 1, errors)
+
+    def test_system_entry_takes_check(self):
+        target = os.path.join(self.etc, "shells")
+        entry = {"source": "etc/shells", "target": target, "check": "grep -q sh %s"}
+        resolved, errors = files._resolve_entries([entry], self.config_dir, system=True)
+        self.assertEqual(errors, [])
+        self.assertEqual(resolved[0].check, "grep -q sh %s")
+        with self.as_root():
+            ok, out = _quiet(files.install_files, [entry], self.config_dir, {}, system=True)
+        self.assertTrue(ok, out)
+        self.assertEqual(_read(target), "/bin/sh\n")
+
+
+class RootOrderTest(unittest.TestCase):
+    """privilege.ROOT_SECTIONS is the one place the root phase order lives."""
+
+    def test_deploy_runs_sections_in_root_sections_order(self):
+        names = {
+            "nixDarwin": "install_nix_darwin",
+            "files": "install_files",
+            "users": "install_users",
+            "settingsctl": "install_settingsctl",
+            "launchd": "install_launchd",
+            "defaults": "install_defaults",
+        }
+        self.assertEqual(set(names), set(privilege.ROOT_SECTIONS))
+        seen = []
+        with contextlib.ExitStack() as stack:
+            for has in (
+                "nix_darwin_has_work",
+                "files_has_system_work",
+                "users_has_work",
+                "settingsctl_has_root_work",
+                "launchd_has_work",
+                "defaults_has_work",
+            ):
+                stack.enter_context(mock.patch.object(cli, has, return_value=True))
+            for section, fn in names.items():
+                stack.enter_context(
+                    mock.patch.object(
+                        cli, fn, side_effect=lambda *a, _s=section, **k: seen.append(_s) or True
+                    )
+                )
+            ok = cli._run_root_sections({}, "/tmp", {}, set(privilege.ROOT_SECTIONS))
+        self.assertTrue(ok)
+        self.assertEqual(seen, list(privilege.ROOT_SECTIONS))
+
+    def test_root_file_hooks_run_before_the_first_service(self):
+        seen = []
+
+        def files_run(*a, defer=None, **k):
+            seen.append("files")
+            defer.append(lambda: seen.append("hooks") or True)
+            return True
+
+        others = {
+            "install_nix_darwin": "nixDarwin",
+            "install_users": "users",
+            "install_settingsctl": "settingsctl",
+            "install_launchd": "launchd",
+            "install_defaults": "defaults",
+        }
+        with contextlib.ExitStack() as stack:
+            for has in (
+                "nix_darwin_has_work",
+                "files_has_system_work",
+                "users_has_work",
+                "settingsctl_has_root_work",
+                "launchd_has_work",
+                "defaults_has_work",
+            ):
+                stack.enter_context(mock.patch.object(cli, has, return_value=True))
+            stack.enter_context(mock.patch.object(cli, "install_files", side_effect=files_run))
+            for fn, section in others.items():
+                stack.enter_context(
+                    mock.patch.object(
+                        cli, fn, side_effect=lambda *a, _s=section, **k: seen.append(_s) or True
+                    )
+                )
+            ok = cli._run_root_sections({}, "/tmp", {}, set(privilege.ROOT_SECTIONS))
+        self.assertTrue(ok)
+        self.assertEqual(
+            seen, ["nixDarwin", "files", "users", "settingsctl", "hooks", "launchd", "defaults"]
+        )
+
+    def test_root_file_hooks_run_at_the_end_without_services(self):
+        seen = []
+
+        def files_run(*a, defer=None, **k):
+            seen.append("files")
+            defer.append(lambda: seen.append("hooks") or False)
+            return True
+
+        with (
+            mock.patch.object(cli, "files_has_system_work", return_value=True),
+            mock.patch.object(cli, "users_has_work", return_value=True),
+            mock.patch.object(cli, "install_files", side_effect=files_run),
+            mock.patch.object(
+                cli, "install_users", side_effect=lambda *a, **k: seen.append("users") or True
+            ),
+        ):
+            ok = cli._run_root_sections({}, "/tmp", {}, {"files", "users"})
+        self.assertFalse(ok)
+        self.assertEqual(seen, ["files", "users", "hooks"])
+
+    def test_diff_lists_sections_in_root_sections_order(self):
+        names = {
+            "nixDarwin": "diff_nix_darwin",
+            "files": "_diff_files",
+            "users": "diff_users",
+            "settingsctl": "diff_settingsctl",
+            "launchd": "diff_launchd",
+            "defaults": "diff_defaults",
+        }
+        with contextlib.ExitStack() as stack:
+            for has in (
+                "nix_darwin_has_work",
+                "files_has_system_work",
+                "users_has_work",
+                "settingsctl_has_root_work",
+                "launchd_has_work",
+                "defaults_has_work",
+            ):
+                stack.enter_context(mock.patch.object(diff, has, return_value=True))
+            for section, fn in names.items():
+                stack.enter_context(mock.patch.object(diff, fn, return_value=[f"  ~ {section}"]))
+            sections = diff._root_sections({}, "/tmp", privilege.ROOT_SECTIONS, {})
+        self.assertEqual([name for name, _ in sections], list(privilege.ROOT_SECTIONS))
 
 
 class UserRunTest(SystemFilesBase):
@@ -368,6 +747,14 @@ class UnmountedVolumeTest(SystemFilesBase):
     def test_never_a_system_entry(self):
         self.assertFalse(files.is_system_entry(self.entries[0]))
 
+    def test_empty_target_is_a_config_error_not_a_crash(self):
+        entries = [{"source": "etc/shells", "target": ""}]
+        for system in (False, True):
+            with self.subTest(system=system), self.as_root():
+                self.assertEqual(files._own_entries(entries, system), [] if system else entries)
+                ok, out = _quiet(files.install_files, entries, self.config_dir, {}, system=system)
+                self.assertEqual(ok, system, out)
+
     def test_user_run_skips_and_keeps_the_record(self):
         rows, _ = _quiet(diff._diff_files, self.entries, self.config_dir, self.record)
         self.assertEqual(len(rows), 1)
@@ -443,6 +830,17 @@ class UnmountedVolumeTest(SystemFilesBase):
         self.assertTrue(_quiet(secrets_flow.run_template_hooks, raw, state)[0])
         self.assertFalse(os.path.exists(self.ran))
         self.assertEqual(state["onChange"], {"templates": {cmd: [self.target]}})
+
+    def test_root_holds_a_pending_hook_while_unmounted(self):
+        cmd = f"touch {self.ran}"
+        self.record["onChange"] = {"files": {cmd: [self.target]}}
+        with self.as_root():
+            ok, out = _quiet(
+                files.install_files, self.entries, self.config_dir, self.record, system=True
+            )
+        self.assertTrue(ok, out)
+        self.assertFalse(os.path.exists(self.ran))
+        self.assertEqual(self.record["onChange"], {"files": {cmd: [self.target]}})
 
     def test_diff_keeps_undeclared_record_under_a_stub_dir(self):
         stub = os.path.dirname(self.target)
