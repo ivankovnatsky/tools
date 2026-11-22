@@ -1285,8 +1285,15 @@ just release       # bump patch version, tag, GitHub release
 Remote repo created:
 
 ```console
-gh repo create ivankovnatsky/tools --public \
+gh repo create ivankovnatsky/tools --private \
   --description "Declarative configuration manager"
+```
+
+An existing public repo is switched with:
+
+```console
+gh repo edit ivankovnatsky/tools --visibility private \
+  --accept-visibility-change-consequences
 ```
 
 Cloned locally:
