@@ -1136,6 +1136,65 @@ users:
   current user and `SUDO_USER`. Any other user that leaves config is left as is.
   Any config error holds the section.
 
+### users on Linux
+
+On Linux (not NixOS, whose activation owns accounts) the same section takes
+`uid`, `shell`, `create`, `home`, `groups` and `linger`; `deleteHome` is an
+error there.
+
+```yaml
+users:
+  jane:
+    uid: 1000
+    shell: /usr/bin/fish       # usermod -s
+    groups: [wheel, video]     # supplementary; gpasswd -a
+    linger: true               # loginctl enable-linger
+  guest:
+    uid: 1001                  # required with create; 1000 or higher
+    create: true               # useradd -m -U, no password
+    home: /home/guest          # create only; default /home/NAME
+```
+
+- Service users and standalone groups go in sysusers.d files, the way
+  packages ship them (sysusers.d is not meant for human users); `users`
+  never runs systemd-sysusers:
+
+  ```yaml
+  files:
+    - source: etc/sysusers.d/desktop.conf
+      target: /etc/sysusers.d/desktop.conf
+      onChange: systemd-sysusers
+  ```
+
+  sysusers never changes or deletes existing entries, so a removed line
+  leaves its user or group. Put memberships in groups that file adds in the
+  file too (`m USER GROUP`), so they don't depend on when the hook runs.
+- Groups and linger tools set are recorded in root's state and undone when
+  they leave config (or the user does); `linger: false` disables linger either
+  way. Memberships and linger set by hand stay. A missing group fails
+  `deploy`; `diff` only warns.
+- A created account that leaves config is deleted with `userdel` without `-r`;
+  a lingering one gets `loginctl disable-linger` first and is deleted on a
+  later deploy (its user manager counts as a session). Its home, mail spool and other files are
+  never touched. Deletion is refused while the user has a login session
+  (`loginctl list-sessions`) or when that check cannot run; userdel itself
+  refuses while the user has processes. The record stays for the next deploy.
+  Its uid is kept as retired (`retired: {uid: name}` in state): creating
+  another name with that uid fails, so it cannot inherit the old files; the
+  same name and uid coming back reuses the kept home (`useradd -M`). Two
+  created accounts may not share a home, and every ancestor of a new home
+  must be an existing root-owned directory no other account can write (never
+  inside another account's home or a world-writable dir like `/tmp`).
+- No rollback, so a possible lockout stops with an error: root, uids below
+  1000, the current user, `SUDO_USER` and the last member of `wheel` or `sudo`
+  are never deleted; the invoking user and a last member are never removed
+  from `wheel` or `sudo`.
+- TODO: the deleted account's private-group gid is not reserved, so a later
+  group may get it and with it group access to the kept files.
+- TODO: group and linger records are keyed by name only, so a different
+  account later given a managed name could lose groups or linger tools added
+  to the old one.
+
 ## plist
 
 `plist:` sets single keys in plist files an app owns, such as a

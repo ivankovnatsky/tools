@@ -206,9 +206,17 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(self._install(SERVER, account(), root=False), (True, []))
         log.assert_not_called()
 
-    def test_not_macos(self):
-        with mock.patch.object(users.sys, "platform", "linux"):
+    def test_other_platform_skips(self):
+        with mock.patch.object(users.sys, "platform", "freebsd14"):
             self.assertEqual(self._install(SERVER, account()), (True, []))
+
+    def test_linux_dispatches(self):
+        with (
+            mock.patch.object(users.sys, "platform", "linux"),
+            mock.patch("tools.user.users_linux.install_users", return_value=True) as inst,
+        ):
+            self.assertEqual(self._install(SERVER, account()), (True, []))
+        inst.assert_called_once_with(SERVER, None, True, run=mock.ANY)
 
     def test_diff(self):
         getpwnam = getpwnam_of(account(), account("bob", 600))

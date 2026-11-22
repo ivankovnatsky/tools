@@ -1,4 +1,4 @@
-"""Expected uid and login shell of macOS user accounts; creates and deletes opted-in ones.
+"""Expected uid and login shell of user accounts; creates and deletes opted-in ones.
 
 Config shape::
 
@@ -25,6 +25,8 @@ config. Unrecorded accounts, root, uids below 501, the current user and
 SUDO_USER are never deleted. A user tools did not create that leaves config
 is left as is. Without sudo, `deploy` and `diff` read the accounts and print
 a note.
+
+Linux (not NixOS) runs tools.user.users_linux instead, with its own keys.
 """
 
 import os
@@ -38,6 +40,8 @@ from tools.log import Color, log
 from tools.util import run_command
 
 KEYS = ("uid", "shell", "create", "deleteHome")
+LINUX_KEYS = ("uid", "shell", "create", "home", "groups", "linger")
+LINUX_MIN_UID = 1000
 SHELLS_FILE = "/etc/shells"
 DSCL = "/usr/bin/dscl"
 CREATEHOMEDIR = "/usr/sbin/createhomedir"
@@ -55,13 +59,15 @@ def _name_error(name) -> Optional[str]:
     return None
 
 
-def _entry_errors(entry) -> List[str]:
+def _entry_errors(entry, linux: bool = False) -> List[str]:
+    keys = LINUX_KEYS if linux else KEYS
+    min_uid = LINUX_MIN_UID if linux else MIN_UID
     if not isinstance(entry, dict) or not entry:
-        return [f"must be a mapping with {' and/or '.join(KEYS)}"]
+        return [f"must be a mapping with {' and/or '.join(keys)}"]
     errors = []
-    unknown = set(entry) - set(KEYS)
+    unknown = set(entry) - set(keys)
     if unknown:
-        errors.append(f"unknown keys {sorted(unknown, key=str)} (expected {list(KEYS)})")
+        errors.append(f"unknown keys {sorted(unknown, key=str)} (expected {list(keys)})")
     uid = entry.get("uid")
     if "uid" in entry and (isinstance(uid, bool) or not isinstance(uid, int) or uid < 0):
         errors.append("uid: must be a non-negative integer")
@@ -70,20 +76,47 @@ def _entry_errors(entry) -> List[str]:
         not isinstance(shell, str) or not os.path.isabs(shell) or "\n" in shell
     ):
         errors.append("shell: must be an absolute path")
-    for key in ("create", "deleteHome"):
+    for key in ("create", "deleteHome", "linger"):
         if key in entry and not isinstance(entry[key], bool):
             errors.append(f"{key}: must be true or false")
+    if linux:
+        errors += _linux_entry_errors(entry)
     if entry.get("create") is True:
-        if not isinstance(uid, int) or isinstance(uid, bool) or uid < MIN_UID:
-            errors.append(f"create: needs uid, at least {MIN_UID}")
+        if not isinstance(uid, int) or isinstance(uid, bool) or uid < min_uid:
+            hint = "; service users go in sysusers.d files" if linux else ""
+            errors.append(f"create: needs uid, at least {min_uid}{hint}")
     elif "deleteHome" in entry:
         errors.append("deleteHome: only applies with create: true")
+    elif "home" in entry:
+        errors.append("home: only applies with create: true")
     return errors
 
 
-def parse(raw) -> Tuple[Dict[str, Dict], List[str]]:
-    """Validate `users`. Returns ({name: {uid?, shell?}}, errors); any error holds the
-    whole section."""
+def _linux_entry_errors(entry) -> List[str]:
+    errors = []
+    home = entry.get("home")
+    if "home" in entry and (
+        not isinstance(home, str)
+        or not os.path.isabs(home)
+        or os.path.normpath(home) != home
+        or home == "/"
+        or any(c in home for c in ":\n")
+    ):
+        errors.append("home: must be a normalized absolute path other than /")
+    groups = entry.get("groups")
+    if "groups" in entry:
+        if not isinstance(groups, list) or any(_name_error(g) for g in groups):
+            errors.append("groups: must be a list of group names")
+        elif len(set(groups)) != len(groups):
+            errors.append("groups: lists a group twice")
+        elif any("," in g for g in groups):
+            errors.append("groups: names must not contain ','")
+    return errors
+
+
+def parse(raw, linux: bool = False) -> Tuple[Dict[str, Dict], List[str]]:
+    """Validate `users`. Returns ({name: entry}, errors); any error holds the whole
+    section. linux selects the Linux keys."""
     if raw is None:
         return {}, []
     if not isinstance(raw, dict):
@@ -94,7 +127,7 @@ def parse(raw) -> Tuple[Dict[str, Dict], List[str]]:
         if why:
             errors.append(f"{name!r}: {why}")
             continue
-        errors += [f"{name}: {e}" for e in _entry_errors(entry)]
+        errors += [f"{name}: {e}" for e in _entry_errors(entry, linux)]
     seen: Dict[int, str] = {}
     for name, entry in raw.items():
         if isinstance(entry, dict) and entry.get("create") is True and "uid" in entry:
@@ -217,12 +250,12 @@ def created(state: Optional[Dict]) -> Dict[str, Dict]:
     return records if isinstance(records, dict) else {}
 
 
-def _protected(name: str, uid: int) -> Optional[str]:
+def _protected(name: str, uid: int, min_uid: int = MIN_UID) -> Optional[str]:
     """Why name/uid must never be deleted, or None."""
     if name == "root" or uid == 0:
         return "is root"
-    if uid < MIN_UID:
-        return f"has uid {uid}, below {MIN_UID}"
+    if uid < min_uid:
+        return f"has uid {uid}, below {min_uid}"
     if uid == os.getuid():
         return "is the current user"
     try:
@@ -332,7 +365,10 @@ def plan_delete(
 
 
 def has_work(raw, state: Optional[Dict] = None) -> bool:
-    return raw is not None or bool(created(state))
+    section = (state or {}).get("users")
+    if not isinstance(section, dict):
+        return raw is not None
+    return raw is not None or any(section.get(k) for k in ("created", "groups", "linger"))
 
 
 def _is_root() -> bool:
@@ -367,6 +403,10 @@ def diff_users(
     getpwnam: Callable = pwd.getpwnam,
     getpwuid: Callable = pwd.getpwuid,
 ) -> List[str]:
+    if sys.platform.startswith("linux"):
+        from tools.user import users_linux
+
+        return users_linux.diff_users(raw, state, root)
     if sys.platform != "darwin":
         return []
     spec, errors = parse(raw)
@@ -472,8 +512,12 @@ def install_users(
     getpwuid: Callable = pwd.getpwuid,
     run: Optional[Callable] = None,
 ) -> bool:
+    if sys.platform.startswith("linux"):
+        from tools.user import users_linux
+
+        return users_linux.install_users(raw, state, root, run=run)
     if sys.platform != "darwin":
-        log("users: skipping, not macOS", Color.YELLOW)
+        log("users: skipping, not macOS or Linux", Color.YELLOW)
         return True
     spec, errors = parse(raw)
     for err in errors:

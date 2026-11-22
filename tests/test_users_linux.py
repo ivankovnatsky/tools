@@ -1,0 +1,604 @@
+import grp
+import os
+import pwd
+import tempfile
+import unittest
+from unittest import mock
+
+import trash_fake
+
+from tools import privilege
+from tools.user import users, users_linux
+
+setUpModule = trash_fake.start
+tearDownModule = trash_fake.stop
+
+FISH = "/usr/bin/fish"
+BASH = "/bin/bash"
+INVOKER = privilege.Invoker(True, 1000, "/home/jane", "jane")
+
+
+def account(name="jane", uid=1000, shell=BASH, gid=None):
+    gid = uid if gid is None else gid
+    return pwd.struct_passwd((name, "x", uid, gid, "", f"/home/{name}", shell))
+
+
+def group(name, gid, *members):
+    return grp.struct_group((name, "x", gid, list(members)))
+
+
+class Fake:
+    """In-memory passwd, group and linger dir behind a users_linux.System."""
+
+    def __init__(
+        self, accounts=(), groups=(), linger=(), homes=None, sessions=(), shell_error=None
+    ):
+        self.shell_error = shell_error or (lambda _path, _pw: None)
+        self.accounts = {a.pw_name: a for a in accounts}
+        self.groups = {g.gr_name: g for g in groups}
+        self.linger = set(linger)
+        self.homes = {"/": (0o40755, 0), "/home": (0o40755, 0), **(homes or {})}
+        self.sessions = sessions
+
+    def system(self):
+        def getpwnam(name):
+            return self.accounts[name]
+
+        def getpwuid(uid):
+            for a in self.accounts.values():
+                if a.pw_uid == uid:
+                    return a
+            raise KeyError(uid)
+
+        def lstat(path):
+            if path not in self.homes:
+                raise FileNotFoundError(path)
+            mode, uid = self.homes[path]
+            return os.stat_result((mode, 0, 0, 0, uid, uid, 0, 0, 0, 0))
+
+        return users_linux.System(
+            getpwnam=getpwnam,
+            getpwuid=getpwuid,
+            getgrnam=lambda name: self.groups[name],
+            getpwall=lambda: list(self.accounts.values()),
+            local_uid=lambda name: self.accounts[name].pw_uid if name in self.accounts else None,
+            lingering=lambda name: name in self.linger,
+            lstat=lstat,
+            shells=lambda: [BASH, FISH],
+            shell_error=self.shell_error,
+            protected=lambda n, u: users._protected(n, u, users_linux.MIN_UID),
+            sessions=self._sessions,
+        )
+
+    def _sessions(self):
+        if isinstance(self.sessions, Exception):
+            raise self.sessions
+        return list(self.sessions)
+
+
+class LinuxCase(unittest.TestCase):
+    def setUp(self):
+        for patch in (
+            mock.patch.object(users_linux, "is_nixos", return_value=False),
+            mock.patch.object(users.os, "getuid", return_value=0),
+            mock.patch.object(users.privilege, "invoker", return_value=INVOKER),
+            mock.patch.object(users_linux.privilege, "invoker", return_value=INVOKER),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def install(self, raw, state, fake, fail=()):
+        commands = []
+
+        def run(cmd, env=None, cwd=None):
+            commands.append(cmd)
+            return (1, "", "boom") if cmd in fail else (0, "", "")
+
+        with mock.patch.object(users_linux, "log"):
+            ok = users_linux.install_users(raw, state, root=True, sys_=fake.system(), run=run)
+        return ok, commands
+
+    def diff(self, raw, state, fake):
+        return users_linux.diff_users(raw, state, root=True, sys_=fake.system())
+
+
+class ParseTest(unittest.TestCase):
+    def test_linux_keys(self):
+        raw = {
+            "jane": {"uid": 1000, "shell": FISH, "groups": ["wheel"], "linger": True},
+            "guest": {"uid": 1001, "create": True, "home": "/srv/guest"},
+        }
+        self.assertEqual(users.parse(raw, linux=True), (raw, []))
+
+    def test_linux_errors(self):
+        for raw in (
+            {"g": {"uid": 1001, "create": True, "deleteHome": True}},
+            {"g": {"uid": 999, "create": True}},
+            {"g": {"uid": 1001, "home": "/x"}},
+            {"g": {"uid": 1001, "create": True, "home": "rel"}},
+            {"g": {"uid": 1001, "create": True, "home": "/"}},
+            {"g": {"uid": 1001, "create": True, "home": "/a/../b"}},
+            {"g": {"groups": "wheel"}},
+            {"g": {"groups": ["wheel", "wheel"]}},
+            {"g": {"groups": ["-x"]}},
+            {"g": {"groups": ["a,b"]}},
+            {"g": {"linger": "yes"}},
+        ):
+            spec, errors = users.parse(raw, linux=True)
+            self.assertEqual(spec, {}, raw)
+            self.assertTrue(errors, raw)
+
+    def test_linux_keys_rejected_on_macos(self):
+        for raw in ({"g": {"groups": ["staff"]}}, {"g": {"linger": True}}):
+            self.assertTrue(users.parse(raw)[1], raw)
+
+    def test_local_uid_reads_passwd_file(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write("root:x:0:0::/root:/bin/bash\njane:x:1000:1000::/home/jane:/bin/bash\n")
+        self.addCleanup(os.unlink, f.name)
+        self.assertEqual(users_linux.local_uid("jane", f.name), 1000)
+        self.assertIsNone(users_linux.local_uid("bob", f.name))
+
+
+class ShellGroupsLingerTest(LinuxCase):
+    def test_shell_groups_linger(self):
+        fake = Fake([account()], [group("wheel", 998), group("video", 985, "jane")])
+        raw = {"jane": {"shell": FISH, "groups": ["wheel", "video"], "linger": True}}
+        state = {}
+        ok, commands = self.install(raw, state, fake)
+        self.assertTrue(ok)
+        self.assertEqual(
+            commands,
+            [
+                ["/usr/sbin/usermod", "-s", FISH, "jane"],
+                ["/usr/bin/gpasswd", "-a", "jane", "wheel"],
+                ["/usr/bin/loginctl", "enable-linger", "jane"],
+            ],
+        )
+        self.assertEqual(state["users"]["groups"], {"jane": ["wheel"]})
+        self.assertEqual(state["users"]["linger"], ["jane"])
+
+    def test_in_sync_runs_nothing(self):
+        fake = Fake([account(shell=FISH)], [group("wheel", 998, "jane")], linger=["jane"])
+        raw = {"jane": {"shell": FISH, "groups": ["wheel"], "linger": True}}
+        self.assertEqual(self.install(raw, {}, fake), (True, []))
+
+    def test_removes_only_groups_tools_added(self):
+        fake = Fake(
+            [account("bob", 1001)], [group("video", 985, "bob"), group("audio", 986, "bob")]
+        )
+        state = {"users": {"groups": {"bob": ["video"]}}}
+        ok, commands = self.install({"bob": {"groups": []}}, state, fake)
+        self.assertTrue(ok)
+        self.assertEqual(commands, [["/usr/bin/gpasswd", "-d", "bob", "video"]])
+        self.assertEqual(state["users"]["groups"], {})
+
+    def test_user_leaving_config_drops_tools_groups_and_linger(self):
+        fake = Fake([account("bob", 1001)], [group("video", 985, "bob")], linger=["bob"])
+        state = {"users": {"groups": {"bob": ["video"]}, "linger": ["bob"]}}
+        ok, commands = self.install({}, state, fake)
+        self.assertTrue(ok)
+        self.assertEqual(
+            commands,
+            [
+                ["/usr/bin/gpasswd", "-d", "bob", "video"],
+                ["/usr/bin/loginctl", "disable-linger", "bob"],
+            ],
+        )
+        self.assertFalse(users.has_work(None, state))
+
+    def test_hand_set_linger_kept_unless_false(self):
+        fake = Fake([account()], linger=["jane"])
+        self.assertEqual(self.install({"jane": {"uid": 1000}}, {}, fake), (True, []))
+        ok, commands = self.install({"jane": {"linger": False}}, {}, fake)
+        self.assertEqual(commands, [["/usr/bin/loginctl", "disable-linger", "jane"]])
+
+    def test_never_removes_invoker_from_wheel(self):
+        fake = Fake([account()], [group("wheel", 998, "jane")])
+        state = {"users": {"groups": {"jane": ["wheel"]}}}
+        ok, commands = self.install({"jane": {"groups": []}}, state, fake)
+        self.assertEqual((ok, commands), (False, []))
+        self.assertEqual(state["users"]["groups"], {"jane": ["wheel"]})
+
+    def test_never_removes_last_wheel_member(self):
+        fake = Fake([account("bob", 1001)], [group("wheel", 998, "bob")])
+        state = {"users": {"groups": {"bob": ["wheel"]}}}
+        self.assertEqual(self.install({"bob": {"groups": []}}, state, fake), (False, []))
+
+    def test_never_deletes_last_wheel_member(self):
+        fake = Fake([account(), account("guest", 1001)], [group("wheel", 998, "guest")])
+        state = {"users": {"created": {"guest": {"uid": 1001, "home": "/home/guest"}}}}
+        self.assertEqual(self.install({}, state, fake), (False, []))
+        self.assertIn("guest", state["users"]["created"])
+
+    def test_primary_gid_counts_as_wheel_member(self):
+        made = {"guest": {"uid": 1001, "home": "/home/guest"}}
+        fake = Fake([account(), account("guest", 1001, gid=998)], [group("wheel", 998)])
+        state = {"users": {"created": dict(made)}}
+        self.assertEqual(self.install({}, state, fake), (False, []))
+        self.assertIn("guest", state["users"]["created"])
+        fake = Fake(
+            [account(), account("guest", 1001), account("bob", 1002, gid=998)],
+            [group("wheel", 998, "guest")],
+        )
+        state = {"users": {"created": dict(made)}}
+        self.assertEqual(self.install({}, state, fake), (True, [["/usr/sbin/userdel", "guest"]]))
+
+    def test_stale_wheel_name_is_not_a_member(self):
+        fake = Fake([account(), account("guest", 1001)], [group("wheel", 998, "guest", "ghost")])
+        state = {"users": {"created": {"guest": {"uid": 1001, "home": "/home/guest"}}}}
+        self.assertEqual(self.install({}, state, fake), (False, []))
+        self.assertIn("guest", state["users"]["created"])
+
+    def test_root_is_not_a_remaining_wheel_member(self):
+        fake = Fake(
+            [account("root", 0), account("bob", 1001)], [group("wheel", 998, "root", "bob")]
+        )
+        state = {"users": {"groups": {"bob": ["wheel"]}}}
+        self.assertEqual(self.install({"bob": {"groups": []}}, state, fake), (False, []))
+
+    def test_never_removes_every_wheel_member_at_once(self):
+        fake = Fake(
+            [account("bob", 1001), account("carol", 1002)], [group("wheel", 998, "bob", "carol")]
+        )
+        state = {"users": {"groups": {"bob": ["wheel"], "carol": ["wheel"]}}}
+        ok, commands = self.install({"bob": {"groups": []}, "carol": {"groups": []}}, state, fake)
+        self.assertFalse(ok)
+        self.assertEqual(commands, [["/usr/bin/gpasswd", "-d", "bob", "wheel"]])
+
+    def test_never_deletes_every_wheel_member_at_once(self):
+        fake = Fake(
+            [account(), account("bob", 1001), account("carol", 1002)],
+            [group("wheel", 998, "bob", "carol")],
+        )
+        made = {
+            "bob": {"uid": 1001, "home": "/home/bob"},
+            "carol": {"uid": 1002, "home": "/home/carol"},
+        }
+        state = {"users": {"created": made}}
+        ok, commands = self.install({}, state, fake)
+        self.assertFalse(ok)
+        self.assertEqual(commands, [["/usr/sbin/userdel", "bob"]])
+
+    def test_deletion_counts_against_wheel_removal(self):
+        fake = Fake(
+            [account(), account("bob", 1001), account("carol", 1002)],
+            [group("wheel", 998, "bob", "carol")],
+        )
+        state = {
+            "users": {
+                "created": {"bob": {"uid": 1001, "home": "/home/bob"}},
+                "groups": {"carol": ["wheel"]},
+            }
+        }
+        ok, commands = self.install({"carol": {"groups": []}}, state, fake)
+        self.assertFalse(ok)
+        self.assertEqual(commands, [["/usr/sbin/userdel", "bob"]])
+
+    def test_last_wheel_member_may_leave_sudo(self):
+        fake = Fake(
+            [account(), account("bob", 1001)],
+            [group("wheel", 998, "bob"), group("sudo", 27, "bob", "jane")],
+        )
+        state = {"users": {"groups": {"bob": ["sudo"]}}}
+        ok, commands = self.install({"bob": {"groups": []}}, state, fake)
+        self.assertEqual((ok, commands), (True, [["/usr/bin/gpasswd", "-d", "bob", "sudo"]]))
+
+    def test_missing_group_fails_deploy_warns_diff(self):
+        fake = Fake([account()])
+        raw = {"jane": {"groups": ["media"]}}
+        self.assertEqual(self.install(raw, {}, fake), (False, []))
+        self.assertEqual(self.diff(raw, {}, fake), ["  ? jane: no such group media"])
+
+    def test_failed_step_keeps_record(self):
+        fake = Fake([account("bob", 1001)], [group("video", 985, "bob")])
+        state = {"users": {"groups": {"bob": ["video"]}}}
+        ok, _ = self.install({}, state, fake, fail=[["/usr/bin/gpasswd", "-d", "bob", "video"]])
+        self.assertFalse(ok)
+        self.assertEqual(state["users"]["groups"], {"bob": ["video"]})
+
+
+GUEST = {"guest": {"uid": 1001, "create": True, "groups": ["video"], "linger": True}}
+
+
+class CreateDeleteTest(LinuxCase):
+    def test_create_with_useradd(self):
+        fake = Fake([account()], [group("video", 985)])
+        state = {}
+        ok, commands = self.install(GUEST, state, fake)
+        self.assertTrue(ok)
+        self.assertEqual(
+            commands,
+            [
+                ["/usr/sbin/useradd", "-u", "1001", "-U", "-s", BASH, "-d", "/home/guest",
+                 "-m", "-G", "video", "guest"],
+                ["/usr/bin/loginctl", "enable-linger", "guest"],
+            ],
+        )  # fmt: skip
+        recs = state["users"]
+        self.assertEqual(recs["created"], {"guest": {"uid": 1001, "home": "/home/guest"}})
+        self.assertEqual(recs["groups"], {"guest": ["video"]})
+        self.assertEqual(recs["linger"], ["guest"])
+
+    def test_create_refusals(self):
+        cases = (
+            Fake([account(), account("x", 1001)], [group("video", 985)]),
+            Fake([account()], [group("video", 985), group("guest", 1001)]),
+            Fake([account()], [group("video", 985)], homes={"/home/guest": (0o40755, 1001)}),
+            Fake([account()]),
+        )
+        for fake in cases:
+            state = {}
+            self.assertEqual(self.install(GUEST, state, fake), (False, []))
+            self.assertEqual(state["users"].get("created", {}), {})
+
+    def test_create_refuses_unusable_shell(self):
+        for why, warned in (("missing", True), ("is not executable by guest (/opt)", False)):
+            seen = []
+
+            def shell_error(path, pw, why=why):
+                seen.append((path, pw.pw_name, pw.pw_uid, pw.pw_dir))
+                return why
+
+            fake = Fake([account()], [group("video", 985)], shell_error=shell_error)
+            state = {}
+            ok, commands = self.install(GUEST, state, fake)
+            self.assertEqual((ok, commands), (warned, []))
+            self.assertEqual(seen, [(BASH, "guest", 1001, "/home/guest")])
+            self.assertEqual(state["users"].get("created", {}), {})
+
+    def test_delete_keeps_home_and_retires_uid(self):
+        fake = Fake([account(), account("guest", 1001)], linger=["guest"])
+        state = {
+            "users": {
+                "created": {"guest": {"uid": 1001, "home": "/home/guest"}},
+                "groups": {"guest": ["video"]},
+                "linger": ["guest"],
+            }
+        }
+        off = ["/usr/bin/loginctl", "disable-linger", "guest"]
+        self.assertEqual(
+            self.diff({}, state, fake),
+            ["  - disable linger for guest (account deleted on a later deploy)"],
+        )
+        self.assertEqual(self.install({}, state, fake), (True, [off]))
+        self.assertIn("guest", state["users"]["created"])
+        fake.linger.clear()
+        self.assertEqual(
+            self.diff({}, state, fake),
+            ["  - delete account guest (uid 1001), keep home /home/guest"],
+        )
+        self.assertEqual(self.install({}, state, fake), (True, [["/usr/sbin/userdel", "guest"]]))
+        self.assertEqual(state["users"]["retired"], {"1001": "guest"})
+        self.assertEqual(state["users"]["created"], {})
+        self.assertEqual(state["users"]["groups"], {})
+        self.assertEqual(state["users"]["linger"], [])
+
+    def test_replaced_account_groups_and_linger_untouched(self):
+        fake = Fake(
+            [account(), account("guest", 1005)], [group("video", 985, "guest")], linger=["guest"]
+        )
+        state = {
+            "users": {
+                "created": {"guest": {"uid": 1001, "home": "/home/guest"}},
+                "groups": {"guest": ["video"]},
+                "linger": ["guest"],
+            }
+        }
+        ok, commands = self.install({}, state, fake)
+        self.assertEqual((ok, commands), (True, []))
+
+    def test_vanished_account_uid_reserved_and_home_reused(self):
+        fake = Fake([account()], homes={"/home/guest": (0o40700, 1001)})
+        state = {"users": {"created": {"guest": {"uid": 1001, "home": "/home/guest"}}}}
+        ok, commands = self.install({"other": {"uid": 1001, "create": True}}, state, fake)
+        self.assertEqual((ok, commands), (False, []))
+        state = {"users": {"created": {"guest": {"uid": 1001, "home": "/home/guest"}}}}
+        ok, commands = self.install({"guest": {"uid": 1001, "create": True}}, state, fake)
+        self.assertTrue(ok)
+        self.assertEqual(commands[0][-2:], ["-M", "guest"])
+
+    def test_non_local_groups_never_removed(self):
+        fake = Fake([account("bob", 1001)], [group("video", 985, "bob")])
+        system = fake.system()
+        system.local_uid = lambda _name: None
+        state = {"users": {"groups": {"bob": ["video"]}}}
+        with mock.patch.object(users_linux, "log"):
+            ok = users_linux.install_users(
+                {"bob": {"groups": []}}, state, root=True, sys_=system, run=lambda c: (0, "", "")
+            )
+        self.assertFalse(ok)
+        self.assertEqual(state["users"]["groups"], {"bob": ["video"]})
+
+    def test_gone_account_forgets_all_records(self):
+        fake = Fake([account()])
+        state = {
+            "users": {
+                "created": {"guest": {"uid": 1001, "home": "/home/guest"}},
+                "groups": {"guest": ["video"]},
+                "linger": ["guest"],
+            }
+        }
+        self.assertEqual(self.install({}, state, fake), (True, []))
+        self.assertFalse(users.has_work(None, state))
+        self.assertEqual(state["users"]["retired"], {"1001": "guest"})
+
+    def test_replacement_back_in_config_keeps_hand_groups(self):
+        fake = Fake([account("guest", 1005)], [group("video", 985, "guest")], linger=["guest"])
+        state = {
+            "users": {
+                "created": {"guest": {"uid": 1001, "home": "/home/guest"}},
+                "groups": {"guest": ["video"]},
+                "linger": ["guest"],
+            }
+        }
+        ok, commands = self.install({"guest": {"shell": BASH}}, state, fake)
+        self.assertEqual((ok, commands), (True, []))
+
+    def test_linger_failure_keeps_account(self):
+        fake = Fake([account(), account("guest", 1001)], linger=["guest"])
+        state = {
+            "users": {
+                "created": {"guest": {"uid": 1001, "home": "/home/guest"}},
+                "linger": ["guest"],
+            }
+        }
+        off = ["/usr/bin/loginctl", "disable-linger", "guest"]
+        ok, commands = self.install({}, state, fake, fail=[off])
+        self.assertEqual((ok, commands), (False, [off]))
+        self.assertIn("guest", state["users"]["created"])
+
+    def test_partial_useradd_is_recorded(self):
+        fake = Fake([account()])
+        state = {}
+        raw = {"guest": {"uid": 1001, "create": True}}
+
+        def run(cmd, env=None, cwd=None):
+            fake.accounts["guest"] = account("guest", 1001)
+            return 12, "", "cannot create home"
+
+        with mock.patch.object(users_linux, "log"):
+            ok = users_linux.install_users(raw, state, root=True, sys_=fake.system(), run=run)
+        self.assertFalse(ok)
+        self.assertEqual(state["users"]["created"], {"guest": {"uid": 1001, "home": "/home/guest"}})
+        ok, commands = self.install(raw, state, fake)
+        self.assertEqual((ok, commands), (False, []))
+        fake.homes["/home/guest"] = (0o40700, 1001)
+        self.assertEqual(self.install(raw, state, fake), (True, []))
+
+    def test_vanished_account_recreated_with_new_uid_retires_old(self):
+        fake = Fake([account()])
+        state = {"users": {"created": {"guest": {"uid": 1001, "home": "/home/guest"}}}}
+        raw = {"guest": {"uid": 1005, "create": True, "home": "/home/guest2"}}
+        ok, _ = self.install(raw, state, fake)
+        self.assertTrue(ok)
+        self.assertEqual(state["users"]["retired"], {"1001": "guest"})
+
+    def test_logged_in_or_unknown_sessions_never_deleted(self):
+        for sessions in ([("1001", "guest")], OSError("no logind")):
+            fake = Fake([account(), account("guest", 1001)], sessions=sessions)
+            state = {"users": {"created": {"guest": {"uid": 1001, "home": "/home/guest"}}}}
+            self.assertEqual(self.install({}, state, fake), (False, []), sessions)
+            self.assertIn("guest", state["users"]["created"])
+
+    def test_sessions_parses_loginctl(self):
+        out = "  3 1000 jane seat0 tty2 active no -\nc1 1001 guest - pts/0\n"
+        self.assertEqual(
+            users_linux.sessions(lambda cmd: (0, out, "")), [("1000", "jane"), ("1001", "guest")]
+        )
+        with self.assertRaises(OSError):
+            users_linux.sessions(lambda cmd: (1, "", "Failed to connect to bus"))
+
+    def test_userdel_failure_keeps_record(self):
+        fake = Fake([account(), account("guest", 1001)])
+        state = {"users": {"created": {"guest": {"uid": 1001, "home": "/home/guest"}}}}
+        ok, _ = self.install({}, state, fake, fail=[["/usr/sbin/userdel", "guest"]])
+        self.assertFalse(ok)
+        self.assertIn("guest", state["users"]["created"])
+
+    def test_never_deletes_protected_or_unrecorded(self):
+        fake = Fake([account(), account("svc", 990), account("bob", 1002)])
+        state = {
+            "users": {
+                "created": {
+                    "jane": {"uid": 1000, "home": "/home/jane"},
+                    "svc": {"uid": 990, "home": "/var/lib/svc"},
+                }
+            }
+        }
+        ok, commands = self.install({}, state, fake)
+        self.assertEqual((ok, commands), (False, []))
+        self.assertEqual(set(state["users"]["created"]), {"jane", "svc"})
+
+    def test_retired_uid_not_reused_by_other_name(self):
+        fake = Fake([account()], [group("video", 985)])
+        state = {"users": {"retired": {"1001": "old"}}}
+        self.assertEqual(self.install(GUEST, state, fake), (False, []))
+
+    def test_same_name_back_reuses_kept_home(self):
+        fake = Fake([account()], homes={"/home/guest": (0o40700, 1001)})
+        state = {"users": {"retired": {"1001": "guest", "1005": "guest"}}}
+        ok, commands = self.install({"guest": {"uid": 1001, "create": True}}, state, fake)
+        self.assertTrue(ok)
+        self.assertEqual(
+            commands[0],
+            ["/usr/sbin/useradd", "-u", "1001", "-U", "-s", BASH, "-d", "/home/guest",
+             "-M", "guest"],
+        )  # fmt: skip
+        self.assertEqual(state["users"]["retired"], {"1005": "guest"})
+
+    def test_failed_create_skips_its_linger_only(self):
+        fake = Fake([account("bob", 1002)], [group("video", 985)])
+        raw = {**GUEST, "bob": {"shell": FISH}}
+        useradd = ["/usr/sbin/useradd", "-u", "1001", "-U", "-s", BASH, "-d", "/home/guest",
+                   "-m", "-G", "video", "guest"]  # fmt: skip
+        state = {}
+        ok, commands = self.install(raw, state, fake, fail=[useradd])
+        self.assertFalse(ok)
+        self.assertEqual(commands, [useradd, ["/usr/sbin/usermod", "-s", FISH, "bob"]])
+        self.assertEqual(state["users"].get("created", {}), {})
+
+    def test_same_name_new_uid_keeps_old_uid_retired(self):
+        fake = Fake([account()])
+        state = {"users": {"retired": {"1001": "guest"}}}
+        ok, _ = self.install({"guest": {"uid": 1005, "create": True}}, state, fake)
+        self.assertTrue(ok)
+        self.assertEqual(state["users"]["retired"], {"1001": "guest"})
+
+    def test_shared_home_refused(self):
+        fake = Fake([account()])
+        raw = {
+            "a": {"uid": 1001, "create": True},
+            "b": {"uid": 1002, "create": True, "home": "/home/a"},
+        }
+        self.assertEqual(self.install(raw, {}, fake), (False, []))
+
+    def test_wheel_kept_when_invoker_unknown(self):
+        fake = Fake([account("bob", 1001)], [group("wheel", 998, "bob")])
+        state = {"users": {"groups": {"bob": ["wheel"]}}}
+        with mock.patch.object(
+            users_linux.privilege, "invoker", side_effect=privilege.SudoUserError("x")
+        ):
+            self.assertEqual(self.install({"bob": {"groups": []}}, state, fake), (False, []))
+
+    def test_home_inside_user_home_refused(self):
+        fake = Fake([account()], homes={"/home/jane": (0o40700, 1000)})
+        raw = {"guest": {"uid": 1001, "create": True, "home": "/home/jane/guest"}}
+        self.assertEqual(self.install(raw, {}, fake), (False, []))
+
+    def test_home_below_root_owned_dir_in_user_home_refused(self):
+        homes = {"/home/jane": (0o40700, 1000), "/home/jane/x": (0o40755, 0)}
+        fake = Fake([account()], homes=homes)
+        raw = {"guest": {"uid": 1001, "create": True, "home": "/home/jane/x/guest"}}
+        self.assertEqual(self.install(raw, {}, fake), (False, []))
+
+    def test_home_below_writable_root_dir_refused(self):
+        for mode in (0o41777, 0o40777, 0o40775):
+            fake = Fake([account()], homes={"/srv": (0o40755, 0), "/srv/accounts": (mode, 0)})
+            raw = {"guest": {"uid": 1001, "create": True, "home": "/srv/accounts/guest"}}
+            self.assertEqual(self.install(raw, {}, fake), (False, []), oct(mode))
+
+    def test_create_needs_state(self):
+        fake = Fake([account()], [group("video", 985)])
+        self.assertEqual(self.install(GUEST, None, fake), (False, []))
+
+
+class PlatformTest(LinuxCase):
+    def test_nixos_skips(self):
+        with mock.patch.object(users_linux, "is_nixos", return_value=True):
+            ok, commands = self.install({"jane": {"shell": FISH}}, {}, Fake([account()]))
+            self.assertEqual((ok, commands), (True, []))
+            self.assertEqual(users_linux.diff_users({"jane": {"shell": FISH}}), [])
+
+    def test_user_mode_notes_only(self):
+        fake = Fake([account()])
+        with mock.patch.object(users_linux, "log") as log:
+            ok = users_linux.install_users(
+                {"jane": {"shell": FISH}}, None, root=False, sys_=fake.system(), run=None
+            )
+        self.assertTrue(ok)
+        self.assertIn("sudo tools deploy --scope users", log.call_args_list[0].args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
