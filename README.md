@@ -186,6 +186,13 @@ A config _directory_ needs a `machines/` subdirectory with one
 `machines/<hostname>.yaml` per host. Only that file and its `include:` files are
 read; nothing else in the directory is.
 
+`--machine NAME` (on `deploy`, `diff`, `status`, `validate` and `watch`) loads
+`machines/NAME.yaml` instead of the hostname's file, with sources still resolved
+against the config directory. Use it on a fresh machine whose hostname is not
+set yet: `sudo "$(command -v tools)" deploy --config . --machine my-mac`. A
+missing file is an error. If the machine config sets `settingsctl` `hostName`,
+the deploy sets the hostname, and later runs need no `--machine`.
+
 Any config file may declare `include: [relative/paths...]`; includes are
 resolved relative to the including file and merged underneath it. Scalars
 from the including file win and mappings recurse. Lists a section manages

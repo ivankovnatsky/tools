@@ -17,6 +17,7 @@ from tools.config import (
     pin_hostname,
     resolve_config,
     rm_hook_warnings,
+    set_machine,
 )
 from tools.diff import ALL_SECTIONS, show_diff
 from tools.log import Color, log, set_verbose
@@ -1005,6 +1006,23 @@ def _run_sections(
     return success
 
 
+def _set_machine(ctx, param, value):
+    try:
+        set_machine(value)
+    except ConfigError as e:
+        raise click.BadParameter(str(e), ctx=ctx, param=param)
+    return value
+
+
+machine_option = click.option(
+    "--machine",
+    metavar="NAME",
+    expose_value=False,
+    callback=_set_machine,
+    help="Load machines/NAME.yaml from config dirs instead of the hostname's file.",
+)
+
+
 @click.group()
 @click.option("-v", "--verbose", is_flag=True, help="Show debug output.")
 def main(verbose):
@@ -1015,6 +1033,7 @@ def main(verbose):
 
 @main.command()
 @click.option("--config", multiple=True, default=["."])
+@machine_option
 @click.option(
     "--scope", multiple=True, type=click.Choice(ALL_SECTIONS), help="Run only these sections."
 )
@@ -1062,6 +1081,7 @@ def deploy(config, scope, only, approve, update):
 
 @main.command(hidden=True)
 @click.option("--config", multiple=True, default=["."])
+@machine_option
 @click.option("--scope", multiple=True, type=click.Choice(ALL_SECTIONS))
 @click.option("--only", multiple=True)
 @click.option("--approve", is_flag=True)
@@ -1073,6 +1093,7 @@ def apply(config, scope, only, approve, update):
 
 @main.command()
 @click.argument("configs", nargs=-1, required=True, type=click.Path())
+@machine_option
 @click.option(
     "--platform",
     type=click.Choice(["darwin", "linux"]),
@@ -1110,6 +1131,7 @@ def validate(configs, platform, config_dir):
 
 @main.command()
 @click.option("--config", multiple=True, default=["."])
+@machine_option
 @click.option(
     "--scope", multiple=True, type=click.Choice(ALL_SECTIONS), help="Diff only these sections."
 )
@@ -1137,6 +1159,7 @@ def diff(config, scope, only):
 
 @main.command(hidden=True)
 @click.option("--config", multiple=True, default=["."])
+@machine_option
 @click.option("--scope", multiple=True, type=click.Choice(ALL_SECTIONS))
 @click.option("--only", multiple=True)
 def plan(config, scope, only):
@@ -1146,6 +1169,7 @@ def plan(config, scope, only):
 
 @main.command()
 @click.option("--config", multiple=True, default=["."])
+@machine_option
 def status(config):
     """Show live status of managed launchd jobs (read-only)."""
     from tools.state import find_state_file
@@ -1289,6 +1313,7 @@ def _watch_run(
 @click.option(
     "--config", multiple=True, required=True, help="Config file or directory to watch (repeatable)."
 )
+@machine_option
 @click.option(
     "--scope", multiple=True, type=click.Choice(ALL_SECTIONS), help="Run only these sections."
 )

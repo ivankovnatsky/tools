@@ -106,6 +106,53 @@ class PinHostnameTest(unittest.TestCase):
                 self.assertIn("npm", load_config_dir(d))
 
 
+class MachineOptionTest(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(config_mod.set_machine, None)
+
+    def _dir(self, d):
+        _write(os.path.join(d, "machines", "thishost.json"), '{"npm": {"packages": {}}}')
+        _write(os.path.join(d, "machines", "other.json"), '{"uv": {"packages": {}}}')
+
+    def test_machine_picks_its_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._dir(d)
+            config_mod.set_machine("other")
+            with mock.patch("tools.config._get_hostname", return_value="thishost"):
+                self.assertEqual(load_config_dir(d), {"uv": {"packages": {}}})
+
+    def test_missing_machine_file_errors(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._dir(d)
+            config_mod.set_machine("nope")
+            with mock.patch("tools.config._get_hostname", return_value="thishost"):
+                with self.assertRaisesRegex(ConfigError, "machine 'nope'"):
+                    load_config_dir(d)
+
+    def test_default_uses_hostname(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._dir(d)
+            with mock.patch("tools.config._get_hostname", return_value="thishost"):
+                self.assertEqual(load_config_dir(d), {"npm": {"packages": {}}})
+
+    def test_path_like_names_are_refused(self):
+        for name in ("", ".", "..", "../x", "a/b"):
+            with self.assertRaises(ConfigError):
+                config_mod.set_machine(name)
+
+    def test_cli_option_reaches_the_loader(self):
+        from click.testing import CliRunner
+
+        with tempfile.TemporaryDirectory() as d:
+            self._dir(d)
+            with mock.patch("tools.config._get_hostname", return_value="thishost"):
+                result = CliRunner().invoke(
+                    cli.main, ["validate", "--machine", "nope", d], catch_exceptions=False
+                )
+            self.assertNotEqual(result.exit_code, 0)
+            self.assertIn("nope", result.output)
+
+
 class DuplicateKeyTest(unittest.TestCase):
     def load(self, text):
         with tempfile.TemporaryDirectory() as d:

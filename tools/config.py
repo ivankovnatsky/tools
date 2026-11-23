@@ -423,6 +423,15 @@ def load_config(
 
 
 _PINNED_HOSTNAME: Optional[str] = None
+_MACHINE: Optional[str] = None
+
+
+def set_machine(name: Optional[str]) -> None:
+    """Load machines/<name>.* from config dirs instead of the hostname's file."""
+    global _MACHINE
+    if name is not None and (not name or "/" in name or name in (".", "..")):
+        raise ConfigError(f"Invalid machine name: {name!r}")
+    _MACHINE = name
 
 
 def pin_hostname() -> str:
@@ -469,8 +478,9 @@ def load_config_dir(path: str, loaded: Optional[List[str]] = None) -> Dict[str, 
 def _load_host_config(
     config_dir: str, machines_dir: str, loaded: Optional[List[str]] = None
 ) -> Dict[str, Any]:
-    """Load config for the current host from machines/<hostname>.*."""
-    hostname = _get_hostname()
+    """Load config for the current host from machines/<hostname>.*, or
+    machines/<machine>.* when --machine is given."""
+    hostname = _MACHINE if _MACHINE is not None else _get_hostname()
 
     # Find the host config file
     host_file = None
@@ -486,7 +496,8 @@ def _load_host_config(
     if not host_file:
         # Continuing would hand the reconcilers an empty desired state, which
         # now reads as "remove everything we track" rather than "nothing to do".
-        raise ConfigError(f"No machine config found for hostname {hostname!r} in {machines_dir}")
+        what = "machine" if _MACHINE is not None else "hostname"
+        raise ConfigError(f"No machine config found for {what} {hostname!r} in {machines_dir}")
 
     return load_config(host_file, loaded=loaded)
 
