@@ -10,10 +10,16 @@ deploy:
 format:
     treefmt
 
+# Run the unit test suite
+test:
+    # nix develop exports PYTHONPATH, which would shadow the uv.lock packages
+    env -u PYTHONPATH uv run python -m unittest discover -s tests -v
+
 # Lint without modifying
 lint:
-    ruff check .
-    ruff format --check .
+    uv run ruff check .
+    uv run ruff format --check .
+    uv run ruff check --isolated --select F,E9 packages
 
 # Remove build artifacts
 clean:
@@ -38,6 +44,7 @@ bump:
     else
       sed -i "s/version = \"${current}\"/version = \"${new_version}\"/" pyproject.toml
     fi
+    uv lock
     echo "Bumped version: ${current} -> ${new_version}"
 
 # Bump version and create GitHub release
@@ -45,7 +52,7 @@ release: bump
     #!/usr/bin/env bash
     set -euo pipefail
     version=$(grep '^version = ' pyproject.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
-    git add pyproject.toml
+    git add pyproject.toml uv.lock
     git commit -m "Bump version to ${version}"
     git tag "v${version}"
     # Push this tag only: --tags would publish every unrelated local tag.

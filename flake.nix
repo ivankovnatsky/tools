@@ -35,16 +35,28 @@
 
         cleanPythonSource = import ./packages/cleanPythonSource.nix { inherit lib; };
 
+        pyprojectToml = builtins.fromTOML (builtins.readFile ./pyproject.toml);
+
         programs = lib.filterAttrs (_: lib.meta.availableOn pkgs.stdenv.hostPlatform) (
           lib.genAttrs programNames (name: pkgs.${name})
         );
 
-        # Keep in sync with pyproject.toml
+        # PEP 508 requirement -> python3Packages attr: name before any
+        # extras/version/marker, lowercased, with `_` and `.` as `-`.
         pythonPackages =
-          ps: with ps; [
-            click
-            pyyaml
-          ];
+          ps:
+          map (
+            requirement:
+            let
+              name = lib.toLower (
+                lib.replaceStrings [ "_" "." ] [ "-" "-" ] (
+                  builtins.head (builtins.match "[[:space:]]*([A-Za-z0-9._-]+).*" requirement)
+                )
+              );
+            in
+            ps.${name}
+              or (throw "pyproject.toml dependency '${requirement}' has no python3Packages.${name} in nixpkgs")
+          ) pyprojectToml.project.dependencies;
 
         # Only the Python package: packages/ edits must not rebuild tools.
         sourceWith =
@@ -64,7 +76,7 @@
         toolsPackage = pkgs.python3Packages.buildPythonApplication {
           pname = "tools";
           # Read from pyproject.toml so `just bump` has one place to edit.
-          version = (builtins.fromTOML (builtins.readFile ./pyproject.toml)).project.version;
+          inherit (pyprojectToml.project) version;
           pyproject = true;
 
           src = sourceWith [ ];
@@ -120,6 +132,17 @@
                 touch "$out"
               '';
 
+          # treefmt and the devShell use pkgs.ruff; uv uses the dev group pin.
+          ruff-pin =
+            let
+              pinned = lib.findFirst (lib.hasPrefix "ruff==") null pyprojectToml.dependency-groups.dev;
+              expected = "ruff==${pkgs.ruff.version}";
+            in
+            assert lib.assertMsg (
+              pinned == expected
+            ) "pyproject.toml dev group must pin ${expected} to match nixpkgs, found ${toString pinned}";
+            pkgs.runCommand "ruff-pin" { } "touch $out";
+
           # test_alerting imports digest from the sibling ../discord directory.
           reposync-tests =
             pkgs.runCommand "reposync-tests"
@@ -154,11 +177,13 @@
             pkgs.prettier
             pkgs.python3Packages.pre-commit-hooks
             pkgs.just
+            pkgs.uv
           ];
 
           shellHook = ''
             echo "tools dev shell"
             echo "  just format           - format code"
+            echo "  just test             - run the unit test suite"
             echo "  just lint             - lint without modifying"
             echo "  just clean            - remove build artifacts"
             echo "  just diff             - show pending changes"

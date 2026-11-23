@@ -44,19 +44,26 @@ jobs:
           chown -R ci "$GITHUB_WORKSPACE"
           runuser -u ci -- python -m unittest discover -s tests -v
 
-  lint:
-    # ruff's result depends on neither the OS nor the interpreter version,
-    # so one job is enough.
-    runs-on: ubuntu-26.04
+  uv:
+    # The local dev path: uv-managed python and the locked dependencies.
+    strategy:
+      matrix:
+        os: [ubuntu-26.04, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked
+      - name: Run unit tests
+        run: uv run python -m unittest discover -s tests -v
       - name: Run ruff
+        # ruff's result depends on neither the OS nor the interpreter version.
+        if: matrix.os == 'ubuntu-26.04'
         run: |
-          nix develop -c ruff check .
-          nix develop -c ruff format --check .
+          uv run ruff check .
+          uv run ruff format --check .
           # pyproject.toml excludes packages/; hold them to errors only.
-          nix develop -c ruff check --isolated --select F,E9 packages
+          uv run ruff check --isolated --select F,E9 packages
 
   wheels:
     # Catches modules missing from a wheel's only-include/force-include

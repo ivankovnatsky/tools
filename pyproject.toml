@@ -16,6 +16,9 @@ dependencies = [
 [project.scripts]
 tools = "tools.cli:main"
 
+[dependency-groups]
+dev = ["ruff==0.17.2"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

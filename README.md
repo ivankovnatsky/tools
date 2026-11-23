@@ -1400,9 +1400,19 @@ not part of the `tools` CLI. See [packages/README.md](packages/README.md).
 
 ## Development
 
+Day to day with [uv](https://docs.astral.sh/uv/) (no Nix needed):
+
+```console
+uv sync            # .venv with the locked deps and dev tools (ruff)
+just test          # unit test suite
+just lint          # ruff check + format check
+```
+
+Nix still builds the package that nix-config consumes; its Python deps are
+read from `project.dependencies` in `pyproject.toml`. CI runs both paths.
+
 ```console
 nix develop        # dev shell (see `just` targets inside)
-just lint          # ruff check + format check
 nix flake check    # build + full unit test suite, plus settingsctl's tests
 just release       # bump patch version, tag, GitHub release
 ```
