@@ -169,7 +169,7 @@ class SharedPlanTest(unittest.TestCase):
         rows = diff_mod._diff_go(packages, paths, copy.deepcopy(state), True)
         rec = self.patch(go, "run_command", Recorder())
         self.patch(go.shutil, "which", return_value="/go")
-        trash = self.patch(go.fsutil, "trash")
+        trash = self.patch(go.fsutil, "remove_managed")
         p = self.assert_same_plan(
             go,
             lambda: go.install_go_packages(packages, paths, state, True),

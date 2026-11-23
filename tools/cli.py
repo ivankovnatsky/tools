@@ -16,6 +16,7 @@ from tools.config import (
     null_section_errors,
     pin_hostname,
     resolve_config,
+    rm_hook_warnings,
 )
 from tools.diff import ALL_SECTIONS, show_diff
 from tools.log import Color, log, set_verbose
@@ -124,6 +125,8 @@ def _load_merged_config(config_paths: list[str], sources: list | None = None) ->
             log(f"Config error in {config_path}: {exc}", Color.RED)
             sys.exit(1)
         config = deep_merge(config, loaded)
+    for warning in rm_hook_warnings(config):
+        log(f"Config warning: {warning}", Color.YELLOW)
     try:
         check_platform_sections(config)
         return resolve_config(config, _resolve_config_dir(config_paths), sources=sources)

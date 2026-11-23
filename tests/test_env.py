@@ -293,17 +293,23 @@ class DeployTest(EnvTestBase):
         self.assertNotIn("vars", self.state["env"])
         self.assertFalse(env.has_work(None, self.state))
 
-    def test_hand_edited_file_is_released_not_removed(self):
+    def test_hand_edited_file_is_kept_and_tracked(self):
         self.deploy(self.raw(vars={"A": "1"}, shells=["sh"]))
         with open(self.path("sh"), "a") as f:
             f.write("# mine\n")
         rows = self.diff(None)
         self.assertIn(
-            f"  ~ forget {self.path('sh')} (changed since tools wrote it; left in place)", rows
+            f"  ! keep {self.path('sh')}: modified since tools wrote it; still tracked", rows
         )
         self.assertTrue(self.deploy(None))
         self.assertTrue(os.path.exists(self.path("sh")))
-        self.assertEqual(self.state["env"]["files"], {})
+        self.assertIn(self.path("sh"), self.state["env"]["files"])
+
+    def test_unedited_file_is_deleted_not_trashed(self):
+        self.deploy(self.raw(vars={"A": "1"}, shells=["sh"]))
+        self.assertTrue(self.deploy(None))
+        self.assertFalse(os.path.exists(self.path("sh")))
+        self.assertFalse(any(n.endswith("env.sh") for n in os.listdir(trash_fake.trash_dir())))
 
     def backups(self, shell):
         d, base = os.path.split(self.path(shell))

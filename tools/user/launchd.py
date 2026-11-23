@@ -33,7 +33,7 @@ derived from the validated label and domain.
 Each run manages one domain. As the login user: agents only, as plain file
 ops plus `launchctl ... gui/<uid>`; configured daemons are reported, never
 touched. As root (`sudo tools deploy`, SUDO_USER required): daemons only,
-with `install`, `launchctl ... system/<label>`, `trash` and nix-style log
+with `install`, `launchctl ... system/<label>`, `rm` and nix-style log
 `mkdir`/`touch`/`chown` run directly; no daemon write target may sit under
 the user's home. tools never calls sudo itself.
 """
@@ -1190,17 +1190,12 @@ def _remove_plist(path: str, domain: str, env: Env) -> bool:
         return True
     if domain == "user" and can_change(domain, env):
         try:
-            fsutil.trash(path)
+            fsutil.remove_managed(path)
             return True
         except OSError as e:
             log(f"launchd: failed to remove {path}: {e}", Color.RED)
             return False
-    try:
-        argv = fsutil.trash_argv(path)
-    except OSError as e:
-        log(f"launchd: failed to remove {path}: {e}", Color.RED)
-        return False
-    rc, _out, err = _run_changing(argv, domain, env)
+    rc, _out, err = _run_changing(["/bin/rm", "-f", "--", path], domain, env)
     if rc != 0:
         log(f"launchd: failed to remove {path}: {err.strip()}", Color.RED)
         return False
@@ -1827,7 +1822,9 @@ def _plan_removal(p: Plan, label: str, entry: Dict, settings: Settings, env: Env
     if owned == "unknown":
         p.unknown.append((label, f"{path} unreadable; {_FIX_UNREADABLE}"))
     elif owned == "modified":
-        p.forget.append((label, entry, "modified since tools wrote it; left in place"))
+        p.ignored.append(
+            (label, f"not removing {path}: modified since tools wrote it; still tracked")
+        )
     elif _foreign(live, path):
         p.forget.append((label, entry, f"loaded from {live.path}, not tools' plist; left alone"))
     elif (
@@ -2041,7 +2038,13 @@ def _retire(label: str, entry: Dict, services: Dict, env: Env) -> bool:
     if _foreign(live, path):
         log(f"launchd: {label}: loaded from {live.path}; not booting it out", Color.RED)
         return False
-    if not bootout(label, domain, env) or not _remove_plist(path, domain, env):
+    if not bootout(label, domain, env):
+        return False
+    owned, path = _ownership(label, domain, entry, env)
+    if owned not in ("ours", "gone"):
+        log(f"launchd: {label}: plist {owned} while stopping; not removing {path}", Color.RED)
+        return False
+    if not _remove_plist(path, domain, env):
         return False
     if entry.get("disabled") and not _set_enabled(label, domain, True, env):
         # Gone from disk, but the override tools set stays: re-enable next run.

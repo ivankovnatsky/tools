@@ -312,6 +312,9 @@ class Plan:
     adopt: List[Tuple[str, str]] = field(default_factory=list)  # (path, hash)
     blocked: List[Tuple[str, str]] = field(default_factory=list)
     remove: List[str] = field(default_factory=list)
+    keep: List[str] = field(
+        default_factory=list
+    )  # edited since written: not removed, still tracked
     forget: List[Tuple[str, str]] = field(default_factory=list)
     setenv: List[Tuple[str, str]] = field(default_factory=list)
     unsetenv: List[str] = field(default_factory=list)
@@ -401,7 +404,7 @@ def plan(raw, state: Dict, conflicts=None, run: Optional[Callable] = None) -> Pl
         elif record.get("hash") and _file_hash(target) == record["hash"]:
             p.remove.append(target)
         else:
-            p.forget.append((target, "changed since tools wrote it; left in place"))
+            p.keep.append(target)
 
     tracked_env: Dict[str, str] = section.get("launchd", {}) or {}
     want_env = spec.vars if spec and spec.launchd else {}
@@ -470,9 +473,19 @@ def install_env(raw, state: Dict, conflicts=None, run: Optional[Callable] = None
         if reason != "already gone":
             log(f"env: releasing {target}: {reason}", Color.YELLOW)
         installed.pop(target, None)
+    for target in p.keep:
+        log(
+            f"env: not removing {target}: modified since tools wrote it; still tracked",
+            Color.YELLOW,
+        )
     for target in p.remove:
         try:
-            fsutil.trash(target)
+            if fsutil.remove_managed(target, (installed.get(target) or {}).get("hash")) == "edited":
+                log(
+                    f"env: not removing {target}: modified since tools wrote it; still tracked",
+                    Color.YELLOW,
+                )
+                continue
         except OSError as e:
             log(f"env: failed to remove {target}: {e}", Color.RED)
             success = False
@@ -537,6 +550,7 @@ def diff_env(raw, state: Dict, conflicts=None, run: Optional[Callable] = None) -
         suffix = f" ({fsutil.aside_note(target, aside)})" if aside else ""
         rows.append(f"  {verbs[action]} {target}{suffix}")
     rows += [f"  ! skip {t}: {reason}" for t, reason in p.blocked]
+    rows += [f"  ! keep {t}: modified since tools wrote it; still tracked" for t in p.keep]
     rows += fsutil.describe_removals([], p.remove, [f for f in p.forget if f[1] != "already gone"])
     rows += [f"  + launchctl setenv {name}={value}" for name, value in p.setenv]
     rows += [f"  - launchctl unsetenv {name}" for name in p.unsetenv]

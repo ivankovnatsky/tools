@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import socket
 import sys
 from typing import Any, Dict, List, Optional
@@ -305,6 +306,30 @@ def check_platform_sections(config: Dict[str, Any], platform: Optional[str] = No
             f"macOS-only section(s) {', '.join(repr(s) for s in found)} on {platform}; "
             "drop them from this host's config"
         )
+
+
+HOOK_KEYS = ("onChange", "onUpdate", "postInstall", "build")
+_RM = re.compile(r"(?:^|[;&|(`\n])\s*(?:\S*/)?rm(?:\s|$)")
+
+
+def rm_hook_warnings(config: Any, path: str = "") -> List[str]:
+    """Hook commands running `rm`: tools cannot make them recoverable, so
+    suggest `trash` (a warning, not an error)."""
+    found: List[str] = []
+    items = (
+        config.items()
+        if isinstance(config, dict)
+        else enumerate(config)
+        if isinstance(config, list)
+        else ()
+    )
+    for key, value in items:
+        where = f"{path}.{key}" if path else str(key)
+        if key in HOOK_KEYS and isinstance(value, str) and _RM.search(value):
+            found.append(f"{where} runs rm; use trash so removed data stays recoverable")
+        elif key != "content" and isinstance(value, (dict, list)):
+            found += rm_hook_warnings(value, where)
+    return found
 
 
 def _load_raw(path: str) -> Dict[str, Any]:

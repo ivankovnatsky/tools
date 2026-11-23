@@ -232,7 +232,7 @@ def _diff_uv(
         if tracked:
             changes += _released("uv tool dir", old, p["context"], tracked, set(packages))
     changes += [
-        f"  ~ take over {path} from files (old copy to Trash)" for path in p["takeover"].values()
+        f"  ~ take over {path} from files (old copy deleted)" for path in p["takeover"].values()
     ]
     changes += _package_rows("uv", p, packages)
     changes += [f"  - remove {pkg}" for pkg in p["remove"]]

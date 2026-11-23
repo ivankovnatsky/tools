@@ -829,7 +829,7 @@ Behaviour:
 - A plist tools didn't write is never replaced (an identical one is adopted) and never removed.
 - Removal re-reads the plist and stops if it changed since tools wrote it; a disabled label is re-enabled first.
 - An unreadable plist or a malformed state entry for a configured job holds that job and fails the deploy, with a fix hint.
-- As root every daemon change is a fixed command run directly (`install`, `launchctl`, `trash`, log `mkdir`/`touch`/`chown`) on paths derived from the label or the checked logDir; tools never calls sudo.
+- As root every daemon change is a fixed command run directly (`install`, `launchctl`, `rm`, log `mkdir`/`touch`/`chown`) on paths derived from the label or the checked logDir; tools never calls sudo.
 - Daemon logs default to nix-config's `/tmp/log/launchd`. Inside sticky `/tmp`, a root-owned `log` and `log/launchd` can't be renamed or replaced by a local user, so the check above holds at deploy. `/tmp` is emptied at boot, though: root daemons' wrappers recreate it as root (daemons with a `user` skip the wrapper's `mkdir`), but a local user who creates `/tmp/log` first owns it, and `sudo tools deploy` then refuses those daemons until it is removed by hand. For a dir that must stay root-only across reboots, set `logDir` under `/var/log`.
 - A missing daemon `workingDirectory` is created the same root-only way.
 
@@ -1105,7 +1105,7 @@ users:
   guest:
     uid: 600                       # required with create; 501 or higher
     create: true                   # create when missing
-    deleteHome: false              # on deletion also trash /Users/guest
+    trashHome: false               # on deletion rename /Users/guest to /Users/.guest.trash-TIME
 ```
 
 - Runs in the sudo phase, after system `files` (which may write `/etc/shells`).
@@ -1128,9 +1128,12 @@ users:
   refused, and the section fails, when the name or uid is taken or
   `/Users/NAME` already exists.
 - Created accounts are recorded in root's state. Once one leaves config it is
-  deleted with `dscl . -delete`; its home is kept unless `deleteHome: true` was
-  deployed while the entry was still in config, and then moved to root's Trash
-  only if it is a directory owned by that uid. A recorded account whose uid changed, or that
+  deleted with `dscl . -delete`; its home is kept unless `trashHome: true` was
+  deployed while the entry was still in config. Then the home, if it is a
+  directory owned by that uid in a `/Users` only root can write, is renamed in
+  place to `/Users/.NAME.trash-YYYYMMDD-HHMMSS` (never deleted; refused if that
+  path exists), made root-only (`root:wheel`, 0700, ACL cleared) so an account reusing the
+  uid can't read it, and deploy prints a warning to delete it by hand. A recorded account whose uid changed, or that
   is no longer local, is reported and kept; one already gone is forgotten.
 - Never deleted: accounts tools did not create, root, uid 0, uids below 501, the
   current user and `SUDO_USER`. Any other user that leaves config is left as is.
@@ -1139,7 +1142,7 @@ users:
 ### users on Linux
 
 On Linux (not NixOS, whose activation owns accounts) the same section takes
-`uid`, `shell`, `create`, `home`, `groups` and `linger`; `deleteHome` is an
+`uid`, `shell`, `create`, `home`, `groups` and `linger`; `trashHome` is an
 error there.
 
 ```yaml
@@ -1280,23 +1283,28 @@ module builds it, and deploy runs:
 Deploy records what it installs in the state file and only ever removes what it
 recorded — anything installed by hand is never touched (the one opt-in
 exception is brew's [`onActivation.cleanup`](#brew)). Removing an entry from
-config removes it from the system on the next deploy (`go` trashes the binary it
+config removes it from the system on the next deploy (`go` deletes the binary it
 installed, `cargo` runs `cargo uninstall` and keeps the record for the next
 deploy when `cargo` is not on `PATH`; `curlShell` entries without `uninstall`
 only release tracking). Git checkout removal refuses to
 delete repos with uncommitted, unpushed, stashed, or local-ref-only work.
 
-Files and directories tools removes from disk go to the Trash, never straight
-to deletion: `files`, `sops`, `templates`, `fetch`, `env`, `skills` copies,
-`gitRepos` checkouts, `go` binaries, launchd plists and a `users` home with
-`deleteHome`. macOS uses `/usr/bin/trash` (macOS 15+); Linux uses `gio trash`
-(glib2), else `trash-put` (trash-cli). With no trash tool the removal fails and the entry stays
-tracked for the next deploy. Under `sudo tools deploy`, removals made as root
-(daemon plists, user homes) go to root's Trash (`/var/root/.Trash`); on Linux
-to root's XDG Trash (`/root/.local/share/Trash`, or `.Trash-0` at the top of
-another mount, per the freedesktop.org Trash spec). Removed
-symlinks (`links`, skill links) and empty directories tools created are
-unlinked directly, as they hold no data. Package managers' own uninstalls
+Single config files tools manages are deleted outright when they leave
+config, since their content lives in the config repo: `files`, `sops`,
+`templates`, `fetch` files, `env` files, skill links, `go` binaries, launchd
+plists and nix-darwin leftovers. A `files`, `sops`, `templates`, `fetch` or
+`env` file, or a launchd plist, edited since tools wrote it is not deleted:
+tools warns, keeps it tracked and retries next deploy. `go` binaries, `fetch`
+`install` results (checked by identity only) and nix-darwin leftovers carry no
+hash, so an in-place edit to them is deleted with them. Anything larger than one file (`gitRepos` checkouts,
+`skills` copies, `fetch` directories) goes to the invoking user's Trash:
+`/usr/bin/trash` on macOS (15+), `gio trash` or `trash-put` on Linux; with no
+trash tool the removal fails and the entry stays tracked. Root never uses its
+own Trash: under `sudo tools deploy` root-owned files (daemon plists) are
+deleted outright under the same edited-file rule, and a `users` home with
+`trashHome` is renamed beside itself for deletion by hand. Empty directories tools created are removed
+directly. A hook (`onChange`, `onUpdate`, `postInstall`, `build`) that runs
+`rm` gets a config warning suggesting `trash`. Package managers' own uninstalls
 (`brew`, `npm`, `uv`, `bun`, `pi`, `cargo`, `flatpak`, `ollama rm`) and a
 `curlShell` `uninstall` command are run as declared.
 
@@ -1313,8 +1321,8 @@ a unique temp file beside the state and are renamed into place.
   official Homebrew installer — both execute remote code you declared in config.
 - `sops` and `templates` never log, diff or persist secret values; see their
   sections for exactly what is shown.
-- A removed `sops` secret or rendered template goes to the Trash like any other
-  removed file, so its plaintext stays there until the Trash is emptied.
+- A removed `sops` secret or rendered template is deleted outright, so no
+  plaintext copy is left in the Trash.
 - An MCP server already registered under a configured name is adopted when it
   is registered in the configured `scope` (default `user`): it is re-registered
   from config once (its live definition is not read), then re-registered when

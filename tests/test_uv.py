@@ -186,7 +186,7 @@ class UvFilesTakeoverTest(unittest.TestCase):
             return True
 
         with (
-            mock.patch("tools.user.files.trash", side_effect=trash or fake_trash) as t,
+            mock.patch("tools.user.files.remove_managed", side_effect=trash or fake_trash) as t,
             mock.patch("tools.user.uv.run_command", return_value=(rc, "", "")) as run,
         ):
             ok = install_uv_packages(
@@ -246,7 +246,7 @@ class UvFilesTakeoverTest(unittest.TestCase):
 
     def test_without_files_declared_nothing_is_taken_over(self):
         with (
-            mock.patch("tools.user.files.trash") as trash,
+            mock.patch("tools.user.files.remove_managed") as trash,
             mock.patch("tools.user.uv.run_command", return_value=(2, "", "")),
         ):
             install_uv_packages(self.packages, self.paths, self.state)
@@ -256,7 +256,7 @@ class UvFilesTakeoverTest(unittest.TestCase):
         changes = _diff_uv(
             self.packages, self.paths, self.state, files_declared=files.Declared([], [])
         )
-        self.assertEqual(changes[0], f"  ~ take over {self.target} from files (old copy to Trash)")
+        self.assertEqual(changes[0], f"  ~ take over {self.target} from files (old copy deleted)")
         self.assertEqual(_diff_uv(self.packages, self.paths, self.state)[:1], changes[1:2])
 
     def test_preview_lists_takeover_once(self):
@@ -279,7 +279,7 @@ class UvFilesTakeoverTest(unittest.TestCase):
         changes = _diff_uv(
             self.packages, self.paths, self.state, files_declared=files.Declared([], [])
         )
-        self.assertNotIn(f"  ~ take over {self.target} from files (old copy to Trash)", changes)
+        self.assertNotIn(f"  ~ take over {self.target} from files (old copy deleted)", changes)
         ok, trash, cmds = self.deploy()
         self.assertFalse(ok)
         trash.assert_not_called()

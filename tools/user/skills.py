@@ -707,7 +707,7 @@ def install_skills(
             linked.pop(link, None)
         for dest in p["remove"]:
             try:
-                fsutil.trash(dest)
+                fsutil.remove_managed(dest)
             except OSError as e:
                 log(f"skills: failed to remove {dest}: {e}", Color.RED)
                 success = False
@@ -718,7 +718,7 @@ def install_skills(
             if os.path.lexists(copy) or _linked_copy(link, linked.get(link)) != copy:
                 continue  # copy still there: retried next run
             try:
-                fsutil.trash(link)
+                fsutil.remove_managed(link)
             except OSError as e:
                 log(f"skills: failed to remove {link}: {e}", Color.RED)
                 # The copy's installed record is gone; this marks the retry.

@@ -167,7 +167,9 @@ class GoRemovalTest(unittest.TestCase):
 
     def test_failed_removal_stays_tracked(self):
         state = {"go": {"packages": {"rclone": {"installed": True}}}}
-        with mock.patch("tools.user.go.fsutil.trash", side_effect=PermissionError("denied")):
+        with mock.patch(
+            "tools.user.go.fsutil.remove_managed", side_effect=PermissionError("denied")
+        ):
             success = install_go_packages({}, {"goBin": "/gobin"}, state)
         self.assertFalse(success)
         self.assertIn("rclone", state["go"]["packages"])
@@ -274,7 +276,9 @@ class GoReinstallTest(unittest.TestCase):
         }
         state = {"go": {"context": "/g|", "packages": {"tool": dict(old)}}}
         with (
-            mock.patch("tools.user.go.fsutil.trash", side_effect=PermissionError("denied")),
+            mock.patch(
+                "tools.user.go.fsutil.remove_managed", side_effect=PermissionError("denied")
+            ),
             mock.patch("tools.user.go.run_command") as run,
             mock.patch("tools.user.go.shutil.which", return_value="/go"),
         ):

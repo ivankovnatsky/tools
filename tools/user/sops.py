@@ -644,7 +644,7 @@ def plan(
         elif fsutil.matches_fingerprint(path, record):
             remove.append(path)
         else:
-            forget.append((path, "modified since tools wrote it; left in place"))
+            keep.append((path, "modified since tools wrote it"))
     if not tail:
         return Plan([], changes, [], [])
     return Plan(parsed.errors, changes, remove, forget, keep)
@@ -784,8 +784,16 @@ def apply(
                 log(f"sops: releasing {path}: {reason}", Color.YELLOW)
             installed.pop(path, None)
         for path in p.remove:
+            if os.path.lexists(path) and not fsutil.matches_fingerprint(
+                path, installed.get(path) or {}
+            ):
+                log(
+                    f"sops: not removing {path}: modified since tools wrote it; still tracked",
+                    Color.YELLOW,
+                )
+                continue
             try:
-                fsutil.trash(path)
+                fsutil.remove_managed(path)
             except OSError as e:
                 log(f"sops: failed to remove {path}: {e}", Color.RED)
                 res.success = False

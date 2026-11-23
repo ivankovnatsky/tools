@@ -361,7 +361,7 @@ def plan(
         elif fsutil.matches_fingerprint(target, installed.get(target) or {}):
             remove.append(target)
         else:
-            forget.append((target, "modified since tools wrote it; left in place"))
+            keep.append((target, "modified since tools wrote it"))
     if not tail:
         return Plan(errors, changes, [], [])
     return Plan(errors, changes, remove, forget, keep, held)
@@ -475,8 +475,17 @@ def apply(
                 log(f"templates: releasing {target}: {reason}", Color.YELLOW)
             installed.pop(target, None)
         for target in p.remove:
+            if os.path.lexists(target) and not fsutil.matches_fingerprint(
+                target, installed.get(target) or {}
+            ):
+                log(
+                    f"templates: not removing {target}: "
+                    "modified since tools wrote it; still tracked",
+                    Color.YELLOW,
+                )
+                continue
             try:
-                fsutil.trash(target)
+                fsutil.remove_managed(target)
             except OSError as e:
                 log(f"templates: failed to remove {target}: {e}", Color.RED)
                 res.success = False

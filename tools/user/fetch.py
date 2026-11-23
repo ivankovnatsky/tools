@@ -606,7 +606,7 @@ def install_fetch(
                 log(f"fetch: not removing {target}: {kept}; still tracked", Color.YELLOW)
                 continue
             try:
-                fsutil.trash(target)
+                fsutil.remove_managed(target)
             except OSError as err:
                 log(f"fetch: failed to remove {target}: {err}", Color.RED)
                 success = False

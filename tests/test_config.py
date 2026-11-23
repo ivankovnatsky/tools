@@ -455,5 +455,34 @@ class NullSectionErrorsTest(unittest.TestCase):
             self.assertIn(section, config_mod.null_section_errors({section: None}))
 
 
+class RmHookWarningsTest(unittest.TestCase):
+    def test_flags_rm_in_hooks_only(self):
+        cfg = {
+            "files": [
+                {"target": "a", "onChange": "rm -rf ~/Library/Caches/app && killall app"},
+                {"target": "b", "onUpdate": "trash ~/x; rm ~/y"},
+                {"target": "c", "onChange": "launchctl kickstart -k gui/501/x"},
+                {"target": "d", "onChange": "confirm-rmdir x; git rm -q y; npm run build"},
+            ],
+            "npm": {"packages": {"p": {"postInstall": "rm"}}},
+            "templates": {"t": {"content": "rm -rf /", "onChange": "true"}},
+        }
+        warnings = config_mod.rm_hook_warnings(cfg)
+        self.assertEqual(len(warnings), 3, warnings)
+        self.assertTrue(warnings[0].startswith("files.0.onChange runs rm; use trash"))
+        self.assertTrue(warnings[1].startswith("files.1.onUpdate"))
+        self.assertTrue(warnings[2].startswith("npm.packages.p.postInstall"))
+
+    def test_never_echoes_values_or_scans_template_content(self):
+        cfg = {
+            "templates": {"t": {"secrets": True, "content": {"build": "rm hunter2"}}},
+            "files": [{"target": "a", "onChange": "rm hunter2"}],
+        }
+        warnings = config_mod.rm_hook_warnings(cfg)
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertTrue(warnings[0].startswith("files.0.onChange runs rm"))
+        self.assertNotIn("hunter2", warnings[0])
+
+
 if __name__ == "__main__":
     unittest.main()

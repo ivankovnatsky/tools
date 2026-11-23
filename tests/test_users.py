@@ -1,6 +1,8 @@
 import os
 import pwd
+import shutil
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -15,6 +17,8 @@ tearDownModule = trash_fake.stop
 
 FISH = "/opt/homebrew/bin/fish"
 SERVER = {"jane": {"uid": 502, "shell": FISH}}
+REAL_LEXISTS = os.path.lexists
+NOW = time.strptime("20261122-213000", "%Y%m%d-%H%M%S")
 
 
 def account(name="jane", uid=502, shell="/bin/zsh", gid=20):
@@ -236,7 +240,7 @@ class InstallTest(unittest.TestCase):
 
 
 GUEST = {"guest": {"uid": 600, "create": True}}
-GUEST_REC = {"uid": 600, "home": "/Users/guest", "deleteHome": False}
+GUEST_REC = {"uid": 600, "home": "/Users/guest", "trashHome": False}
 INVOKER = privilege.Invoker(True, 502, "/Users/jane", "jane")
 
 
@@ -250,7 +254,7 @@ def no_uid(uid):
 
 class CreateParseTest(unittest.TestCase):
     def test_valid(self):
-        raw = {"guest": {"uid": 600, "create": True, "deleteHome": True}}
+        raw = {"guest": {"uid": 600, "create": True, "trashHome": True}}
         self.assertEqual(users.parse(raw), (raw, []))
 
     def test_errors(self):
@@ -258,8 +262,9 @@ class CreateParseTest(unittest.TestCase):
             {"guest": {"create": True}},
             {"guest": {"uid": 500, "create": True}},
             {"guest": {"uid": 600, "create": "yes"}},
-            {"guest": {"uid": 600, "deleteHome": True}},
-            {"guest": {"uid": 600, "create": True, "deleteHome": 1}},
+            {"guest": {"uid": 600, "trashHome": True}},
+            {"guest": {"uid": 600, "create": True, "trashHome": 1}},
+            {"guest": {"uid": 600, "create": True, "deleteHome": True}},
             {"a": {"uid": 600, "create": True}, "b": {"uid": 600, "create": True}},
         ):
             spec, errors = users.parse(raw)
@@ -346,10 +351,15 @@ class PlanDeleteTest(unittest.TestCase):
             [("  - delete account guest (uid 600), keep home /Users/guest", "guest", GUEST_REC)],
         )
 
-    def test_delete_home_row(self):
-        rec = {**GUEST_REC, "deleteHome": True}
-        todo, _, _ = self._plan({}, created_state(guest=rec), account("guest", 600))
-        self.assertIn("remove home /Users/guest", todo[0][0])
+    def test_trash_home_row(self):
+        for key in ("trashHome", "deleteHome"):
+            rec = {**GUEST_REC, key: True}
+            todo, _, _ = self._plan({}, created_state(guest=rec), account("guest", 600))
+            self.assertEqual(
+                todo[0][0],
+                "  - delete account guest (uid 600),"
+                " rename home /Users/guest to /Users/.guest.trash-<time>",
+            )
 
     def test_still_in_config_is_kept(self):
         state = created_state(guest=GUEST_REC)
@@ -443,7 +453,7 @@ class CreateDeleteInstallTest(unittest.TestCase):
 
     def test_creates_disabled_account_and_records_it(self):
         state = {}
-        raw = {"guest": {**GUEST["guest"], "deleteHome": True}}
+        raw = {"guest": {**GUEST["guest"], "trashHome": True}}
         ok, commands = self._install(raw, state, account())
         self.assertTrue(ok)
         rec = ["/usr/bin/dscl", ".", "-create", "/Users/guest"]
@@ -459,7 +469,7 @@ class CreateDeleteInstallTest(unittest.TestCase):
                 ["/usr/sbin/createhomedir", "-c", "-u", "guest"],
             ],
         )
-        self.assertEqual(state, created_state(guest={**GUEST_REC, "deleteHome": True}))
+        self.assertEqual(state, created_state(guest={**GUEST_REC, "trashHome": True}))
 
     def test_failed_create_records_and_fails(self):
         state = {}
@@ -496,18 +506,82 @@ class CreateDeleteInstallTest(unittest.TestCase):
         self.assertEqual(commands, [["/usr/bin/dscl", ".", "-delete", "/Users/guest"]])
         self.assertEqual(created(state), {})
 
-    def test_deletes_home_when_asked(self):
+    def _users_dir(self):
+        self.chown = mock.Mock()
+        users_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, users_dir)
+        os.chmod(users_dir, 0o755)
+        home = os.path.join(users_dir, "guest")
+        os.mkdir(home)
+        with open(os.path.join(home, "data"), "w") as f:
+            f.write("keep")
+        real_lstat = os.lstat
+
+        def lstat(path):
+            st = real_lstat(path)
+            if path != home:
+                return st
+            return os.stat_result((st.st_mode, 0, 0, 0, 600, 20, 0, 0, 0, 0))
+
+        for patch in (
+            mock.patch.object(users, "USERS_DIR", users_dir),
+            mock.patch.object(users.os, "lstat", side_effect=lstat),
+            mock.patch.object(users.os.path, "lexists", side_effect=REAL_LEXISTS),
+            mock.patch.object(users.time, "localtime", return_value=NOW),
+            mock.patch.object(users.os, "chown", self.chown),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
         self.local["guest"] = 600
-        state = created_state(guest={**GUEST_REC, "deleteHome": True})
-        st = os.stat_result((0o40755, 0, 0, 0, 600, 20, 0, 0, 0, 0))
-        with mock.patch.object(users.os, "lstat", return_value=st):
+        return users_dir, home, os.path.join(users_dir, ".guest.trash-20261122-213000")
+
+    def test_renames_home_when_asked(self):
+        users_dir, home, target = self._users_dir()
+        state = created_state(guest={"uid": 600, "home": home, "trashHome": True})
+        with mock.patch.object(users, "log") as log:
             ok, commands = self._install({}, state, account("guest", 600))
         self.assertTrue(ok)
-        self.assertEqual(commands[-1], users.fsutil.trash_argv("/Users/guest"))
+        self.assertEqual(
+            commands,
+            [["/usr/bin/dscl", ".", "-delete", "/Users/guest"], ["/bin/chmod", "-N", target]],
+        )
+        self.assertFalse(os.path.lexists(home))
+        with open(os.path.join(target, "data")) as f:
+            self.assertEqual(f.read(), "keep")
+        log.assert_any_call(
+            f"users: moved {home} to {target}; delete it by hand", users.Color.YELLOW
+        )
+        self.chown.assert_called_once_with(target, 0, 0)
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o700)
+
+    def test_legacy_delete_home_record_renames(self):
+        users_dir, home, target = self._users_dir()
+        state = created_state(guest={"uid": 600, "home": home, "deleteHome": True})
+        ok, _ = self._install({}, state, account("guest", 600))
+        self.assertTrue(ok)
+        self.assertTrue(os.path.isdir(target))
+
+    def test_rename_target_collision_keeps_home(self):
+        users_dir, home, target = self._users_dir()
+        os.mkdir(target)
+        state = created_state(guest={"uid": 600, "home": home, "trashHome": True})
+        ok, _ = self._install({}, state, account("guest", 600))
+        self.assertFalse(ok)
+        self.assertTrue(os.path.isfile(os.path.join(home, "data")))
+        self.assertEqual(os.listdir(target), [])
+
+    def test_writable_users_dir_keeps_home(self):
+        users_dir, home, target = self._users_dir()
+        os.chmod(users_dir, 0o777)
+        state = created_state(guest={"uid": 600, "home": home, "trashHome": True})
+        ok, _ = self._install({}, state, account("guest", 600))
+        self.assertFalse(ok)
+        self.assertTrue(os.path.isdir(home))
+        self.assertFalse(os.path.lexists(target))
 
     def test_keeps_home_not_owned_by_account(self):
         self.local["guest"] = 600
-        state = created_state(guest={**GUEST_REC, "deleteHome": True})
+        state = created_state(guest={**GUEST_REC, "trashHome": True})
         st = os.stat_result((0o40755, 0, 0, 0, 502, 20, 0, 0, 0, 0))
         with mock.patch.object(users.os, "lstat", return_value=st):
             ok, commands = self._install({}, state, account("guest", 600))
@@ -516,7 +590,7 @@ class CreateDeleteInstallTest(unittest.TestCase):
 
     def test_never_deletes_invoker_even_if_recorded(self):
         self.local["jane"] = 502
-        state = created_state(jane={"uid": 502, "home": "/Users/jane", "deleteHome": True})
+        state = created_state(jane={"uid": 502, "home": "/Users/jane", "trashHome": True})
         ok, commands = self._install({}, state, account())
         self.assertEqual((ok, commands), (False, []))
         self.assertIn("jane", created(state))
@@ -526,12 +600,12 @@ class CreateDeleteInstallTest(unittest.TestCase):
         ok, commands = self._install({}, {}, account("guest", 600))
         self.assertEqual((ok, commands), (True, []))
 
-    def test_delete_home_flag_follows_config(self):
+    def test_trash_home_flag_follows_config(self):
         state = created_state(guest=dict(GUEST_REC))
-        raw = {"guest": {**GUEST["guest"], "deleteHome": True}}
+        raw = {"guest": {**GUEST["guest"], "trashHome": True}}
         ok, commands = self._install(raw, state, account("guest", 600))
         self.assertEqual((ok, commands), (True, []))
-        self.assertTrue(state["users"]["created"]["guest"]["deleteHome"])
+        self.assertTrue(state["users"]["created"]["guest"]["trashHome"])
 
     def test_dscl_delete_failure_keeps_record(self):
         self.local["guest"] = 600
@@ -547,7 +621,7 @@ class CreateDeleteInstallTest(unittest.TestCase):
 
     def test_diff_rows(self):
         self.local["old"] = 601
-        state = created_state(old={"uid": 601, "home": "/Users/old", "deleteHome": False})
+        state = created_state(old={"uid": 601, "home": "/Users/old", "trashHome": False})
         rows = users.diff_users(
             GUEST, state, root=True, getpwnam=getpwnam_of(account("old", 601)), getpwuid=no_uid
         )

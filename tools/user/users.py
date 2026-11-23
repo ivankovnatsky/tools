@@ -9,7 +9,7 @@ Config shape::
       guest:
         uid: 600                        # required with create, at least 501
         create: true                    # create the account when missing
-        deleteHome: false               # on deletion, also remove its home
+        trashHome: false                # on deletion, rename its home to /Users/.NAME.trash-TIME
 
 Root only (`sudo tools deploy`). tools never renumbers accounts. A user whose
 uid differs is reported and left alone, shell included. The shell must be
@@ -20,8 +20,9 @@ A missing `create: true` account is created with dscl, password disabled
 (`*`), primary group staff, home /Users/NAME made by createhomedir. Creation
 is refused when the name, uid or home path is taken. Created accounts are
 recorded in state; once one leaves config it is deleted (`dscl . -delete`),
-keeping its home unless `deleteHome: true` was deployed while it was still in
-config. Unrecorded accounts, root, uids below 501, the current user and
+keeping its home unless `trashHome: true` was deployed while it was still in
+config; then the home is renamed beside itself to `/Users/.NAME.trash-TIME`
+for deletion by hand. Unrecorded accounts, root, uids below 501, the current user and
 SUDO_USER are never deleted. A user tools did not create that leaves config
 is left as is. Without sudo, `deploy` and `diff` read the accounts and print
 a note.
@@ -33,18 +34,21 @@ import os
 import pwd
 import stat
 import sys
+import time
 from typing import Callable, Dict, List, Optional, Tuple
 
-from tools import fsutil, privilege
+from tools import privilege
 from tools.log import Color, log
 from tools.util import run_command
 
-KEYS = ("uid", "shell", "create", "deleteHome")
+KEYS = ("uid", "shell", "create", "trashHome")
 LINUX_KEYS = ("uid", "shell", "create", "home", "groups", "linger")
 LINUX_MIN_UID = 1000
 SHELLS_FILE = "/etc/shells"
 DSCL = "/usr/bin/dscl"
 CREATEHOMEDIR = "/usr/sbin/createhomedir"
+CHMOD = "/bin/chmod"
+USERS_DIR = "/Users"
 MIN_UID = 501
 STAFF_GID = 20
 DEFAULT_SHELL = "/bin/zsh"
@@ -76,7 +80,7 @@ def _entry_errors(entry, linux: bool = False) -> List[str]:
         not isinstance(shell, str) or not os.path.isabs(shell) or "\n" in shell
     ):
         errors.append("shell: must be an absolute path")
-    for key in ("create", "deleteHome", "linger"):
+    for key in ("create", "trashHome", "linger"):
         if key in entry and not isinstance(entry[key], bool):
             errors.append(f"{key}: must be true or false")
     if linux:
@@ -85,8 +89,8 @@ def _entry_errors(entry, linux: bool = False) -> List[str]:
         if not isinstance(uid, int) or isinstance(uid, bool) or uid < min_uid:
             hint = "; service users go in sysusers.d files" if linux else ""
             errors.append(f"create: needs uid, at least {min_uid}{hint}")
-    elif "deleteHome" in entry:
-        errors.append("deleteHome: only applies with create: true")
+    elif "trashHome" in entry:
+        errors.append("trashHome: only applies with create: true")
     elif "home" in entry:
         errors.append("home: only applies with create: true")
     return errors
@@ -240,11 +244,21 @@ def plan(
 
 
 def _home(name: str) -> str:
-    return f"/Users/{name}"
+    return os.path.join(USERS_DIR, name)
+
+
+def _trash_home_path(home: str, now: Optional[float] = None) -> str:
+    parent, name = os.path.split(home)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    return os.path.join(parent, f".{name}.trash-{stamp}")
+
+
+def _trash_home(rec: Dict) -> bool:
+    return rec.get("trashHome") is True or rec.get("deleteHome") is True
 
 
 def created(state: Optional[Dict]) -> Dict[str, Dict]:
-    """Accounts tools created, as recorded in state: {name: {uid, home, deleteHome}}."""
+    """Accounts tools created, as recorded in state: {name: {uid, home, trashHome}}."""
     section = (state or {}).get("users")
     records = section.get("created") if isinstance(section, dict) else None
     return records if isinstance(records, dict) else {}
@@ -357,10 +371,12 @@ def plan_delete(
         if local(name) != uid:
             errors.append(f"{name}: not a local account; not deleting")
             continue
-        home = "remove" if rec.get("deleteHome") is True else "keep"
-        todo.append(
-            (f"  - delete account {name} (uid {uid}), {home} home {rec['home']}", name, rec)
-        )
+        if _trash_home(rec):
+            parent, base = os.path.split(rec["home"])
+            home = f"rename home {rec['home']} to {parent}/.{base}.trash-<time>"
+        else:
+            home = f"keep home {rec['home']}"
+        todo.append((f"  - delete account {name} (uid {uid}), {home}", name, rec))
     return todo, warnings, errors
 
 
@@ -436,7 +452,7 @@ def _fail(run: Callable, cmd: List[str]) -> Optional[str]:
 
 
 def _create(
-    name: str, uid: int, shell: str, delete_home: bool, records: Dict, run: Callable
+    name: str, uid: int, shell: str, trash_home: bool, records: Dict, run: Callable
 ) -> bool:
     record = f"/Users/{name}"
     home = _home(name)
@@ -455,15 +471,17 @@ def _create(
             log(f"users: creating {name} failed at {' '.join(cmd[:5])}: {why}", Color.RED)
             return False
         if i == 0:
-            records[name] = {"uid": uid, "home": home, "deleteHome": delete_home}
+            records[name] = {"uid": uid, "home": home, "trashHome": trash_home}
     log(f"users: created {name} (uid {uid}, no password)", Color.GREEN)
     return True
 
 
-def _remove_home(name: str, rec: Dict, run: Callable) -> bool:
+def _rename_home(name: str, rec: Dict, run: Callable) -> bool:
     home = rec["home"]
+    parent = os.path.dirname(home)
     try:
         st = os.lstat(home)
+        pst = os.lstat(parent)
     except FileNotFoundError:
         return True
     except OSError as e:
@@ -475,16 +493,37 @@ def _remove_home(name: str, rec: Dict, run: Callable) -> bool:
             Color.RED,
         )
         return False
+    if (
+        not stat.S_ISDIR(pst.st_mode)
+        or pst.st_uid != os.geteuid()
+        or pst.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        log(f"users: {name}: {parent} is writable by others; keeping {home}", Color.RED)
+        return False
+    target = _trash_home_path(home)
+    if os.path.lexists(target):
+        log(f"users: {name}: {target} already exists; keeping {home}", Color.RED)
+        return False
     try:
-        argv = fsutil.trash_argv(home)
+        os.rename(home, target)
     except OSError as e:
-        log(f"users: removing {home} failed: {e}", Color.RED)
+        log(f"users: renaming {home} to {target} failed: {e.strerror}", Color.RED)
         return False
-    why = _fail(run, argv)
+    try:
+        # A later account reusing the uid must not reach the old files.
+        os.chown(target, 0, 0)
+        os.chmod(target, 0o700)
+        why = _fail(run, [CHMOD, "-N", target])
+    except OSError as e:
+        why = e.strerror
     if why:
-        log(f"users: removing {home} failed: {why}", Color.RED)
+        log(
+            f"users: moved {home} to {target} but making it root-only failed: {why};"
+            " restrict or delete it by hand",
+            Color.RED,
+        )
         return False
-    log(f"users: removed {home}", Color.GREEN)
+    log(f"users: moved {home} to {target}; delete it by hand", Color.YELLOW)
     return True
 
 
@@ -499,8 +538,8 @@ def _delete(name: str, rec: Optional[Dict], records: Dict, run: Callable) -> boo
         return False
     records.pop(name, None)
     log(f"users: deleted {name}", Color.GREEN)
-    if rec.get("deleteHome") is True:
-        return _remove_home(name, rec, run)
+    if _trash_home(rec):
+        return _rename_home(name, rec, run)
     return True
 
 
@@ -549,12 +588,13 @@ def install_users(
         records = state.setdefault("users", {}).setdefault("created", {})
         for name, rec in records.items():
             if name in spec and isinstance(rec, dict):
-                rec["deleteHome"] = spec[name].get("deleteHome") is True
+                rec.pop("deleteHome", None)
+                rec["trashHome"] = spec[name].get("trashHome") is True
         for _row, name, rec in deletes:
             success &= _delete(name, rec, records, run)
         for _row, name, uid, shell in creates:
-            delete_home = spec[name].get("deleteHome") is True
-            success &= _create(name, uid, shell, delete_home, records, run)
+            trash_home = spec[name].get("trashHome") is True
+            success &= _create(name, uid, shell, trash_home, records, run)
     todo, warnings, read_errors = plan(spec, getpwnam)
     for msg in warnings:
         log(f"users: {msg}", Color.YELLOW)

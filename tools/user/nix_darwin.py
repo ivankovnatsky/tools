@@ -6,10 +6,10 @@ Config shape::
       takeOver: true   # default false: nothing is read or changed
 
 Under sudo: daemons in /Library/LaunchDaemons that run from /nix/store are
-booted out and moved to the Trash (org.nixos.activate-system would re-activate
+booted out and deleted (org.nixos.activate-system would re-activate
 nix-darwin at boot). Each /etc symlink into /etc/static is replaced in one step
 by its ``<path>.before-nix-darwin`` (file or symlink, saved by nix-darwin's
-first activation), or moved to the Trash when there is none; then /etc/static
+first activation), or deleted when there is none; then /etc/static
 itself. As your user: agents in ~/Library/LaunchAgents that run from
 /nix/store, so launchd jobs with the same labels can be created. Jobs tools
 tracks in state are never touched; Determinate Nix's own daemons don't run
@@ -169,10 +169,10 @@ def plan(
 def row(action: Action) -> str:
     kind, path, detail = action
     if kind == "job":
-        return f"  - {detail}: boot out, move {path} to Trash (runs from /nix/store)"
+        return f"  - {detail}: boot out, delete {path} (runs from /nix/store)"
     if kind == "restore":
         return f"  ~ {path}: replace link into /etc/static with {detail}"
-    return f"  - {path}: nix-darwin link, move to Trash"
+    return f"  - {path}: nix-darwin link, delete"
 
 
 def _target(label: str, root: bool) -> str:
@@ -187,12 +187,12 @@ def _do(action: Action, root: bool) -> Optional[str]:
             rc, out, err = run_command([LAUNCHCTL, "bootout", _target(detail, root)])
             if rc != 0 and rc not in _NOT_LOADED:
                 return f"bootout {detail} failed ({rc}): {(err or out).strip()}"
-            fsutil.trash(path)
+            fsutil.remove_managed(path)
         elif kind == "restore":
             # Replaces the link in one step: on failure nothing has changed.
             os.rename(detail, path)
         else:
-            fsutil.trash(path)
+            fsutil.remove_managed(path)
     except OSError as e:
         return f"{path}: {e}"
     return None

@@ -952,6 +952,23 @@ class RemovalTest(TemplatesTestBase):
         self.assertTrue(os.path.exists(self.target))
         self.assertIn("modified since tools wrote it", out)
 
+    def test_template_edited_after_planning_kept(self):
+        self.deploy(self.tpl({"a": 1}))
+        real_plan = templates.plan
+
+        def plan_then_edit(*args, **kwargs):
+            p = real_plan(*args, **kwargs)
+            os.chmod(self.target, 0o600)
+            with open(self.target, "w") as f:
+                f.write("edited between plan and apply\n")
+            return p
+
+        with mock.patch.object(templates, "plan", plan_then_edit):
+            _, out = self.deploy({})
+        self.assertTrue(os.path.exists(self.target))
+        self.assertIn("modified since tools wrote it", out)
+        self.assertIn(self.target, self.state["templates"]["installed"])
+
     def test_removal_held_on_parse_error(self):
         self.deploy(self.tpl({"a": 1}))
         self.deploy({"bad": {"path": "relative", "content": ""}})

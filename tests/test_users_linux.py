@@ -112,7 +112,7 @@ class ParseTest(unittest.TestCase):
 
     def test_linux_errors(self):
         for raw in (
-            {"g": {"uid": 1001, "create": True, "deleteHome": True}},
+            {"g": {"uid": 1001, "create": True, "trashHome": True}},
             {"g": {"uid": 999, "create": True}},
             {"g": {"uid": 1001, "home": "/x"}},
             {"g": {"uid": 1001, "create": True, "home": "rel"}},

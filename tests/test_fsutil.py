@@ -4,7 +4,6 @@ import stat
 import sys
 import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
 import trash_fake
@@ -147,6 +146,8 @@ class MoveAsideTest(unittest.TestCase):
 
 
 class TrashArgvTest(unittest.TestCase):
+    real_trash_argv = staticmethod(fsutil.trash_argv)
+
     def test_macos_uses_system_trash_with_absolute_path(self):
         with (
             mock.patch.object(fsutil.sys, "platform", "darwin"),
@@ -176,39 +177,6 @@ class TrashArgvTest(unittest.TestCase):
             with self.assertRaises(fsutil.TrashError) as cm:
                 fsutil.trash_argv("/x")
         self.assertIn("no trash tool", str(cm.exception))
-
-
-class TrashEnvTest(unittest.TestCase):
-    def _env(self, platform, euid):
-        environ = {"HOME": "/home/jane", "XDG_DATA_HOME": "/home/jane/.data", "PATH": "/usr/bin"}
-        root = SimpleNamespace(pw_dir="/root")
-        with mock.patch.object(fsutil.sys, "platform", platform):
-            return fsutil.trash_env(euid, environ, getpwuid={0: root}.__getitem__)
-
-    def test_linux_root_trashes_into_its_own_home(self):
-        self.assertEqual(self._env("linux", 0), {"HOME": "/root", "PATH": "/usr/bin"})
-
-    def test_user_and_macos_inherit(self):
-        self.assertIsNone(self._env("linux", 1000))
-        self.assertIsNone(self._env("darwin", 0))
-
-    def test_trash_runs_the_tool_with_it(self):
-        with (
-            tempfile.TemporaryDirectory() as d,
-            mock.patch.object(fsutil, "trash_env", return_value={"HOME": "/root"}),
-            mock.patch.object(fsutil, "trash_argv", return_value=["fake-trash"]),
-            mock.patch.object(fsutil.subprocess, "run") as run,
-        ):
-            path = os.path.join(d, "f")
-            open(path, "w").close()
-
-            def fake_run(*args, **kwargs):
-                os.rename(path, path + ".trashed")
-                return SimpleNamespace(returncode=0)
-
-            run.side_effect = fake_run
-            self.assertTrue(fsutil.trash(path))
-        self.assertEqual(run.call_args.kwargs["env"], {"HOME": "/root"})
 
 
 class TrashTest(unittest.TestCase):
@@ -260,6 +228,59 @@ class TrashTest(unittest.TestCase):
 
     def test_trash_error_is_an_oserror(self):
         self.assertTrue(issubclass(fsutil.TrashError, OSError))
+
+
+class TrashAsRootTest(unittest.TestCase):
+    def test_root_never_trashes_into_its_own_trash(self):
+        with mock.patch.object(fsutil.os, "geteuid", return_value=0):
+            with self.assertRaises(fsutil.TrashError) as cm:
+                TrashArgvTest.real_trash_argv("/x")
+        self.assertIn("root's Trash", str(cm.exception))
+
+
+class RemoveManagedTest(TrashTest):
+    def _write(self, name, data=b"ours"):
+        path = os.path.join(self.d, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def test_unedited_file_is_deleted_not_trashed(self):
+        f = self._write("f")
+        self.assertEqual(fsutil.remove_managed(f, fsutil._content_hash(f)), "deleted")
+        self.assertFalse(os.path.lexists(f))
+        self.assertEqual(self._in_trash(), [])
+
+    def test_edited_file_is_left_in_place(self):
+        f = self._write("f")
+        recorded = fsutil._content_hash(f)
+        with open(f, "ab") as fh:
+            fh.write(b" edited")
+        self.assertEqual(fsutil.remove_managed(f, recorded), "edited")
+        self.assertTrue(os.path.exists(f))
+
+    def test_without_a_hash_the_file_is_deleted(self):
+        f = self._write("f")
+        self.assertEqual(fsutil.remove_managed(f), "deleted")
+        self.assertFalse(os.path.lexists(f))
+
+    def test_symlink_is_unlinked_not_followed(self):
+        target = self._write("target")
+        link = os.path.join(self.d, "link")
+        os.symlink(target, link)
+        self.assertEqual(fsutil.remove_managed(link, "not-the-target-hash"), "deleted")
+        self.assertFalse(os.path.lexists(link))
+        self.assertTrue(os.path.exists(target))
+
+    def test_missing_path_is_gone(self):
+        self.assertEqual(fsutil.remove_managed(os.path.join(self.d, "nope")), "gone")
+
+    def test_directory_goes_to_trash(self):
+        tree = os.path.join(self.d, "tree")
+        os.makedirs(os.path.join(tree, "sub"))
+        self.assertEqual(fsutil.remove_managed(tree), "trashed")
+        self.assertFalse(os.path.lexists(tree))
+        self.assertEqual(len(self._in_trash()), 1)
 
 
 class UnmountedVolumeTest(unittest.TestCase):

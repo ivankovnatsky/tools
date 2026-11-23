@@ -343,14 +343,14 @@ class LinkRecordForgetTest(SkillsTestBase):
         self.assertFalse(os.path.lexists(self.link))
 
     def test_failed_link_trash_keeps_record(self):
-        real_trash = skills.fsutil.trash
+        real_remove = skills.fsutil.remove_managed
 
         def trash(path):
             if path == self.link:
                 raise OSError("boom")
-            return real_trash(path)
+            return real_remove(path)
 
-        with mock.patch.object(skills.fsutil, "trash", side_effect=trash):
+        with mock.patch.object(skills.fsutil, "remove_managed", side_effect=trash):
             self.assertFalse(self.deploy(self.config([], targets=[self.agents])))
         self.assertIn(self.link, self.state["skills"]["links"])
         self.assertTrue(os.path.islink(self.link))

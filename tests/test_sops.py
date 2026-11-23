@@ -580,6 +580,24 @@ class DecryptTest(SopsTestBase):
         self.assertTrue(os.path.exists(path))
         self.assertIn("modified since tools wrote it", out)
 
+    def test_secret_edited_after_planning_kept_on_removal(self):
+        self.deploy(self.config({"t": {"key": "token"}}))
+        path = os.path.join(self.secrets_dir, "t")
+        real_plan = sops.plan
+
+        def plan_then_edit(*args, **kwargs):
+            p = real_plan(*args, **kwargs)
+            os.chmod(path, 0o600)
+            with open(path, "w") as f:
+                f.write("edited between plan and apply")
+            return p
+
+        with mock.patch.object(sops, "plan", plan_then_edit):
+            _, out = self.deploy(self.config({}))
+        self.assertTrue(os.path.exists(path))
+        self.assertIn("modified since tools wrote it", out)
+        self.assertIn(path, self.state["sops"]["installed"])
+
     def test_removal_held_on_config_error(self):
         raw = self.config({"t": {"key": "token"}})
         self.deploy(raw)
@@ -1093,7 +1111,7 @@ class FixesTest(SopsTestBase):
         record["dev"] = record["dev"] + 1
         record["mtime_ns"] = record["mtime_ns"] + 1
         rows = self.diff(self.config({}))
-        self.assertTrue(rows[0].startswith(f"  ~ forget {path}"), rows)
+        self.assertTrue(rows[0].startswith(f"  ~ keep {path}"), rows)
         self.deploy(self.config({}))
         self.assertTrue(os.path.exists(path))
 

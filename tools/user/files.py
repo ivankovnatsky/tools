@@ -17,11 +17,11 @@ from tools.fsutil import (
     matches_fingerprint,
     parse_mode,
     removal_blocked,
+    remove_managed,
     respell,
     restore_aside,
     same_file_as,
     same_identity,
-    trash,
     unmounted_volume,
     untracked_reason,
 )
@@ -868,16 +868,16 @@ def stale_copy(target: str, state: Dict, declared: Declared) -> Optional[str]:
 
 
 def release_to(target: str, state: Dict, declared: Declared) -> Optional[bool]:
-    """Trash a `stale_copy` at ``target`` and drop its record.
+    """Delete a `stale_copy` at ``target`` and drop its record.
 
     True when done, None when the copy is not ours to give up, False on failure."""
     key = stale_copy(target, state, declared)
     if key is None:
         return None
     try:
-        trash(target)
+        remove_managed(target)
     except OSError as e:
-        log(f"Failed to move {target} to Trash: {e}", Color.RED)
+        log(f"Failed to remove {target}: {e}", Color.RED)
         return False
     state["files"].pop(key, None)
     return True
@@ -1083,7 +1083,7 @@ def install_files(
                     if is_dir:
                         os.rmdir(os.path.normpath(target))
                     else:
-                        trash(target)
+                        remove_managed(target)
                     log(f"Removed: {target}", Color.RED)
                     changed = True
                 except OSError as e:

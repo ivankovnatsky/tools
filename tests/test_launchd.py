@@ -4,7 +4,6 @@ import plistlib
 import pwd
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -20,7 +19,7 @@ setUpModule = trash_fake.start
 tearDownModule = trash_fake.stop
 
 UID = 501
-TRASH = sys.executable
+RM = "/bin/rm"
 
 
 class FakeSystem:
@@ -71,8 +70,10 @@ class FakeSystem:
                 shutil.copyfile(cmd[-2], cmd[-1])
             if "-m" in cmd:
                 os.chmod(cmd[-1], int(cmd[cmd.index("-m") + 1], 8))
-        elif tool == TRASH:
-            subprocess.run(cmd, check=True)
+        elif tool == RM:
+            assert cmd[1:3] == ["-f", "--"], cmd
+            if os.path.lexists(cmd[3]):
+                os.unlink(cmd[3])
         elif tool == "/bin/mkdir":
             os.makedirs(cmd[-1], exist_ok=True)
         elif tool == "/usr/bin/touch":
@@ -635,7 +636,7 @@ class AgentLifecycleTest(LaunchdTestBase):
         self.assertTrue(self.deploy(self.cfg({})))
         self.assertTrue(os.path.exists(self.agent_path("web")))
         self.assertIn("org.example.web", self.fake.loaded)
-        self.assertEqual(self.state["launchd"]["services"], {})
+        self.assertIn("org.example.web", self.state["launchd"]["services"])
 
     def test_removal_held_while_config_has_errors(self):
         self.deploy(self.cfg({"web": {"command": "srv"}}))
@@ -1051,7 +1052,7 @@ class SystemDomainTest(LaunchdTestBase):
                       self.fake.calls)  # fmt: skip
         self.assertTrue(self.deploy(self.cfg({}, root=True)))
         self.assertFalse(os.path.exists(self.daemon_path("dns")))
-        self.assertIn(trash_fake.argv(self.daemon_path("dns")), self.fake.calls)
+        self.assertIn(["/bin/rm", "-f", "--", self.daemon_path("dns")], self.fake.calls)
 
     def test_moving_an_agent_to_daemons_is_two_runs_with_two_states(self):
         user_state = {}
@@ -1662,7 +1663,7 @@ class NoRootTest(LaunchdTestBase):
         self.deploy(self.cfg({}, root=True))
         calls = self.fake.system_calls
         self.assertTrue(calls)
-        allowed = {"/usr/bin/install", launchd.LAUNCHCTL, TRASH, "/usr/sbin/chown",
+        allowed = {"/usr/bin/install", launchd.LAUNCHCTL, RM, "/usr/sbin/chown",
                    "/bin/mkdir", "/usr/bin/touch"}  # fmt: skip
         for c in self.fake.calls:
             self.assertIn(c[0], allowed, c)
@@ -1695,7 +1696,10 @@ class NoRootTest(LaunchdTestBase):
         self.assertTrue(self.deploy(self.cfg({}, root=True)))
         self.assertEqual(
             self.fake.system_calls,
-            [[launchd.LAUNCHCTL, "bootout", "system/org.example.dns"], trash_fake.argv(path)],
+            [
+                [launchd.LAUNCHCTL, "bootout", "system/org.example.dns"],
+                ["/bin/rm", "-f", "--", path],
+            ],
         )
         self.assertFalse(os.path.exists(path))
 
@@ -1708,7 +1712,7 @@ class NoRootTest(LaunchdTestBase):
         self.fake.system_calls.clear()
 
         self.assertTrue(self.deploy(self.cfg({}, root=True)))
-        self.assertIn(trash_fake.argv(self.daemon_path("dns")), self.fake.system_calls)
+        self.assertIn(["/bin/rm", "-f", "--", self.daemon_path("dns")], self.fake.system_calls)
         self.assertFalse(any("/etc/passwd" in arg for c in self.fake.calls for arg in c))
 
     def test_tampered_state_domain_never_reaches_daemon_paths(self):
@@ -1718,7 +1722,7 @@ class NoRootTest(LaunchdTestBase):
         self.fake.calls.clear()
         self.deploy(self.cfg({}, root=True))
         self.assertFalse(any("/etc/passwd" in arg for c in self.fake.calls for arg in c))
-        self.assertFalse(any(c[0] == TRASH for c in self.fake.system_calls))
+        self.assertFalse(any(c[0] == RM for c in self.fake.system_calls))
         self.assertTrue(os.path.exists(self.agent_path("web")))
 
         for label, bad in (
@@ -1933,6 +1937,23 @@ class NoRootTest(LaunchdTestBase):
         self.assertFalse(launchd.apply(settings, p, self.state, self.env))
         self.assertTrue(os.path.exists(self.agent_path("web")))
         self.assertEqual(self.fake.verbs("bootout"), [])
+        self.assertEqual(self.state["launchd"]["services"], before)
+
+    def test_removal_keeps_plist_edited_during_bootout(self):
+        self.deploy(self.cfg({"web": {"command": "srv"}}))
+        before = dict(self.state["launchd"]["services"])
+        settings = launchd.Settings()
+        p = launchd.plan(settings, [], self.state, self.env)
+        real_bootout = launchd.bootout
+
+        def bootout(*args, **kwargs):
+            with open(self.agent_path("web"), "wb") as f:
+                plistlib.dump({"Label": "org.example.web", "Program": "/edited"}, f)
+            return real_bootout(*args, **kwargs)
+
+        with mock.patch.object(launchd, "bootout", side_effect=bootout):
+            self.assertFalse(launchd.apply(settings, p, self.state, self.env))
+        self.assertEqual(self.read(self.agent_path("web"))["Program"], "/edited")
         self.assertEqual(self.state["launchd"]["services"], before)
 
 

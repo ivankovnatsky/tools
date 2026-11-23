@@ -96,7 +96,7 @@ def _blocked(packages: Dict, paths: Dict, state: Dict, files_declared) -> Dict[s
     ``force``: package to the old tool dir its entry point links into, left by a
     released context (uv refuses to overwrite them); kept in state as
     ``oldToolDirs`` until those packages install. ``takeover``: an undeclared
-    `files` copy, moved to the Trash first; None for ``files_declared`` (--only)
+    `files` copy, deleted first; None for ``files_declared`` (--only)
     skips it."""
     _, released, state_packages = _context(paths, state)
     old_dirs = list(state.get("uv", {}).get("oldToolDirs") or [])
@@ -254,7 +254,7 @@ def install_uv_packages(
                     success = False
                     continue
                 if released:
-                    log(f"Moved {path} to Trash: uv now installs it", Color.YELLOW)
+                    log(f"Deleted {path}: uv now installs it", Color.YELLOW)
             cmd = [f"{paths['uv']}/uv", "tool", "install", spec]
             # Force reinstall if already present (version changed or binary gone),
             # or over an entry point the old tool dir left behind.
