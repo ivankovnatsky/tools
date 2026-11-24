@@ -142,6 +142,8 @@ ATTACHMENTS_DIR = "_attachments"
 
 _CDATA = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.DOTALL)
 _HEADING = re.compile(r"^h([1-6])$")
+# A fenced code block, closed by the same number of backticks.
+_FENCED = re.compile(r"^(`{3,})[^\n]*\n.*?^\1[ \t]*$", re.M | re.S)
 _MERMAID = re.compile(
     r"\s*(?:graph|flowchart|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?"
     r"|erDiagram|gantt|journey|pie|mindmap|timeline|gitGraph)\b"
@@ -453,6 +455,11 @@ def _macro_replacement(soup, macro, resolver):
     return None
 
 
+def _url_href(url):
+    """External URL safe as a markdown link target (spaces, parens encoded)."""
+    return quote(url, safe=":/?#[]@!$&'*+,;=%~")
+
+
 def _replace_link(soup, link, resolver):
     body = link.find(["ac:link-body", "ac:plain-text-link-body"], recursive=False)
     text = body.get_text() if body is not None else ""
@@ -477,15 +484,17 @@ def _replace_link(soup, link, resolver):
             href = resolver.page(title, page.get("ri:space-key"))
         text = text or title
     elif url is not None:
-        href = url.get("ri:value")
-        text = text or href
+        text = text or url.get("ri:value", "")
+        href = _url_href(url.get("ri:value", ""))
     elif user is not None:
         name = resolver.user(user.get("ri:account-id")) if resolver else None
         text = text or f"@{name or 'user'}"
     anchor = link.get("ac:anchor")
     if anchor:
-        href = (href or "") + "#" + quote(anchor)
         text = text or anchor
+        # A bare "#anchor" only for this page; an unresolved target stays text.
+        if href or (page is None and att is None):
+            href = (href or "") + "#" + quote(anchor)
     if href:
         a = soup.new_tag("a", href=href)
         a.string = text
@@ -510,7 +519,7 @@ def _replace_image(soup, image, resolver):
             )
         alt = alt or filename
     elif url is not None:
-        src = url.get("ri:value")
+        src = _url_href(url.get("ri:value", ""))
     if src:
         image.replace_with(soup.new_tag("img", src=src, alt=alt))
     else:
@@ -584,14 +593,113 @@ def _insert_toc(soup, marker):
     marker.replace_with(wrap)
 
 
+# Line break inside a table cell, turned into <br> by convert_td.
+_CELL_BR = "\ue000"
+_BACKTICKS = re.compile(r"`+")
+# Line starts markdown would read as a list, heading or quote.
+_LINE_START = re.compile(r"^(\s*)(?:(\d+)([.)])|([-+*>])|(#{1,6}))(?=\s|$)", re.M)
+# Obsidian reads "#word" as a tag.
+_TAG = re.compile(r"(^|\s)#(?=[^\s#])")
+
+
+def _in_cell(el):
+    return el.find_parent(["td", "th"]) is not None
+
+
+def _fence(body):
+    longest = max((len(r) for r in _BACKTICKS.findall(body or "")), default=0)
+    return "`" * max(3, longest + 1)
+
+
+def _inline_code(line):
+    fence = "`" * (max((len(r) for r in _BACKTICKS.findall(line)), default=0) + 1)
+    pad = " " if line.startswith("`") or line.endswith("`") else ""
+    return f"{fence}{pad}{line}{pad}{fence}"
+
+
+def _escape_line_starts(text):
+    def esc(m):
+        indent, num, dot, mark, hashes = m.groups()
+        if num:
+            return f"{indent}{num}\\{dot}"
+        return f"{indent}\\{mark or hashes}"
+
+    return _LINE_START.sub(esc, text)
+
+
 class _MarkdownConverter(MarkdownConverter):
-    """markdownify with table cells that keep line breaks and escape pipes."""
+    """markdownify adapted to Confluence pages.
+
+    - Code fences longer than any backtick run in the code.
+    - Table cells keep paragraphs, line breaks, list items (as "• " or
+      "1. " lines) and code (one inline code span per line) separated by
+      <br>; pipes are escaped.
+    - Text that would start a list, heading or quote, and "#word" tags,
+      are escaped.
+    """
+
+    def escape(self, text, parent_tags):
+        return _TAG.sub(r"\1\\#", super().escape(text, parent_tags))
+
+    def convert_p(self, el, text, parent_tags):
+        if _in_cell(el):
+            return _CELL_BR + text.strip() + _CELL_BR
+        return super().convert_p(el, _escape_line_starts(text.strip()), parent_tags)
+
+    def convert_br(self, el, text, parent_tags):
+        if _in_cell(el):
+            return _CELL_BR
+        return super().convert_br(el, text, parent_tags)
+
+    def convert_pre(self, el, text, parent_tags):
+        if _in_cell(el):
+            lines = [ln for ln in text.strip("\n").split("\n") if ln.strip()]
+            return _CELL_BR + _CELL_BR.join(_inline_code(ln) for ln in lines) + _CELL_BR
+        if not text:
+            return ""
+        lang = el.get("data-lang") or ""
+        fence = _fence(text)
+        return f"\n\n{fence}{lang}\n{text.strip(chr(10))}\n{fence}\n\n"
+
+    def convert_list(self, el, text, parent_tags):
+        if _in_cell(el):
+            return _CELL_BR + text + _CELL_BR
+        return super().convert_list(el, text, parent_tags)
+
+    convert_ul = convert_list
+    convert_ol = convert_list
+
+    def convert_li(self, el, text, parent_tags):
+        if not _in_cell(el):
+            first = next((ch for ch in el.children if str(ch).strip()), None)
+            if getattr(first, "name", None) not in ("ul", "ol"):
+                # Only the item's own first line: later lines are nested lists.
+                head, sep, rest = text.strip().partition("\n")
+                text = _escape_line_starts(head) + sep + rest
+            return super().convert_li(el, text, parent_tags)
+        parent = el.parent
+        if parent is not None and parent.name == "ol":
+            start = parent.get("start", "1")
+            start = int(start) if start.isdigit() else 1
+            bullet = f"{start + len(el.find_previous_siblings('li'))}. "
+        else:
+            bullet = "• "
+        depth = len(el.find_parents(["ul", "ol"])) - len(
+            el.find_parent(["td", "th"]).find_parents(["ul", "ol"])
+        )
+        indent = "\u00a0\u00a0" * (depth - 1)
+        return indent + bullet + text.strip(_CELL_BR + " ") + _CELL_BR
 
     def convert_td(self, el, text, parent_tags):
         colspan = 1
         if el.get("colspan", "").isdigit():
             colspan = max(1, min(1000, int(el["colspan"])))
-        text = re.sub(r"\s*\n+\s*", "<br>", text.strip())
+        text = re.sub(r"\s*\n+\s*", " ", text)
+        # Not \s: it would eat the no-break spaces that indent nested items.
+        text = re.sub(rf"[ \t]*(?:{_CELL_BR}[ \t]*)+", _CELL_BR, text).strip(
+            _CELL_BR + " "
+        )
+        text = text.replace(_CELL_BR, "<br>")
         text = re.sub(r"(?<!\\)\|", r"\|", text)
         return " " + text + " |" * colspan
 
@@ -642,15 +750,17 @@ def convert_storage_to_markdown(storage_content, generate_toc=False, resolver=No
         heading_style=ATX,
         bullets="-",
         escape_underscores=False,
-        code_language_callback=lambda el: el.get("data-lang"),
         newline_style=BACKSLASH,
         keep_inline_images_in=["td", "th", "p", "li", "span", "a"],
     ).convert_soup(soup)
     # Dropped macros leave extra blank lines; keep code blocks as they are.
-    parts = re.split(r"(^```.*?^```$)", md, flags=re.MULTILINE | re.DOTALL)
-    for i in range(0, len(parts), 2):
-        parts[i] = re.sub(r"\n{3,}", "\n\n", parts[i])
-    return "".join(parts).strip()
+    out, pos = [], 0
+    for m in _FENCED.finditer(md):
+        out.append(re.sub(r"\n{3,}", "\n\n", md[pos : m.start()]))
+        out.append(m.group(0))
+        pos = m.end()
+    out.append(re.sub(r"\n{3,}", "\n\n", md[pos:]))
+    return "".join(out).strip()
 
 
 @click.group()
@@ -865,23 +975,45 @@ def page_children(page_ref, recursive):
     show_default=True,
     help="text: only " + ", ".join(sorted(TEXT_EXTENSIONS)),
 )
-def page_attachments(page_ref, download_dir, kind):
-    """List (and optionally download) attachments of PAGE_REF (page ID or URL)."""
+@click.option("--force", is_flag=True, default=False, help="Overwrite existing files")
+def page_attachments(page_ref, download_dir, kind, force):
+    """List (and optionally download) attachments of PAGE_REF (page ID or URL).
+
+    --download refuses to overwrite existing files unless --force.
+    """
     confluence = get_confluence_client()
     taken = set()
-    for att in iter_attachments(confluence, page_ref):
-        if kind == "text" and not is_text_attachment(att):
-            continue
+    atts = [
+        att
+        for att in iter_attachments(confluence, page_ref)
+        if kind == "all" or is_text_attachment(att)
+    ]
+    targets = {}
+    if download_dir:
+        targets = {
+            att["id"]: download_dir / attachment_file_name(att, taken) for att in atts
+        }
+        conflicts = [
+            p for p in targets.values() if p.is_dir() or (p.exists() and not force)
+        ]
+        if download_dir.exists() and not download_dir.is_dir():
+            conflicts.append(download_dir)
+        if conflicts:
+            raise click.ClickException(
+                "Not overwriting (use --force for files):\n"
+                + "\n".join(f"  {p}" for p in conflicts)
+            )
+    for att in atts:
         ext = att.get("extensions", {})
         click.echo(
             f"{att['id']}: {att['title']} ({ext.get('mediaType', '?')}, "
             f"{ext.get('fileSize', '?')} bytes)"
         )
         if download_dir:
-            name = attachment_file_name(att, taken)
+            target = targets[att["id"]]
             download_dir.mkdir(parents=True, exist_ok=True)
-            (download_dir / name).write_bytes(download_attachment(confluence, att))
-            click.echo(f"  wrote {download_dir / name}", err=True)
+            target.write_bytes(download_attachment(confluence, att))
+            click.echo(f"  wrote {target}", err=True)
 
 
 class _DumpNode:
@@ -993,24 +1125,26 @@ def _owned_by_dump(md_path, page_id):
     return f"- **Page ID:** {page_id}\n" in head
 
 
-def _dump_conflicts(nodes):
-    """Existing paths the dump would overwrite without having written them.
+def _dump_conflicts(nodes, force):
+    """Existing paths the dump must not overwrite.
 
-    A page file is ours when it carries our header with the same page ID; an
-    attachment file only when its page file is ours (same _attachments/ dir).
+    A file where a directory goes, or the reverse, always conflicts. Without
+    force, so does any existing file the dump did not write: a page file is
+    ours when it carries our header with the same page ID; an attachment
+    file only when its page file is ours (same _attachments/ dir).
     """
     conflicts = []
     for node in nodes.values():
         md, folder = node.md_path, node.dir_path
         owned = md.is_file() and _owned_by_dump(md, node.id)
-        if md.exists() and not owned:
+        if md.is_dir() or (md.exists() and not owned and not force):
             conflicts.append(md)
         if folder.exists() and not folder.is_dir():
             conflicts.append(folder)
         for _, local in node.attachments:
             if local is None:
                 continue
-            if local.exists() and (not owned or not local.is_file()):
+            if local.is_dir() or (local.exists() and not owned and not force):
                 conflicts.append(local)
             elif local.parent.exists() and not local.parent.is_dir():
                 conflicts.append(local.parent)
@@ -1056,14 +1190,13 @@ def dump_fn(page_id, out_dir, recursive, attachments_mode, force=False):
                 local = node.dir_path / ATTACHMENTS_DIR / name
             node.attachments.append((att, local))
 
-    conflicts = [] if force else _dump_conflicts(nodes)
+    conflicts = _dump_conflicts(nodes, force)
     if conflicts:
         shown = "\n".join(f"  {p}" for p in conflicts[:20])
         more = f"\n  ... and {len(conflicts) - 20} more" if len(conflicts) > 20 else ""
         raise click.ClickException(
-            "Not overwriting files this dump did not write (use --force):\n"
-            + shown
-            + more
+            "Not overwriting files this dump did not write (--force for files"
+            " only; file/directory clashes always stop):\n" + shown + more
         )
 
     pages_written = files_written = files_skipped = 0
