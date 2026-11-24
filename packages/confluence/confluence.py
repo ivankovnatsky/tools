@@ -11,7 +11,7 @@ from urllib.parse import quote
 import click
 import markdown
 from atlassian import Confluence
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 from markdownify import ATX, BACKSLASH, MarkdownConverter
 
 
@@ -143,7 +143,8 @@ ATTACHMENTS_DIR = "_attachments"
 _CDATA = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.DOTALL)
 _HEADING = re.compile(r"^h([1-6])$")
 # A fenced code block, closed by the same number of backticks.
-_FENCED = re.compile(r"^(`{3,})[^\n]*\n.*?^\1[ \t]*$", re.M | re.S)
+# Indented too: code inside list items.
+_FENCED = re.compile(r"^[ \t]*(`{3,})[^`\n]*\n.*?^[ \t]*\1[ \t]*$", re.M | re.S)
 _MERMAID = re.compile(
     r"\s*(?:graph|flowchart|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?"
     r"|erDiagram|gantt|journey|pie|mindmap|timeline|gitGraph)\b"
@@ -456,8 +457,14 @@ def _macro_replacement(soup, macro, resolver):
 
 
 def _url_href(url):
-    """External URL safe as a markdown link target (spaces, parens encoded)."""
-    return quote(url, safe=":/?#[]@!$&'*+,;=%~")
+    """URL safe as a markdown link target: whitespace, parens, <>, quotes,
+    backslashes and control characters percent-encoded; the rest (non-ASCII
+    too) kept, so already encoded URLs stay as they are."""
+    return re.sub(
+        r'[\s()<>"\\\x00-\x1f\x7f]',
+        lambda m: "".join(f"%{b:02X}" for b in m.group().encode("utf-8")),
+        url,
+    )
 
 
 def _replace_link(soup, link, resolver):
@@ -596,10 +603,21 @@ def _insert_toc(soup, marker):
 # Line break inside a table cell, turned into <br> by convert_td.
 _CELL_BR = "\ue000"
 _BACKTICKS = re.compile(r"`+")
-# Line starts markdown would read as a list, heading or quote.
-_LINE_START = re.compile(r"^(\s*)(?:(\d+)([.)])|([-+*>])|(#{1,6}))(?=\s|$)", re.M)
+_ORDERED = re.compile(r"\d+([.)])(?=\s|$)")
+# Line starts markdown reads as a bullet, quote or ATX heading; a fence,
+# thematic break or setext underline.
+_BLOCK_START = re.compile(
+    r"(?:[-+*>]|#{1,6})(?=\s|$)|[-=_*~`]{3}|=+\s*$|(?:[-*_][ \t]*){3,}$"
+)
 # Obsidian reads "#word" as a tag.
 _TAG = re.compile(r"(^|\s)#(?=[^\s#])")
+# Elements whose text starts on a new line; inline ones pass the question up.
+_BLOCKS = frozenset(
+    {"[document]", "p", "li", "div", "blockquote", "ul", "ol", "pre", "table"}
+)
+_INLINE = frozenset(
+    {"a", "b", "strong", "em", "i", "u", "s", "del", "span", "sub", "sup", "small"}
+)
 
 
 def _in_cell(el):
@@ -611,20 +629,50 @@ def _fence(body):
     return "`" * max(3, longest + 1)
 
 
-def _inline_code(line):
-    fence = "`" * (max((len(r) for r in _BACKTICKS.findall(line)), default=0) + 1)
-    pad = " " if line.startswith("`") or line.endswith("`") else ""
-    return f"{fence}{pad}{line}{pad}{fence}"
+_CODE_ENTITIES = {ord(ch): f"&#{ord(ch)};" for ch in "\\`*_[]|~#!"}
 
 
-def _escape_line_starts(text):
-    def esc(m):
-        indent, num, dot, mark, hashes = m.groups()
-        if num:
-            return f"{indent}{num}\\{dot}"
-        return f"{indent}\\{mark or hashes}"
+def _inline_code(code, in_cell=False):
+    """Code span. In a table cell, code with both a pipe and a backslash
+    becomes HTML <code>: the table's "\\|" pipe escape would be ambiguous
+    there. Other pipes are escaped by convert_td."""
+    if in_cell and "|" in code and "\\" in code:
+        lead = len(code) - len(code.lstrip(" "))
+        # Markdown still parses text between HTML tags: entities for every
+        # character it could act on.
+        body = html_escape(code[lead:], quote=False).translate(_CODE_ENTITIES)
+        return "<code>" + "&nbsp;" * lead + body + "</code>"
+    fence = "`" * (max((len(r) for r in _BACKTICKS.findall(code)), default=0) + 1)
+    pad = " " if code.startswith("`") or code.endswith("`") else ""
+    return f"{fence}{pad}{code}{pad}{fence}"
 
-    return _LINE_START.sub(esc, text)
+
+def _escape_line_start(line):
+    """Backslash-escape a marker that would make line a block element."""
+    rest = line.lstrip(" \t")
+    indent = line[: len(line) - len(rest)]
+    m = _ORDERED.match(rest)
+    if m:
+        return indent + rest[: m.start(1)] + "\\" + rest[m.start(1) :]
+    if _BLOCK_START.match(rest):
+        return indent + "\\" + rest
+    return line
+
+
+def _starts_line(el):
+    """True if text node el begins a line of the markdown output."""
+    node = el
+    while True:
+        prev = node.previous_sibling
+        while isinstance(prev, NavigableString) and not str(prev).strip():
+            prev = prev.previous_sibling
+        if prev is not None:
+            name = getattr(prev, "name", None)
+            return name == "br" or name in _BLOCKS or bool(_HEADING.match(name or ""))
+        parent = node.parent
+        if parent is None or parent.name not in _INLINE:
+            return True
+        node = parent
 
 
 class _MarkdownConverter(MarkdownConverter):
@@ -632,19 +680,56 @@ class _MarkdownConverter(MarkdownConverter):
 
     - Code fences longer than any backtick run in the code.
     - Table cells keep paragraphs, line breaks, list items (as "• " or
-      "1. " lines) and code (one inline code span per line) separated by
-      <br>; pipes are escaped.
-    - Text that would start a list, heading or quote, and "#word" tags,
-      are escaped.
+      "1. " lines) and code (one code span per line) separated by <br>;
+      pipes are escaped; code holding a pipe and a backslash is HTML <code>.
+    - Plain text never turns into markdown: backslashes, backticks, "~~",
+      "[[", "#word" tags and line starts that would begin a list, heading,
+      quote, fence or thematic break are escaped. Code is left as is.
+    - Link and image targets are percent-encoded where markdown needs it.
     """
 
     def escape(self, text, parent_tags):
-        return _TAG.sub(r"\1\\#", super().escape(text, parent_tags))
+        text = text.replace("\\", "\\\\")
+        text = super().escape(text, parent_tags)
+        text = text.replace("`", "\\`").replace("~~", "\\~\\~")
+        text = text.replace("[[", "\\[\\[")
+        return _TAG.sub(r"\1\\#", text)
+
+    def process_text(self, el, parent_tags=None):
+        text = super().process_text(el, parent_tags)
+        parent_tags = parent_tags or set()
+        if "_noformat" in parent_tags or "_inline" in parent_tags:
+            return text
+        lines = text.split("\n")
+        start = 0 if _starts_line(el) else 1
+        for i in range(start, len(lines)):
+            lines[i] = _escape_line_start(lines[i])
+        return "\n".join(lines)
+
+    def convert_a(self, el, text, parent_tags):
+        if el.get("href"):
+            el["href"] = _url_href(el["href"])
+        return super().convert_a(el, text, parent_tags)
+
+    def convert_img(self, el, text, parent_tags):
+        if el.get("src"):
+            el["src"] = _url_href(el["src"])
+        return super().convert_img(el, text, parent_tags)
+
+    def convert_code(self, el, text, parent_tags):
+        if "_noformat" in parent_tags:
+            return text
+        # A code span may not span lines: a "- " after the break would
+        # start a list (markdown reads the newline as a space anyway).
+        text = text.replace("\n", " ")
+        if _in_cell(el) and "|" in text and "\\" in text:
+            return _inline_code(text, in_cell=True)
+        return super().convert_code(el, text, parent_tags)
 
     def convert_p(self, el, text, parent_tags):
         if _in_cell(el):
             return _CELL_BR + text.strip() + _CELL_BR
-        return super().convert_p(el, _escape_line_starts(text.strip()), parent_tags)
+        return super().convert_p(el, text, parent_tags)
 
     def convert_br(self, el, text, parent_tags):
         if _in_cell(el):
@@ -654,7 +739,8 @@ class _MarkdownConverter(MarkdownConverter):
     def convert_pre(self, el, text, parent_tags):
         if _in_cell(el):
             lines = [ln for ln in text.strip("\n").split("\n") if ln.strip()]
-            return _CELL_BR + _CELL_BR.join(_inline_code(ln) for ln in lines) + _CELL_BR
+            spans = (_inline_code(ln, in_cell=True) for ln in lines)
+            return _CELL_BR + _CELL_BR.join(spans) + _CELL_BR
         if not text:
             return ""
         lang = el.get("data-lang") or ""
@@ -671,11 +757,6 @@ class _MarkdownConverter(MarkdownConverter):
 
     def convert_li(self, el, text, parent_tags):
         if not _in_cell(el):
-            first = next((ch for ch in el.children if str(ch).strip()), None)
-            if getattr(first, "name", None) not in ("ul", "ol"):
-                # Only the item's own first line: later lines are nested lists.
-                head, sep, rest = text.strip().partition("\n")
-                text = _escape_line_starts(head) + sep + rest
             return super().convert_li(el, text, parent_tags)
         parent = el.parent
         if parent is not None and parent.name == "ol":
@@ -700,7 +781,9 @@ class _MarkdownConverter(MarkdownConverter):
             _CELL_BR + " "
         )
         text = text.replace(_CELL_BR, "<br>")
-        text = re.sub(r"(?<!\\)\|", r"\|", text)
+        # Text backslashes are already doubled and code with "\\" and "|" is
+        # HTML, so every pipe left is literal (GFM unescapes it in code too).
+        text = text.replace("|", "\\|")
         return " " + text + " |" * colspan
 
     convert_th = convert_td
