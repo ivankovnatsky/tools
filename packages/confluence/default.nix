@@ -21,11 +21,15 @@
 # export CONFLUENCE_EMAIL="$ATLASSIAN_EMAIL"
 # export CONFLUENCE_API_TOKEN="$ATLASSIAN_TOKEN"
 # ```
+#
+# Without them it uses JIRA_EMAIL, JIRA_API_TOKEN and ${JIRA_SERVER%/}/wiki.
 
 let
   python = pkgs.python3.withPackages (ps: [
     ps.atlassian-python-api
+    ps.beautifulsoup4
     ps.markdown
+    ps.markdownify
     ps.click
   ]);
 in

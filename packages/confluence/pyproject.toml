@@ -8,8 +8,10 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
     "atlassian-python-api",
+    "beautifulsoup4",
     "click",
     "markdown",
+    "markdownify",
 ]
 
 [project.scripts]
