@@ -415,6 +415,12 @@ def dump_fn(
     help="Output root directory",
 )
 @click.option("--me", is_flag=True, help="Dump tickets where I am assignee or reporter")
+@click.option(
+    "--all",
+    "all_issues",
+    is_flag=True,
+    help="Dump every ticket in the project (no user filter)",
+)
 @click.option("-a", "--assignee", help="Filter by assignee (use 'me' for self)")
 @click.option("-r", "--reporter", help="Filter by reporter (use 'me' for self)")
 @click.option("--since", help="Only issues created on/after this date (YYYY-MM-DD)")
@@ -431,7 +437,16 @@ def dump_fn(
     help="Max issues to write (skipped files do not count)",
 )
 def dump_cmd(
-    project, out_dir, me, assignee, reporter, since, overwrite, resolved_only, limit
+    project,
+    out_dir,
+    me,
+    all_issues,
+    assignee,
+    reporter,
+    since,
+    overwrite,
+    resolved_only,
+    limit,
 ):
     """Dump issues to per-ticket markdown files.
 
@@ -445,10 +460,17 @@ def dump_cmd(
 
       # Dump a specific user's tickets since a date
       jira-custom dump -p PROJ -a jane@ex.com --since 2024-01-01
+
+      # Dump every ticket in the project
+      jira-custom dump -p PROJ --all
     """
-    if not (me or assignee or reporter):
+    if all_issues and (me or assignee or reporter):
         raise click.ClickException(
-            "Specify at least one of --me, --assignee, --reporter"
+            "--all cannot be combined with --me, --assignee, --reporter"
+        )
+    if not (me or assignee or reporter or all_issues):
+        raise click.ClickException(
+            "Specify at least one of --me, --assignee, --reporter, --all"
         )
     dump_fn(
         project,
