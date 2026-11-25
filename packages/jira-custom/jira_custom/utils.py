@@ -80,8 +80,8 @@ def parse_fields(field_args):
     return fields
 
 
-def get_issue_type_id_for_project(jira, project_key, type_name):
-    """Get issue type ID by name using createmeta endpoint"""
+def get_project_issue_types(jira, project_key):
+    """Issue types of a project (id, name, subtask) from the createmeta endpoint"""
     url = f"{jira._options['server']}/rest/api/3/issue/createmeta/{project_key}/issuetypes"
     response = jira._session.get(url)
 
@@ -89,33 +89,39 @@ def get_issue_type_id_for_project(jira, project_key, type_name):
         raise click.ClickException(f"Failed to get issue types: {response.text}")
 
     data = response.json()
-    for it in data.get("issueTypes", data.get("values", [])):
+    return data.get("issueTypes", data.get("values", []))
+
+
+def get_issue_type_id_for_project(jira, project_key, type_name):
+    """Get issue type ID by name using createmeta endpoint"""
+    types = get_project_issue_types(jira, project_key)
+    for it in types:
         if it.get("name", "").lower() == type_name.lower():
             return it.get("id")
 
-    available = [
-        it.get("name") for it in data.get("issueTypes", data.get("values", []))
-    ]
+    available = [it.get("name") for it in types]
     raise click.ClickException(
         f"Issue type '{type_name}' not found in project {project_key}. "
         f"Available: {', '.join(available)}"
     )
 
 
-def move_issue_type(jira, issue_key, type_name):
-    """Change issue type using Bulk Move API (async operation)"""
-    issue = jira.issue(issue_key)
-    project_key = issue.fields.project.key
-    type_id = get_issue_type_id_for_project(jira, project_key, type_name)
+def bulk_move(jira, issue, project_key, type_id, parent_id=None, timeout=60 * 5):
+    """Move an issue with the Bulk Move API (async) and wait for it to finish.
 
-    # Build composite mapping key: "PROJECT_KEY,ISSUE_TYPE_ID"
+    The target is "PROJECT_KEY,ISSUE_TYPE_ID" or, with a parent (sub-task
+    or epic child), "PROJECT_KEY,ISSUE_TYPE_ID,PARENT_ID". Cross-project
+    moves can take over a minute.
+    """
     mapping_key = f"{project_key},{type_id}"
+    if parent_id:
+        mapping_key += f",{parent_id}"
 
     payload = {
         "sendBulkNotification": True,  # Must be True to avoid permission error
         "targetToSourcesMapping": {
             mapping_key: {
-                "issueIdsOrKeys": [issue_key],
+                "issueIdsOrKeys": [issue.key],
                 "inferClassificationDefaults": True,
                 "inferFieldDefaults": True,
                 "inferStatusDefaults": True,
@@ -150,7 +156,6 @@ def move_issue_type(jira, issue_key, type_name):
 
     # Poll for completion
     queue_url = f"{jira._options['server']}/rest/api/3/bulk/queue/{task_id}"
-    timeout = 120
     start_time = time.time()
 
     while time.time() - start_time < timeout:
@@ -164,13 +169,81 @@ def move_issue_type(jira, issue_key, type_name):
         status = status_data.get("status")
 
         if status == "COMPLETE":
+            # COMPLETE also covers issues that failed or were skipped as
+            # invalid; only a listed processed ID means it moved.
+            processed = status_data.get("processedAccessibleIssues") or []
+            if str(issue.id) not in {str(i) for i in processed}:
+                raise click.ClickException(f"Move failed: {status_data}")
             return status_data
-        elif status == "FAILED":
+        elif status in ("FAILED", "CANCELLED", "DEAD"):
             raise click.ClickException(f"Move failed: {status_data}")
 
         time.sleep(2)
 
-    raise click.ClickException(f"Move timed out after {timeout}s (task: {task_id})")
+    raise click.ClickException(
+        f"Move still running after {timeout}s (task: {task_id}); "
+        f"check {queue_url}"
+    )
+
+
+def move_issue_type(jira, issue_key, type_name):
+    """Change issue type within the same project"""
+    issue = jira.issue(issue_key)
+    if issue.fields.issuetype.name.lower() == type_name.lower():
+        return None
+    project_key = issue.fields.project.key
+    type_id = get_issue_type_id_for_project(jira, project_key, type_name)
+    return bulk_move(jira, issue, project_key, type_id)
+
+
+def move_issue_to_project(jira, issue_key, project_key, type_name=None, parent_key=None):
+    """Move an issue to another project, optionally under parent_key.
+
+    Without type_name it keeps the current type name, or with a parent
+    takes the target project's sub-task type. A non-sub-task type with a
+    parent makes it a child of that parent (e.g. an epic). Returns the
+    new issue key.
+    """
+    types = get_project_issue_types(jira, project_key)
+    issue = jira.issue(issue_key, fields="issuetype,project")
+
+    if type_name:
+        matches = [t for t in types if t.get("name", "").lower() == type_name.lower()]
+        if not matches:
+            available = ", ".join(t.get("name") for t in types)
+            raise click.ClickException(
+                f"Issue type '{type_name}' not found in project {project_key}. "
+                f"Available: {available}"
+            )
+        type_id = matches[0]["id"]
+        is_subtask = matches[0].get("subtask")
+    else:
+        if parent_key:
+            matches = [t for t in types if t.get("subtask")]
+        else:
+            current = issue.fields.issuetype.name.lower()
+            matches = [t for t in types if t.get("name", "").lower() == current]
+        if not matches:
+            available = ", ".join(t.get("name") for t in types)
+            raise click.ClickException(
+                f"No matching issue type in {project_key}; pass -t. "
+                f"Available: {available}"
+            )
+        type_id = matches[0]["id"]
+        is_subtask = matches[0].get("subtask")
+
+    parent_id = None
+    if parent_key:
+        parent = jira.issue(parent_key, fields="project")
+        if parent.fields.project.key != project_key:
+            raise click.ClickException(f"Parent {parent_key} is not in {project_key}")
+        parent_id = parent.id
+    elif is_subtask:
+        raise click.ClickException("A sub-task type needs a parent (-p)")
+
+    bulk_move(jira, issue, project_key, type_id, parent_id)
+    # The old key redirects to the moved issue
+    return jira.issue(issue.id, fields="summary").key
 
 
 def truncate_text(text, max_len):

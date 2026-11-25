@@ -16,6 +16,7 @@ from ..client import get_jira_client
 from ..editor import edit_in_editor
 from ..utils import (
     ISSUE_KEY,
+    move_issue_to_project,
     move_issue_type,
     parse_jira_url,
     parse_labels,
@@ -547,6 +548,27 @@ def issue_update_cmd(issue_key, summary, description, assignee, label, issue_typ
     issue_update_fn(
         issue_key, summary, description, assignee, labels_add, labels_remove, issue_type
     )
+
+
+@issue_group.command("move")
+@click.argument("issue_key", type=ISSUE_KEY)
+@click.argument("project")
+@click.option("-t", "--type", "issue_type", help="Target issue type (default: same)")
+@click.option("-p", "--parent", help="Parent key in PROJECT (sub-task, or epic child with -t)")
+def issue_move_cmd(issue_key, project, issue_type, parent):
+    """Move an issue to another project (gets a new key).
+
+    Without -t keeps the type name; with -p uses the sub-task type.
+    The old key redirects to the new one.
+
+    \b
+      jira-custom issue move PROJ-1 OTHER
+      jira-custom issue move PROJ-1 OTHER -p OTHER-2
+    """
+    jira = get_jira_client()
+    new_key = move_issue_to_project(jira, issue_key, project.upper(), issue_type, parent)
+    click.echo(f"Moved {issue_key} -> {new_key}", err=True)
+    click.echo(new_key)
 
 
 @issue_group.command("edit")
