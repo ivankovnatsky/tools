@@ -37,8 +37,42 @@ class BrewBootstrapTest(unittest.TestCase):
             mock.patch.object(brew, "system_bin", side_effect=lambda n: f"/usr/bin/{n}"),
             mock.patch.object(brew, "run_command", fake_run),
             mock.patch.object(brew, "_brew_bin", return_value="/opt/homebrew/bin/brew"),
+            mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
         ):
-            return brew._bootstrap_brew()
+            result = brew._bootstrap_brew()
+            self.path = os.environ["PATH"]
+            return result
+
+    def _ok_run(self, cmd, env=None, cwd=None):
+        return (0, "#!/bin/bash\n", "") if cmd[0] == "/usr/bin/curl" else (0, "", "")
+
+    def test_success_puts_brew_on_path_for_the_rest_of_the_run(self):
+        # A fresh Mac's PATH has no Homebrew dirs; later sections (sops, go,
+        # cargo) must find brew-installed binaries in this same run.
+        self.assertEqual(self._bootstrap(self._ok_run), "/opt/homebrew/bin/brew")
+        self.assertEqual(self.path, "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin")
+
+    def test_failure_leaves_path_alone(self):
+        self._bootstrap(lambda cmd, env=None, cwd=None: (1, "", "boom"))
+        self.assertEqual(self.path, "/usr/bin:/bin")
+
+    def test_intel_brew_found_off_path(self):
+        # On Intel, brew lands in /usr/local/bin, which PATH may not hold yet.
+        with (
+            mock.patch.object(brew.sys, "platform", "darwin"),
+            mock.patch.object(brew, "system_bin", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(brew, "run_command", self._ok_run),
+            mock.patch.object(brew, "_brew_bin", return_value=None),
+            mock.patch.object(brew.os, "access", lambda p, m: p == "/usr/local/bin/brew"),
+            mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
+        ):
+            self.assertEqual(brew._bootstrap_brew(), "/usr/local/bin/brew")
+            self.assertEqual(os.environ["PATH"], "/usr/local/bin:/usr/local/sbin:/usr/bin:/bin")
+
+    def test_add_brew_to_path_keeps_existing_order(self):
+        env = {"PATH": "/a:/opt/homebrew/bin:/b"}
+        brew.add_brew_to_path("/opt/homebrew/bin/brew", env)
+        self.assertEqual(env["PATH"], "/opt/homebrew/sbin:/a:/opt/homebrew/bin:/b")
 
     def test_fetches_script_then_runs_body(self):
         script = "#!/bin/bash\necho install\n"

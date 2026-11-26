@@ -11,6 +11,8 @@ from tools.user import secrets_flow
 from tools.util import run_command
 
 _BREW_INSTALL_URL = "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh"
+# Where the installer puts brew: Apple silicon, Intel.
+_BREW_PATHS = ("/opt/homebrew/bin/brew", "/usr/local/bin/brew")
 # nix-homebrew's Library is <prefix>/Library on arm64, <prefix>/Homebrew/Library on Intel.
 _NIX_MANAGED_MARKERS = (
     os.path.join("Library", ".homebrew-is-managed-by-nix"),
@@ -98,7 +100,20 @@ def _bootstrap_brew() -> str | None:
         return None
 
     log("Homebrew installed successfully", Color.GREEN)
-    return _brew_bin()
+    brew = _brew_bin() or next((p for p in _BREW_PATHS if os.access(p, os.X_OK)), None)
+    if brew:
+        add_brew_to_path(brew)
+    return brew
+
+
+def add_brew_to_path(brew: str, environ=None) -> None:
+    """Put brew's bin and sbin dirs in front of PATH (as `brew shellenv` does) when
+    missing, so the rest of this run finds brew and what it installs."""
+    environ = os.environ if environ is None else environ
+    prefix = os.path.dirname(os.path.dirname(brew))
+    have = [d for d in environ.get("PATH", "").split(os.pathsep) if d]
+    front = [os.path.join(prefix, d) for d in ("bin", "sbin")]
+    environ["PATH"] = os.pathsep.join([d for d in front if d not in have] + have)
 
 
 def _mas_bin_from_env(env: dict) -> str | None:
