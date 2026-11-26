@@ -1277,9 +1277,9 @@ pacman:
   packages:
     - base-devel
     - neovim
-  protected:        # this machine's extra never-remove packages; names or globs
-    - nvidia-open
-    - nvidia-utils
+  protected:        # this machine's never-remove packages; names or globs
+    - linux
+    - openssh
 ```
 
 - Under sudo, installs (and `--update`'s `-Syu`) run as root before the user
@@ -1313,13 +1313,10 @@ pacman:
   installed and explicit, and forgotten with a warning. A removal whose `pacman
   -Rsp` preview would take one of them along is refused as a whole and fails
   the section.
-- Protected is a built-in, machine-agnostic list of what any Arch machine needs
-  to boot, log in or manage packages (`base`, `linux*` including kernels and
-  `linux-firmware`, `*-ucode`, `mkinitcpio`, `systemd*`, `grub`, `glibc`,
-  `bash`, `pam`, `sudo`, `pacman`, `archlinux-keyring`, `openssh`, network and
-  disk tools; `PROTECTED` in `tools/user/pacman.py`), plus the machine's
-  `protected:` list for hardware-specific ones (GPU drivers, `zfs-*`).
-  `protected` only adds: it cannot unprotect a built-in. Entries are package
+- Protected packages come only from the machine's `protected:` list: tools has
+  no built-in list, so each machine names what it needs to boot, log in or
+  manage packages (kernel, bootloader, disk tools, sudo, sshd, network). Without
+  `protected:`, nothing is protected. Entries are package
   names or `*` globs (`nvidia-*`); anything else, a bare `*` or a null
   list is a config error that holds the section. Included files' lists append.
 - Signature, keyring and download errors stop the section with a hint; tools

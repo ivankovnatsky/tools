@@ -6,9 +6,9 @@ Config shape::
       packages:
         - base-devel
         - neovim
-      protected:          # added to PROTECTED; names or globs
-        - nvidia-open
-        - nvidia-utils
+      protected:          # never removed or demoted; names or globs
+        - linux
+        - openssh
 
 Root only (`sudo tools deploy`); as the user, `deploy` and `diff` print a note.
 
@@ -29,8 +29,11 @@ Root only (`sudo tools deploy`); as the user, `deploy` and `diff` print a note.
 - A listed package that is installed from anywhere (AUR included) counts as
   present. A missing one must be in the sync databases: AUR packages are built
   by hand with makepkg, which refuses root.
-- PROTECTED packages (plus the machine's `protected` names or globs) are never
-  removed or demoted, and a removal that would take one along is refused.
+- Packages matching the machine's `protected` names or globs are never
+  removed or demoted: one that leaves config fails the deploy until it is
+  listed again or dropped from `protected`, and a removal that would take one
+  along is refused.
+  tools has no built-in list: each machine lists its own boot and reach set.
 - IgnorePkg, IgnoreGroup and HoldPkg live in /etc/pacman.conf (a `files`
   entry); pacman applies them, and with `--noconfirm` a HoldPkg removal is
   refused.
@@ -55,48 +58,11 @@ _NAME = re.compile(r"[a-z0-9@_+][a-z0-9@._+-]*")
 _PATTERN = re.compile(r"[a-z0-9@_+*][a-z0-9@._+*-]*")
 _NEEDED_BY = ("Required By", "Optional For")
 _TRUST_ERRORS = ("signature", "keyring", "corrupted", "failed retrieving file", "PGP")
-# Needed to boot, log in or manage packages on any Arch machine; never removed or demoted,
-# even when dropped. Hardware-specific ones (GPU drivers, zfs) go in `pacman.protected`.
-PROTECTED = (
-    "base",
-    "linux",
-    "linux-*",
-    "*-ucode",
-    "mkinitcpio",
-    "mkinitcpio-*",
-    "dracut",
-    "systemd",
-    "systemd-*",
-    "grub",
-    "efibootmgr",
-    "glibc",
-    "filesystem",
-    "bash",
-    "coreutils",
-    "util-linux",
-    "shadow",
-    "pam",
-    "sudo",
-    "pacman",
-    "pacman-mirrorlist",
-    "archlinux-keyring",
-    "openssh",
-    "networkmanager",
-    "iwd",
-    "dhcpcd",
-    "netctl",
-    "iproute2",
-    "cryptsetup",
-    "lvm2",
-    "btrfs-progs",
-    "e2fsprogs",
-    "dosfstools",
-)
 
 
-def protected(name: str, extra: Tuple[str, ...] = ()) -> bool:
-    """Built-in PROTECTED plus a machine's `protected` patterns, which only add."""
-    return any(fnmatch.fnmatchcase(name, pattern) for pattern in PROTECTED + extra)
+def protected(name: str, guard: Tuple[str, ...] = ()) -> bool:
+    """True when `name` matches one of the machine's `protected` names or globs."""
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in guard)
 
 
 def _list(raw: Dict, key: str, pattern: re.Pattern, what: str) -> Tuple[List[str], List[str]]:
@@ -112,7 +78,7 @@ def _list(raw: Dict, key: str, pattern: re.Pattern, what: str) -> Tuple[List[str
 
 
 def parse(raw) -> Tuple[List[str], Tuple[str, ...], List[str]]:
-    """Validate `pacman`. Returns (package names, extra protected patterns, errors); any
+    """Validate `pacman`. Returns (package names, protected patterns, errors); any
     error holds the section."""
     if raw is None:
         return [], (), []
@@ -218,7 +184,6 @@ class _Plan:
         self.later: List[str] = []
         self.forget: List[str] = []
         self.unsafe: List[str] = []
-        self.spared: List[str] = []
 
     def rows(self, update: bool = False) -> List[str]:
         rows = ["  ~ upgrade every package (pacman -Syu)"] if update else []
@@ -237,7 +202,6 @@ class _Plan:
             for n, by in sorted(self.keep.items())
         ]
         rows += [f"  ~ forget {n} (no longer installed)" for n in self.forget]
-        rows += [f"  ~ forget {n} (protected: left installed and explicit)" for n in self.spared]
         return rows
 
 
@@ -281,7 +245,11 @@ def _plan(
 
     restore = (marked - desired) & present
     leaving_all = (installed - desired) & present
-    p.spared = sorted(n for n in restore | leaving_all if protected(n, guard))
+    p.unsafe += [
+        f"{n} left config but is protected: list it again, or drop it from"
+        " pacman.protected to let tools remove it; not removing anything"
+        for n in sorted(n for n in restore | leaving_all if protected(n, guard))
+    ]
     if not removals:
         return p
     p.restore = sorted(n for n in restore if not protected(n, guard))
@@ -500,10 +468,8 @@ def _remove(
     while True:
         tracked = {"pacman": {"installed": sorted(installed), "marked": sorted(marked)}}
         p = _plan(spec, tracked, pm, True, guard=guard)
-        installed -= set(p.forget) | set(p.spared)
-        marked -= set(p.forget) | set(p.spared)
-        for n in p.spared:
-            log(f"pacman: {n} left config but is protected; left as is", Color.YELLOW)
+        installed -= set(p.forget)
+        marked -= set(p.forget)
         if p.unsafe:
             for e in p.unsafe:
                 log(f"pacman: {e}", Color.RED)

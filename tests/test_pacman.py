@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest import mock
 
@@ -426,30 +427,30 @@ class PacmanTest(unittest.TestCase):
         self.assertEqual(state, {"pacman": {"installed": ["gpm"], "marked": []}})
 
     def test_protected_package_is_never_removed_or_demoted(self):
+        raw = {"packages": [], "protected": ["linux", "openssh"]}
         for name, records in (("linux", "installed"), ("openssh", "marked")):
             with self.subTest(name=name):
                 fake = FakePacman(local={name: {"reason": "explicit"}})
                 state = {"pacman": {"installed": [], "marked": [], records: [name]}}
-                rows = self.diff({"packages": []}, state, fake)
+                before = json.loads(json.dumps(state))
+                rows = self.diff(raw, state, fake)
                 self.assertEqual(len(rows), 1)
-                self.assertIn("protected", rows[0])
-                self.assertTrue(self.run_section({"packages": []}, state, fake))
+                self.assertIn(f"! {name} left config but is protected", rows[0])
+                self.assertFalse(self.run_section(raw, state, fake))
                 self.assertEqual(fake.ops(), [])
                 self.assertEqual(fake.local[name]["reason"], "explicit")
-                self.assertEqual(state, {})
-                self.assertEqual(self.diff({"packages": []}, state, fake), [])
+                self.assertEqual(state, before)
 
-    def test_built_ins_cover_kernel_and_firmware_but_nothing_hardware_specific(self):
-        for name in ("linux", "linux-lts", "linux-firmware", "intel-ucode", "openssh"):
-            self.assertTrue(pacman.protected(name), name)
-        for name in ("nvidia-open", "nvidia-utils", "zfs-utils", "vim"):
+    def test_nothing_is_protected_without_config(self):
+        for name in ("base", "linux", "systemd", "pacman", "openssh", "vim"):
             self.assertFalse(pacman.protected(name), name)
 
-    def test_config_protected_adds_to_built_ins(self):
+    def test_config_protected_matches_names_and_globs_only(self):
         guard = ("nvidia-open", "zfs-*")
-        for name in ("nvidia-open", "zfs-utils", "linux", "openssh"):
+        for name in ("nvidia-open", "zfs-utils"):
             self.assertTrue(pacman.protected(name, guard), name)
-        self.assertFalse(pacman.protected("nvidia-utils", guard))
+        for name in ("nvidia-utils", "linux", "openssh"):
+            self.assertFalse(pacman.protected(name, guard), name)
 
     def test_config_protected_package_is_never_removed_or_demoted(self):
         for records in ("installed", "marked"):
@@ -457,14 +458,14 @@ class PacmanTest(unittest.TestCase):
                 fake = FakePacman(local={"nvidia-open": {"reason": "explicit"}})
                 state = {"pacman": {"installed": [], "marked": [], records: ["nvidia-open"]}}
                 raw = {"packages": [], "protected": ["nvidia-*"]}
+                before = json.loads(json.dumps(state))
                 rows = self.diff(raw, state, fake)
-                self.assertEqual(
-                    rows, ["  ~ forget nvidia-open (protected: left installed and explicit)"]
-                )
-                self.assertTrue(self.run_section(raw, state, fake))
+                self.assertEqual(len(rows), 1)
+                self.assertIn("! nvidia-open left config but is protected", rows[0])
+                self.assertFalse(self.run_section(raw, state, fake))
                 self.assertEqual(fake.ops(), [])
                 self.assertEqual(fake.local["nvidia-open"]["reason"], "explicit")
-                self.assertEqual(state, {})
+                self.assertEqual(state, before)
         fake = FakePacman(local={"nvidia-open": {"reason": "explicit"}})
         state = {"pacman": {"installed": ["nvidia-open"], "marked": []}}
         self.assertTrue(self.run_section({"packages": []}, state, fake))
@@ -512,18 +513,6 @@ class PacmanTest(unittest.TestCase):
         self.assertEqual(fake.ops(), [])
         self.assertIn("old", fake.local)
         self.assertEqual(state, {"pacman": {"installed": ["old"], "marked": []}})
-
-    def test_removal_that_would_cascade_into_a_protected_package_stops(self):
-        fake = FakePacman(sync={"tool": {"mkinitcpio"}, "mkinitcpio": set()})
-        state = {}
-        self.run_section({"packages": ["tool"]}, state, fake)
-        fake.commands.clear()
-        rows = self.diff({"packages": []}, state, fake)
-        self.assertIn("would also remove protected mkinitcpio", rows[0])
-        self.assertFalse(self.run_section({"packages": []}, state, fake))
-        self.assertEqual(fake.ops(), [])
-        self.assertIn("mkinitcpio", fake.local)
-        self.assertEqual(state, {"pacman": {"installed": ["tool"], "marked": []}})
 
     def test_keyring_failure_is_reported_never_forced(self):
         fake = FakePacman(sync={"vim": set()})
