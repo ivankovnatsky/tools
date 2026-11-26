@@ -1,0 +1,540 @@
+"""Arch Linux packages from the official repositories, installed with pacman.
+
+Config shape::
+
+    pacman:
+      packages:
+        - base-devel
+        - neovim
+      protected:          # added to PROTECTED; names or globs
+        - nvidia-open
+        - nvidia-utils
+
+Root only (`sudo tools deploy`); as the user, `deploy` and `diff` print a note.
+
+- A plain deploy installs missing packages with `pacman -S --needed` from the
+  sync databases as they are; it never refreshes them (`-Sy` alone is a
+  partial upgrade, unsupported on Arch). It refuses to install while `pacman
+  -Qu` lists upgrades not marked `[ignored]`: the databases are newer than the
+  system, so installing would be a partial upgrade.
+- `deploy --update --scope pacman` runs `pacman -Syu`, then installs.
+- A listed package installed as a dependency is marked explicit (`-D
+  --asexplicit`); a listed package already explicit is left as is and never
+  recorded, so tools never removes it.
+- Removal touches only what tools recorded: a package it marked goes back to
+  a dependency; a package it installed is removed with `-Rs` unless another
+  installed package requires or optionally needs it, in which case it stays
+  as a plain dependency and is forgotten. `-Rs` also takes the dependencies
+  nothing else requires, even ones another package only optionally uses.
+- A listed package that is installed from anywhere (AUR included) counts as
+  present. A missing one must be in the sync databases: AUR packages are built
+  by hand with makepkg, which refuses root.
+- PROTECTED packages (plus the machine's `protected` names or globs) are never
+  removed or demoted, and a removal that would take one along is refused.
+- IgnorePkg, IgnoreGroup and HoldPkg live in /etc/pacman.conf (a `files`
+  entry); pacman applies them, and with `--noconfirm` a HoldPkg removal is
+  refused.
+"""
+
+import fnmatch
+import os
+import pwd
+import re
+import sys
+from typing import Callable, Dict, List, Optional, Set, Tuple
+
+from tools import privilege
+from tools.log import Color, debug, log
+from tools.util import run_command
+
+PACMAN = "/usr/bin/pacman"
+KEYS = ("packages", "protected")
+ROOT_HINT = "run sudo tools deploy --scope pacman"
+UPDATE_HINT = "run sudo tools deploy --update --scope pacman"
+_NAME = re.compile(r"[a-z0-9@_+][a-z0-9@._+-]*")
+_PATTERN = re.compile(r"[a-z0-9@_+*][a-z0-9@._+*-]*")
+_NEEDED_BY = ("Required By", "Optional For")
+_TRUST_ERRORS = ("signature", "keyring", "corrupted", "failed retrieving file", "PGP")
+# Needed to boot, log in or manage packages on any Arch machine; never removed or demoted,
+# even when dropped. Hardware-specific ones (GPU drivers, zfs) go in `pacman.protected`.
+PROTECTED = (
+    "base",
+    "linux",
+    "linux-*",
+    "*-ucode",
+    "mkinitcpio",
+    "mkinitcpio-*",
+    "dracut",
+    "systemd",
+    "systemd-*",
+    "grub",
+    "efibootmgr",
+    "glibc",
+    "filesystem",
+    "bash",
+    "coreutils",
+    "util-linux",
+    "shadow",
+    "pam",
+    "sudo",
+    "pacman",
+    "pacman-mirrorlist",
+    "archlinux-keyring",
+    "openssh",
+    "networkmanager",
+    "iwd",
+    "dhcpcd",
+    "netctl",
+    "iproute2",
+    "cryptsetup",
+    "lvm2",
+    "btrfs-progs",
+    "e2fsprogs",
+    "dosfstools",
+)
+
+
+def protected(name: str, extra: Tuple[str, ...] = ()) -> bool:
+    """Built-in PROTECTED plus a machine's `protected` patterns, which only add."""
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in PROTECTED + extra)
+
+
+def _list(raw: Dict, key: str, pattern: re.Pattern, what: str) -> Tuple[List[str], List[str]]:
+    value = raw.get(key, [])
+    if not isinstance(value, list):
+        return [], [f"pacman.{key} must be a list, got {type(value).__name__}"]
+    errors = [
+        f"pacman.{key}: {v!r} is not {what}"
+        for v in value
+        if not isinstance(v, str) or not pattern.fullmatch(v) or not v.strip("*")
+    ]
+    return ([] if errors else list(dict.fromkeys(value))), errors
+
+
+def parse(raw) -> Tuple[List[str], Tuple[str, ...], List[str]]:
+    """Validate `pacman`. Returns (package names, extra protected patterns, errors); any
+    error holds the section."""
+    if raw is None:
+        return [], (), []
+    if not isinstance(raw, dict):
+        return [], (), [f"pacman must be a mapping, got {type(raw).__name__}"]
+    unknown = sorted(set(raw) - set(KEYS), key=str)
+    if unknown:
+        return [], (), [f"pacman: unknown keys {unknown} (expected {list(KEYS)})"]
+    packages, errors = _list(raw, "packages", _NAME, "a package name")
+    guard, guard_errors = _list(raw, "protected", _PATTERN, "a package name or glob")
+    errors += guard_errors
+    if errors:
+        return [], (), errors
+    return packages, tuple(guard), []
+
+
+def _records(state: Optional[Dict]) -> Tuple[Set[str], Set[str]]:
+    """(installed, marked): what tools installed, and what it turned explicit."""
+    section = (state or {}).get("pacman")
+    if not isinstance(section, dict):
+        return set(), set()
+
+    def names(key: str) -> Set[str]:
+        value = section.get(key)
+        return {n for n in value if isinstance(n, str)} if isinstance(value, list) else set()
+
+    return names("installed"), names("marked")
+
+
+def has_work(raw, state: Optional[Dict] = None) -> bool:
+    installed, marked = _records(state)
+    return raw is not None or bool(installed or marked)
+
+
+class _Pacman:
+    def __init__(self, run: Callable):
+        self.run = run
+        # Under sudo, act_as points HOME at the user's; scriptlets and hooks run as root.
+        pw = pwd.getpwuid(os.geteuid())
+        self.env = {
+            **os.environ,
+            "LC_ALL": "C",
+            "HOME": pw.pw_dir,
+            "USER": pw.pw_name,
+            "LOGNAME": pw.pw_name,
+        }
+
+    def call(self, *args: str) -> Tuple[int, str, str]:
+        return self.run([PACMAN, "--color", "never", *args], env=self.env)
+
+    def lines(self, *args: str) -> List[str]:
+        """Output lines of a query; a query that matches nothing (exit 1, no output) is
+        empty. Raises RuntimeError on any other failure."""
+        rc, out, err = self.call(*args)
+        if rc == 1 and not out.strip() and not err.strip():
+            return []
+        if rc != 0:
+            why = (err or out).strip() or f"exit {rc}"
+            raise RuntimeError(f"pacman {' '.join(args)} failed: {why}")
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
+    def pending_upgrades(self) -> List[str]:
+        """Installed packages older than the sync databases, minus ignored ones."""
+        return [line.split()[0] for line in self.lines("-Qu") if not line.endswith("[ignored]")]
+
+    def needed_by(self, names: List[str]) -> Dict[str, Set[str]]:
+        """{name: packages that require or optionally need it}, from `pacman -Qi`."""
+        if not names:
+            return {}
+        rc, out, err = self.call("-Qi", *names)
+        if rc != 0:
+            raise RuntimeError(f"pacman -Qi failed: {(err or out).strip() or f'exit {rc}'}")
+        result: Dict[str, Set[str]] = {}
+        name, field = None, None
+        for line in out.splitlines():
+            if not line.strip():
+                field = None
+                continue
+            if not line[0].isspace():
+                field, _, value = (part.strip() for part in line.partition(":"))
+                if field == "Name":
+                    name = value
+                    result[name] = set()
+            else:
+                value = line.strip()
+            if name and field in _NEEDED_BY and value != "None":
+                result[name].update(value.split())
+        missing = set(names) - set(result)
+        if missing:
+            raise RuntimeError(f"pacman -Qi printed nothing for {sorted(missing)}")
+        return result
+
+
+class _Plan:
+    def __init__(self):
+        self.errors: List[str] = []
+        self.install: List[str] = []
+        self.blocked: Optional[str] = None
+        self.mark: List[str] = []
+        self.restore: List[str] = []
+        self.remove: List[str] = []
+        self.keep: Dict[str, Set[str]] = {}
+        self.later: List[str] = []
+        self.forget: List[str] = []
+        self.unsafe: List[str] = []
+        self.spared: List[str] = []
+
+    def rows(self, update: bool = False) -> List[str]:
+        rows = ["  ~ upgrade every package (pacman -Syu)"] if update else []
+        rows += [f"  ! {e}" for e in self.errors + self.unsafe]
+        if self.blocked:
+            rows.append(f"  ! {self.blocked}")
+        rows += [f"  + install {n}" for n in self.install]
+        rows += [f"  ~ mark {n} as explicitly installed" for n in self.mark]
+        rows += [f"  ~ mark {n} as a dependency again" for n in self.restore]
+        rows += [f"  - remove {n} (and dependencies nothing else requires)" for n in self.remove]
+        rows += [
+            f"  - remove {n} once the removal above takes along what needs it" for n in self.later
+        ]
+        rows += [
+            f"  ~ keep {n} as a dependency (needed by {', '.join(sorted(by))})"
+            for n, by in sorted(self.keep.items())
+        ]
+        rows += [f"  ~ forget {n} (no longer installed)" for n in self.forget]
+        rows += [f"  ~ forget {n} (protected: left installed and explicit)" for n in self.spared]
+        return rows
+
+
+def _plan(
+    spec: List[str],
+    state: Optional[Dict],
+    pm: _Pacman,
+    update: bool,
+    removals: bool = True,
+    guard: Tuple[str, ...] = (),
+) -> _Plan:
+    """What deploy changes; reads only. With ``update`` the sync databases are about to be
+    refreshed, so missing packages are neither checked against them nor blocked."""
+    p = _Plan()
+    installed, marked = _records(state)
+    present = set(pm.lines("-Qq"))
+    explicit = set(pm.lines("-Qqe"))
+    desired = set(spec)
+
+    missing = [n for n in spec if n not in present]
+    if missing and not update:
+        known = set(pm.lines("-Slq"))
+        unknown = [n for n in missing if n not in known]
+        for n in unknown:
+            p.errors.append(
+                f"{n}: not in the sync databases (AUR packages are built by hand; groups and"
+                f" provided names are not package names; stale databases: {UPDATE_HINT})"
+            )
+        missing = [n for n in missing if n in known]
+        pending = pm.pending_upgrades() if missing else []
+        if pending:
+            shown = ", ".join(pending[:5]) + (", ..." if len(pending) > 5 else "")
+            p.blocked = (
+                f"not installing {', '.join(missing)}: {len(pending)} package(s) have"
+                f" upgrades pending in the sync databases ({shown}); installing now would"
+                f" be a partial upgrade; {UPDATE_HINT}"
+            )
+            missing = []
+    p.install = missing
+    p.mark = sorted((desired & present) - explicit)
+
+    restore = (marked - desired) & present
+    leaving_all = (installed - desired) & present
+    p.spared = sorted(n for n in restore | leaving_all if protected(n, guard))
+    if not removals:
+        return p
+    p.restore = sorted(n for n in restore if not protected(n, guard))
+    leaving = sorted(n for n in leaving_all if not protected(n, guard))
+    p.forget = sorted(((installed | marked) - desired) - present)
+    needed = pm.needed_by(leaving)
+    removable = set(leaving)
+    changed = True
+    while changed:
+        changed = False
+        for n in sorted(removable):
+            if needed[n] - removable:
+                removable.discard(n)
+                changed = True
+    p.remove = sorted(removable)
+    taken: Set[str] = set()
+    if p.remove:
+        try:
+            # --noconfirm: the HoldPkg question comes before --print is honored.
+            taken = set(pm.lines("-Rsp", "--noconfirm", "--print-format", "%n", *p.remove))
+        except RuntimeError as e:
+            p.unsafe.append(f"{e}; not removing anything")
+        hit = sorted(n for n in taken if protected(n, guard))
+        if hit:
+            p.unsafe.append(
+                f"removing {', '.join(p.remove)} would also remove protected"
+                f" {', '.join(hit)}; not removing anything"
+            )
+    # Deploy plans again after each removal; show what that next round frees.
+    later = set(leaving) - removable
+    changed = True
+    while changed:
+        changed = False
+        for n in sorted(later):
+            if needed[n] - removable - taken - later:
+                later.discard(n)
+                changed = True
+    p.later = sorted(later)
+    p.keep = {n: needed[n] - removable for n in leaving if n not in removable | later}
+    return p
+
+
+def _is_root() -> bool:
+    return os.geteuid() == 0
+
+
+def _host() -> str:
+    """The section's host kind: darwin (ignored), missing (no pacman) or arch."""
+    if sys.platform == "darwin":
+        return "darwin"
+    return "arch" if os.path.exists(PACMAN) else "missing"
+
+
+def _note_as_user(
+    spec: List[str], state: Optional[Dict], pm: _Pacman, update: bool, guard: Tuple[str, ...]
+) -> None:
+    if privilege.UNDER_SUDO:
+        return
+    try:
+        rows = _plan(spec, state, pm, update, guard=guard).rows(update)
+    except RuntimeError as e:
+        log(f"pacman: {e}", Color.YELLOW)
+        return
+    if rows:
+        log(f"pacman: {len(rows)} change(s); {UPDATE_HINT if update else ROOT_HINT}", Color.YELLOW)
+
+
+def diff_pacman(
+    raw,
+    state: Optional[Dict] = None,
+    update: bool = False,
+    root: Optional[bool] = None,
+    run: Optional[Callable] = None,
+) -> List[str]:
+    if not has_work(raw, state) or (root is False and privilege.UNDER_SUDO):
+        return []
+    # A dropped section only removes: no -Syu.
+    update = update and raw is not None
+    host = _host()
+    if host == "darwin":
+        return []
+    spec, guard, errors = parse(raw)
+    if errors:
+        return [f"  ! {e}" for e in errors]
+    if host == "missing":
+        return [f"  ? pacman not found at {PACMAN}"]
+    pm = _Pacman(run or run_command)
+    root = _is_root() if root is None else root
+    if not root:
+        _note_as_user(spec, state, pm, update, guard)
+        return []
+    try:
+        return _plan(spec, state, pm, update, guard=guard).rows(update)
+    except RuntimeError as e:
+        return [f"  ! {e}"]
+
+
+def _ok(pm: _Pacman, what: str, *args: str) -> bool:
+    log(f"pacman: {what}", Color.BLUE)
+    rc, out, err = pm.call(*args)
+    if rc != 0:
+        why = (err or out).strip() or f"exit {rc}"
+        log(f"pacman: {what} failed: {why}", Color.RED)
+        if any(k in why for k in _TRUST_ERRORS):
+            log(
+                "pacman: keyring or mirror problem; fix it by hand (archlinux-keyring, mirrorlist)."
+                " tools never forces (no --overwrite, no -dd, no SigLevel change)",
+                Color.YELLOW,
+            )
+        return False
+    # A failed post-transaction hook (e.g. mkinitcpio) still exits 0.
+    errors = False
+    for line in (out + "\n" + err).splitlines():
+        line = line.strip()
+        if line.startswith("error:"):
+            log(f"pacman: {line}", Color.RED)
+            errors = True
+        elif line.startswith("warning:"):
+            log(f"pacman: {line}", Color.YELLOW)
+    return not errors
+
+
+def _save(state: Dict, installed: Set[str], marked: Set[str]) -> None:
+    if installed or marked:
+        state["pacman"] = {"installed": sorted(installed), "marked": sorted(marked)}
+    else:
+        state.pop("pacman", None)
+
+
+INSTALL, REMOVE = "install", "remove"
+
+
+def install_pacman(
+    raw,
+    state: Optional[Dict],
+    update: bool = False,
+    root: Optional[bool] = None,
+    run: Optional[Callable] = None,
+    phase: Optional[str] = None,
+) -> bool:
+    """``phase`` INSTALL upgrades (with ``update``), marks and installs; REMOVE demotes and
+    removes; None does both."""
+    if not has_work(raw, state) or (root is False and privilege.UNDER_SUDO):
+        return True
+    update = update and raw is not None
+    host = _host()
+    if host != "arch":
+        if host == "missing":
+            log(f"pacman: not found at {PACMAN}, skipping", Color.YELLOW)
+        return True
+    spec, guard, errors = parse(raw)
+    for e in errors:
+        log(e, Color.RED)
+    if errors:
+        return False
+    pm = _Pacman(run or run_command)
+    root = _is_root() if root is None else root
+    if not root or state is None:
+        _note_as_user(spec, state, pm, update, guard)
+        return True
+    installed, marked = _records(state)
+    try:
+        if phase != REMOVE and not _install(spec, state, pm, update, installed, marked):
+            return False
+        if phase != INSTALL:
+            return _remove(spec, state, pm, installed, marked, guard)
+        return True
+    except RuntimeError as e:
+        log(f"pacman: {e}", Color.RED)
+        return False
+    finally:
+        _save(state, installed, marked)
+
+
+def _install(
+    spec: List[str], state: Dict, pm: _Pacman, update: bool, installed: Set[str], marked: Set[str]
+) -> bool:
+    """Upgrade, mark and install; False when removals must not follow."""
+    if update and not _ok(pm, "upgrading every package (-Syu)", "-Syu", "--noconfirm"):
+        # The wiki: finish a failed -Syu before any other package operation.
+        return False
+    p = _plan(spec, state, pm, update=False, removals=False)
+    for e in p.errors + ([p.blocked] if p.blocked else []):
+        log(f"pacman: {e}", Color.RED)
+    if p.mark:
+        if not _ok(pm, f"marking {', '.join(p.mark)} explicit", "-D", "--asexplicit", *p.mark):
+            # Unmarked, a listed dependency could go with a removal's -Rs. pacman sets
+            # reasons per target without rollback, so record the ones it did mark.
+            marked |= (set(p.mark) & set(pm.lines("-Qqe"))) - installed
+            return False
+        marked |= set(p.mark) - installed
+    if p.install:
+        ok = _ok(
+            pm, f"installing {', '.join(p.install)}", "-S", "--needed", "--noconfirm", *p.install
+        )
+        installed |= set(p.install) if ok else set(p.install) & set(pm.lines("-Qq"))
+        marked -= installed
+        if not ok:
+            log(f"pacman: if the mirror no longer has a package file, {UPDATE_HINT}", Color.YELLOW)
+            return False
+    if not (p.install or p.mark):
+        debug("pacman: nothing to install", Color.BLUE)
+    return not p.errors and not p.blocked
+
+
+def _remove(
+    spec: List[str],
+    state: Dict,
+    pm: _Pacman,
+    installed: Set[str],
+    marked: Set[str],
+    guard: Tuple[str, ...] = (),
+) -> bool:
+    """Demote and remove what left config, planned after installs changed the graph and
+    again after each removal, which can free packages kept only for what it removed."""
+    while True:
+        tracked = {"pacman": {"installed": sorted(installed), "marked": sorted(marked)}}
+        p = _plan(spec, tracked, pm, True, guard=guard)
+        installed -= set(p.forget) | set(p.spared)
+        marked -= set(p.forget) | set(p.spared)
+        for n in p.spared:
+            log(f"pacman: {n} left config but is protected; left as is", Color.YELLOW)
+        if p.unsafe:
+            for e in p.unsafe:
+                log(f"pacman: {e}", Color.RED)
+            return False
+        if p.mark:
+            # Still unmarked (e.g. --scope narrowed installs away): -Rs could take them.
+            log(f"pacman: {', '.join(p.mark)} not explicit yet; not removing anything", Color.RED)
+            return False
+        if p.install:
+            # Config read again for this phase may list packages the install phase never saw.
+            log(
+                f"pacman: {', '.join(p.install)} not installed yet; not removing anything",
+                Color.RED,
+            )
+            return False
+        if not p.remove:
+            break
+        if not _ok(pm, f"removing {', '.join(p.remove)}", "-Rs", "--noconfirm", *p.remove):
+            # Kept packages are demoted only after removals, so they stay explicit and
+            # tracked here; what -Rs left installed stays tracked for a retry.
+            installed -= set(p.remove) - set(pm.lines("-Qq"))
+            return False
+        installed -= set(p.remove)
+    # After -Rs, which would take these along while they are dependencies.
+    demote = p.restore + sorted(p.keep)
+    if not demote:
+        return True
+    if not _ok(pm, f"marking {', '.join(demote)} as dependencies", "-D", "--asdeps", *demote):
+        return False
+    marked -= set(p.restore)
+    installed -= set(p.keep)
+    for n in sorted(p.keep):
+        log(f"pacman: {n} stays as a dependency of {', '.join(sorted(p.keep[n]))}", Color.YELLOW)
+    return True

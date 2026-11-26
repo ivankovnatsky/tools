@@ -42,6 +42,8 @@ from tools.user.nix_darwin import diff_nix_darwin
 from tools.user.nix_darwin import has_work as nix_darwin_has_work
 from tools.user.npm import CONFIG_FILE_REMOVED
 from tools.user.ollama_models import diff_ollama_models
+from tools.user.pacman import diff_pacman
+from tools.user.pacman import has_work as pacman_has_work
 from tools.user.plist import diff_plist
 from tools.user.plist import has_work as plist_has_work
 from tools.user.settingsctl import diff_settingsctl
@@ -652,6 +654,7 @@ def show_diff(
                 scope,
                 state,
                 full_state=view.merged(state) if view else None,
+                update=update,
             )
         )
 
@@ -918,6 +921,12 @@ def show_diff(
         if changes:
             sections.append(("users", changes))
 
+    root_state = state.get("root")
+    if "pacman" in active and pacman_has_work(config.get("pacman"), root_state):
+        changes = diff_pacman(config.get("pacman"), root_state, update, root=False)
+        if changes:
+            sections.append(("pacman", changes))
+
     if "plist" in active and plist_has_work(config.get("plist"), state):
         changes = diff_plist(config.get("plist"), state)
         if changes:
@@ -972,7 +981,12 @@ def _hide(view, state: dict) -> bool:
 
 
 def _root_sections(
-    config: dict, config_dir: str, scope, state: dict, full_state: dict | None = None
+    config: dict,
+    config_dir: str,
+    scope,
+    state: dict,
+    full_state: dict | None = None,
+    update: bool = False,
 ) -> list:
     """Under sudo: system files, launchd daemons, system-scope defaults and settingsctl host
     settings; nothing in user space."""
@@ -987,6 +1001,10 @@ def _root_sections(
             lambda: diff_nix_darwin(
                 config.get("nixDarwin"), full_state if full_state is not None else state, root=True
             ),
+        ),
+        "pacman": (
+            lambda: pacman_has_work(config.get("pacman"), state),
+            lambda: diff_pacman(config.get("pacman"), state, update),
         ),
         "files": (
             lambda: files_has_system_work(config.get("files"), state),

@@ -37,6 +37,7 @@ tools watch  --config PATH... [--scope SECTION]... [--only SECTION:NAME]... [--a
     tracked App Store apps.
   - `ollamaModels`: tracked models are pulled again; `flatpak`: tracked apps get
     `flatpak update`.
+  - `pacman` (root): `pacman -Syu`, the whole system, before installs.
   - `fetch`: tracked files without a `sha256` pin are downloaded again (and
     their `install` script re-run).
   - `files`: every distinct `onUpdate` command runs once (see below).
@@ -52,7 +53,7 @@ tools watch  --config PATH... [--scope SECTION]... [--only SECTION:NAME]... [--a
 
 Sections: `bun`, `npm`, `uv`, `go`, `cargo`, `pi`, `mcp`, `curlShell`, `gitRepos`,
 `sops`, `templates`, `files`, `fetch`, `env`, `skills`, `links`, `brew`,
-`ollamaModels`, `flatpak`, `launchd`, `defaults`, `dock`, `mgmt`.
+`ollamaModels`, `flatpak`, `pacman`, `launchd`, `defaults`, `dock`, `mgmt`.
 
 ### Single items (`--only`)
 
@@ -132,7 +133,7 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
   phase and `mgmt` after it; agents still run, as in a plain deploy. A failure
   in any exits non-zero.
 - `--scope` restricts both phases; a scope without `files`, `launchd`,
-  `defaults`, `settingsctl` or `users` skips the root phase. `sudo tools diff` shows both diffs the same way.
+  `defaults`, `settingsctl`, `users` or `pacman` skips the root phase. `sudo tools diff` shows both diffs the same way.
   `watch` and `reconcile` refuse root.
 - Without sudo, `deploy` runs only the user part and prints one note per
   section pointing at `sudo tools deploy --scope ...` for the system part.
@@ -1264,6 +1265,70 @@ users:
 - TODO: group and linger records are keyed by name only, so a different
   account later given a managed name could lose groups or linger tools added
   to the old one.
+
+## pacman
+
+`pacman:` installs Arch Linux packages from the official repositories. Root
+only: without sudo, `deploy` and `diff` print a note pointing at `sudo tools
+deploy --scope pacman`. Ignored on macOS.
+
+```yaml
+pacman:
+  packages:
+    - base-devel
+    - neovim
+  protected:        # this machine's extra never-remove packages; names or globs
+    - nvidia-open
+    - nvidia-utils
+```
+
+- Under sudo, installs (and `--update`'s `-Syu`) run as root before the user
+  phase, which may need what they install (npm, uv, go); removals run first in
+  the root phase after it, before system `files` (pacman refuses to install a
+  file that already exists unowned). A failed install skips pacman removals
+  but not the other sections; the deploy exits non-zero.
+- pacman's `error:` and `warning:` lines are shown even when it succeeds; an
+  `error:` (e.g. a failed mkinitcpio hook, which still exits 0) fails the
+  section.
+- A plain deploy installs missing packages with `pacman -S --needed
+  --noconfirm` from the sync databases as they are and never refreshes them
+  (`-Sy` without `-u` is a partial upgrade, unsupported on Arch). While
+  `pacman -Qu` lists upgrades not marked `[ignored]`, installs are refused:
+  run `sudo tools deploy --update --scope pacman` (`pacman -Syu`, then the
+  installs).
+- Names must be package names (`pacman -Slq`): groups and provided names are
+  refused. A listed package already installed from anywhere, AUR included,
+  counts as present.
+- A listed package installed as a dependency is marked explicit (`-D
+  --asexplicit`) and recorded; once it leaves config it is a dependency again.
+  A listed package already explicit is never recorded, so never removed.
+- A package tools installed that leaves config is marked a dependency, then
+  removed with `pacman -Rs`, taking dependencies nothing else requires. One still
+  required or optionally needed by another installed package stays (marked a
+  dependency after the removal) and is forgotten. Changed config files are kept
+  as `.pacsave`. Removals wait while a listed package is missing or could not
+  be marked explicit.
+- Stops before breaking (no generations to roll back to): protected packages
+  are never removed or demoted, even when dropped from config: they are left
+  installed and explicit, and forgotten with a warning. A removal whose `pacman
+  -Rsp` preview would take one of them along is refused as a whole and fails
+  the section.
+- Protected is a built-in, machine-agnostic list of what any Arch machine needs
+  to boot, log in or manage packages (`base`, `linux*` including kernels and
+  `linux-firmware`, `*-ucode`, `mkinitcpio`, `systemd*`, `grub`, `glibc`,
+  `bash`, `pam`, `sudo`, `pacman`, `archlinux-keyring`, `openssh`, network and
+  disk tools; `PROTECTED` in `tools/user/pacman.py`), plus the machine's
+  `protected:` list for hardware-specific ones (GPU drivers, `zfs-*`).
+  `protected` only adds: it cannot unprotect a built-in. Entries are package
+  names or `*` globs (`nvidia-*`); anything else, a bare `*` or a null
+  list is a config error that holds the section. Included files' lists append.
+- Signature, keyring and download errors stop the section with a hint; tools
+  never passes `--overwrite` or `-dd` and never touches `SigLevel`.
+- `IgnorePkg`, `IgnoreGroup`, `HoldPkg` and repositories like `[multilib]`
+  live in `/etc/pacman.conf` (a system `files` entry, applied after pacman in
+  the same run). With `--noconfirm` pacman refuses to remove a `HoldPkg`.
+- AUR is not managed: makepkg refuses root, and PKGBUILDs need review. Build
+  them by hand (`makepkg -si`) and list them if they should stay explicit.
 
 ## plist
 

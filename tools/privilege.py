@@ -1,7 +1,8 @@
 """Who tools acts for: the login user, or root via `sudo tools deploy` on that user's behalf.
 
 Under sudo, root does only system work (`files` system entries, launchd daemons,
-`defaults` system scope, `settingsctl` host settings, `users` accounts), keeps its
+`defaults` system scope, `settingsctl` host settings, `users` accounts, `pacman`
+packages), keeps its
 records under `root` in the user's state file (written by a child dropped to the user)
 and never writes in the user's home; everything else runs in a forked
 child that has permanently dropped to the user (`run_as_user`). tools itself never calls
@@ -21,10 +22,18 @@ from typing import Callable, Mapping, Optional
 # - nixDarwin first: its /etc links and daemons go before files and daemons replace them.
 # - files before users (/etc/shells) and launchd daemons, so a service starts or
 #   restarts once with what it reads in place.
-# A system package section belongs before files (files' onChange hooks run packaged
-# binaries such as mkinitcpio or udevadm); a service section (systemd) after users
-# and in ROOT_SERVICES.
-ROOT_SECTIONS = ("nixDarwin", "files", "users", "settingsctl", "launchd", "defaults")
+# - pacman before files: pacman refuses to install over a file it does not own, and
+#   files' onChange hooks run packaged binaries such as mkinitcpio or udevadm.
+# A service section (systemd) belongs after users and in ROOT_SERVICES.
+ROOT_SECTIONS = (
+    "nixDarwin",
+    "pacman",
+    "files",
+    "users",
+    "settingsctl",
+    "launchd",
+    "defaults",
+)
 # Root files' onChange hooks run once everything before the first of these is written
 # (as NixOS runs triggers after activation, before units), else at the end.
 ROOT_SERVICES = ("launchd",)

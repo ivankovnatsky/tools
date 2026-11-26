@@ -36,6 +36,7 @@ from tools.state import (
     state_lock,
 )
 from tools.user import brew as brew_section
+from tools.user import pacman as pacman_section
 from tools.user import secrets_flow
 from tools.user import sops as sops_section
 from tools.user import templates as templates_section
@@ -75,6 +76,8 @@ from tools.user.nix_darwin import has_work as nix_darwin_has_work
 from tools.user.nix_darwin import install_nix_darwin
 from tools.user.npm import install_npm_packages
 from tools.user.ollama_models import install_ollama_models
+from tools.user.pacman import has_work as pacman_has_work
+from tools.user.pacman import install_pacman
 from tools.user.pi import install_pi_packages
 from tools.user.plist import has_work as plist_has_work
 from tools.user.plist import install_plist
@@ -283,7 +286,7 @@ def _sudo_diff(
         merged = _load_merged_config(config_paths)
         _check_only(merged, config_paths, only, root=True)
         changes = not show_diff(
-            merged, _resolve_config_dir(config_paths), system, root=True, only=only
+            merged, _resolve_config_dir(config_paths), system, root=True, only=only, update=update
         )
     log(f"As {inv.login}:", Color.BLUE)
     rc = privilege.run_as_user(inv, lambda: _user_diff(config_paths, scope, only, update))
@@ -333,8 +336,23 @@ def _sudo_deploy(
         sys.exit(1)
     restarts: list = []
     daemons: list = []
-    failed = False
+    failed = packages_failed = False
     try:
+        # Packages first: user sections may run what pacman installs (npm, uv, go).
+        merged = _load_merged_config(config_paths)
+        if "pacman" in system and merged.get("pacman") is not None:
+            config_dir = _resolve_config_dir(config_paths)
+            packages_failed = not _deploy(
+                merged,
+                config_dir,
+                ("pacman",),
+                update,
+                True,
+                restarts,
+                only,
+                inv=inv,
+                pacman_phase=pacman_section.INSTALL,
+            )
         if user or not scope:
             if _user_phase(inv, config_paths, user, update, only, restarts, daemons) != 0:
                 failed = True
@@ -346,17 +364,30 @@ def _sudo_deploy(
                         f"Deploy as {inv.login} failed; not running {', '.join(skipped)}",
                         Color.RED,
                     )
-        if system and not failed:
+        # No removals after failed installs: a failed -Syu must be finished first.
+        rest = tuple(s for s in system if s != "pacman") if packages_failed else system
+        if rest and not failed:
             merged = _load_merged_config(config_paths)
             config_dir = _resolve_config_dir(config_paths)
-            if not _deploy(merged, config_dir, system, update, True, restarts, only, inv=inv):
+            phase = pacman_section.REMOVE if "pacman" in rest else None
+            if not _deploy(
+                merged,
+                config_dir,
+                rest,
+                update,
+                True,
+                restarts,
+                only,
+                inv=inv,
+                pacman_phase=phase,
+            ):
                 failed = True
                 if "mgmt" in late:
                     log("System sections failed; not running mgmt", Color.RED)
         phase = tuple(s for s in late if s == "launchd" or not failed)
         if phase and _user_phase(inv, config_paths, phase, update, only, restarts, daemons) != 0:
             failed = True
-        if failed:
+        if failed or packages_failed:
             sys.exit(1)
     finally:
         run_restarts(list(dict.fromkeys(restarts)))
@@ -456,6 +487,7 @@ def _deploy(
     only: selection.Only | None = None,
     daemons: list | None = None,
     inv: privilege.Invoker | None = None,
+    pacman_phase: str | None = None,
 ) -> bool:
     """Apply config to bring system to desired state. Returns True on success.
 
@@ -473,7 +505,17 @@ def _deploy(
     # each save their own copy and drop the other's records.
     with state_lock(state_file):
         return _deploy_locked(
-            config, config_dir, state_file, scope, update, root, restarts, only, daemons, inv
+            config,
+            config_dir,
+            state_file,
+            scope,
+            update,
+            root,
+            restarts,
+            only,
+            daemons,
+            inv,
+            pacman_phase,
         )
 
 
@@ -488,6 +530,7 @@ def _deploy_locked(
     only: selection.Only | None = None,
     daemons: list | None = None,
     inv: privilege.Invoker | None = None,
+    pacman_phase: str | None = None,
 ) -> bool:
     if root:
         full = migrate_state_schema(load_json(state_file))
@@ -538,6 +581,8 @@ def _deploy_locked(
                     restarts,
                     owed,
                     full_state=view.merged(state) if view else None,
+                    update=update,
+                    pacman_phase=pacman_phase,
                 )
             else:
                 success = _run_sections(
@@ -616,6 +661,8 @@ def _run_root_sections(
     deferred: list | None = None,
     owed: dict | None = None,
     full_state: dict | None = None,
+    update: bool = False,
+    pacman_phase: str | None = None,
 ) -> bool:
     """Under sudo: system files, launchd daemons, system-scope defaults and settingsctl host
     settings; nothing in user space. ``owed`` is the user's state: daemons it owes a
@@ -648,6 +695,10 @@ def _run_root_sections(
             lambda: install_nix_darwin(
                 config.get("nixDarwin"), full_state if full_state is not None else state, root=True
             ),
+        ),
+        "pacman": (
+            lambda: pacman_has_work(config.get("pacman"), state),
+            lambda: install_pacman(config.get("pacman"), state, update, phase=pacman_phase),
         ),
         "files": (
             lambda: files_has_system_work(config.get("files"), state),
@@ -947,6 +998,10 @@ def _run_sections(
 
     if "users" in active and users_has_work(config.get("users")):
         success &= install_users(config.get("users"))
+
+    root_state = state.get(ROOT_KEY)
+    if "pacman" in active and pacman_has_work(config.get("pacman"), root_state):
+        success &= install_pacman(config.get("pacman"), root_state, update, root=False)
 
     # After brew, which installs the apps whose files these are. Gated on state
     # too, so dropping the last key still restores what tools wrote.

@@ -38,6 +38,14 @@ class DeepMergeTest(unittest.TestCase):
         self.assertEqual(merged["brew"]["brews"], ["a", "b", "c"])
         self.assertEqual(merged["defaults"]["user"]["d"]["k"], [3])
 
+    def test_pacman_protected_appends_across_includes(self):
+        base = {"pacman": {"packages": ["vim"], "protected": ["linux-zen"]}}
+        overlay = {"pacman": {"protected": ["nvidia-open"]}}
+
+        merged = deep_merge(base, overlay, append_lists=True)
+
+        self.assertEqual(merged["pacman"]["protected"], ["linux-zen", "nvidia-open"])
+
     def test_append_lists_dedupes_identical_mappings(self):
         shared = {"source": "s", "target": "~/t"}
         base = {"files": [shared]}
@@ -483,6 +491,13 @@ class NullSectionErrorsTest(unittest.TestCase):
                 "brew": ["brew.trust.taps must be a list, got NoneType (use [] for none)"],
                 "mgmt": ["mgmt.arr must be a mapping, got NoneType (use {} for none)"],
             },
+        )
+
+    def test_null_pacman_protected_holds_the_section(self):
+        held = config_mod.null_section_errors({"pacman": {"packages": [], "protected": None}})
+        self.assertEqual(
+            held,
+            {"pacman": ["pacman.protected must be a list, got NoneType (use [] for none)"]},
         )
 
     def test_null_values_that_mean_defaults_are_not_errors(self):

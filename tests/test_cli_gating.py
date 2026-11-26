@@ -1019,8 +1019,58 @@ class SudoDeployTest(RootInvocation, unittest.TestCase):
 
         result = self.run_cli(["deploy", "--update"], show_diff=show_diff)
         self.assertEqual(result.exit_code, 0, result.output)
-        # Root sections have no --update work; the user preview must show it.
-        self.assertEqual(seen[-1], (False, True))
+        self.assertEqual(seen, [(True, True), (False, True)])
+
+    def test_pacman_installs_before_user_sections_and_removes_after(self):
+        self.config["pacman"] = {"packages": ["vim"]}
+
+        def pacman(raw, state, update, root=None, phase=None):
+            self.events.append(("install_pacman", os.geteuid(), root, phase, update))
+            return True
+
+        with (
+            mock.patch.object(cli, "install_pacman", side_effect=pacman),
+            mock.patch.object(cli, "files_has_system_work", return_value=True),
+            mock.patch.object(
+                cli,
+                "install_files",
+                side_effect=lambda *a, **k: self.events.append(("files", os.geteuid())) or True,
+            ),
+        ):
+            result = self.run_cli(["deploy", "--approve", "--update"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        order = [
+            e
+            for e in self.steps()
+            if e[0] == "install_pacman" or e in (("install_brew_packages", 501), ("files", 0))
+        ]
+        self.assertEqual(
+            order,
+            [
+                ("install_pacman", 0, None, "install", True),
+                ("install_brew_packages", 501),
+                ("install_brew_packages", 501),
+                ("install_pacman", 501, False, None, True),
+                ("install_pacman", 0, None, "remove", True),
+                ("files", 0),
+            ],
+        )
+
+    def test_failed_package_installs_still_run_the_rest_and_exit_nonzero(self):
+        self.config["pacman"] = {"packages": ["vim"]}
+
+        phases = []
+
+        def pacman(raw, state, update, root=None, phase=None):
+            phases.append(phase)
+            return phase != "install"
+
+        with mock.patch.object(cli, "install_pacman", side_effect=pacman):
+            result = self.run_cli(["deploy", "--approve"])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn(("install_launchd", 0), self.events)
+        self.assertIn(("install_launchd", 501), self.events)
+        self.assertNotIn("remove", phases)
 
     def test_agents_run_after_root_writes_system_files(self):
         result = self.run_cli(["deploy", "--approve"])
