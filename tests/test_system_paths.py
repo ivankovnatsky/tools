@@ -31,7 +31,7 @@ class LinuxTableTest(unittest.TestCase):
             mock.patch.object(system_paths.sys, "platform", "linux"),
             mock.patch.object(system_paths.os.path, "exists", return_value=False),
         ):
-            for name in ("systemctl", "loginctl", "udevadm", "pacman"):
+            for name in ("systemctl", "loginctl", "pacman"):
                 self.assertEqual(system_paths.system_path(name), f"/usr/bin/{name}")
             for name in ("useradd", "usermod", "userdel", "groupadd"):
                 self.assertEqual(system_paths.system_path(name), f"/usr/sbin/{name}")

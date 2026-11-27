@@ -56,18 +56,19 @@ class BrewBootstrapTest(unittest.TestCase):
         self._bootstrap(lambda cmd, env=None, cwd=None: (1, "", "boom"))
         self.assertEqual(self.path, "/usr/bin:/bin")
 
-    def test_intel_brew_found_off_path(self):
-        # On Intel, brew lands in /usr/local/bin, which PATH may not hold yet.
+    def test_brew_found_off_path(self):
         with (
             mock.patch.object(brew.sys, "platform", "darwin"),
             mock.patch.object(brew, "system_bin", side_effect=lambda n: f"/usr/bin/{n}"),
             mock.patch.object(brew, "run_command", self._ok_run),
             mock.patch.object(brew, "_brew_bin", return_value=None),
-            mock.patch.object(brew.os, "access", lambda p, m: p == "/usr/local/bin/brew"),
+            mock.patch.object(brew.os, "access", lambda p, m: p == "/opt/homebrew/bin/brew"),
             mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
         ):
-            self.assertEqual(brew._bootstrap_brew(), "/usr/local/bin/brew")
-            self.assertEqual(os.environ["PATH"], "/usr/local/bin:/usr/local/sbin:/usr/bin:/bin")
+            self.assertEqual(brew._bootstrap_brew(), "/opt/homebrew/bin/brew")
+            self.assertEqual(
+                os.environ["PATH"], "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin"
+            )
 
     def test_add_brew_to_path_keeps_existing_order(self):
         env = {"PATH": "/a:/opt/homebrew/bin:/b"}
@@ -1367,43 +1368,32 @@ class BrewPrefixTest(unittest.TestCase):
         ):
             return _real_brew_prefixes()
 
-    def test_arm64_brew_checks_both_known_prefixes(self):
-        self.assertEqual(self._prefix("/opt/homebrew/bin/brew"), ["/opt/homebrew", "/usr/local"])
+    def test_found_brew_checks_the_known_prefix(self):
+        self.assertEqual(self._prefix("/opt/homebrew/bin/brew"), ["/opt/homebrew"])
 
-    def test_intel_brew_checks_both_known_prefixes(self):
-        self.assertEqual(self._prefix("/usr/local/bin/brew"), ["/opt/homebrew", "/usr/local"])
-
-    def test_checks_every_known_prefix_when_brew_is_absent(self):
-        self.assertEqual(self._prefix(None), ["/opt/homebrew", "/usr/local"])
+    def test_checks_the_known_prefix_when_brew_is_absent(self):
+        self.assertEqual(self._prefix(None), ["/opt/homebrew"])
 
     def test_brew_found_outside_a_prefix_still_checks_known_prefixes(self):
         self.assertEqual(
             self._prefix("/run/current-system/sw/bin/brew"),
-            ["/opt/homebrew", "/usr/local", "/run/current-system/sw"],
+            ["/opt/homebrew", "/run/current-system/sw"],
         )
 
-    def test_absent_brew_with_intel_marker_refuses_before_bootstrap(self):
+    def test_absent_brew_with_marker_refuses_before_bootstrap(self):
         with tempfile.TemporaryDirectory() as root:
-            arm, intel = os.path.join(root, "opt"), os.path.join(root, "usr-local")
-            marker = os.path.join(intel, "Homebrew", "Library", ".homebrew-is-managed-by-nix")
-            os.makedirs(marker)
+            other, prefix = os.path.join(root, "other"), os.path.join(root, "opt")
+            os.makedirs(os.path.join(prefix, "Library", ".homebrew-is-managed-by-nix"))
             state = {}
             with (
                 mock.patch.object(brew.sys, "platform", "darwin"),
-                mock.patch.object(brew, "_brew_prefixes", return_value=[arm, intel]),
+                mock.patch.object(brew, "_brew_prefixes", return_value=[other, prefix]),
                 mock.patch.object(brew, "_brew_bin", return_value=None),
                 mock.patch.object(brew, "run_command", side_effect=AssertionError("ran")),
                 mock.patch.object(brew, "_bootstrap_brew", side_effect=AssertionError("boot")),
             ):
                 self.assertFalse(brew.install_brew_packages({"brews": ["a"]}, state))
             self.assertEqual(state, {})
-
-    def test_intel_marker_under_homebrew_library_refuses(self):
-        with tempfile.TemporaryDirectory() as prefix:
-            marker = os.path.join(prefix, "Homebrew", "Library", ".homebrew-is-managed-by-nix")
-            os.makedirs(marker)
-            with mock.patch.object(brew, "_brew_prefixes", return_value=[prefix]):
-                self.assertIn(marker, brew._nix_managed_error())
 
 
 if __name__ == "__main__":

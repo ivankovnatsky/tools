@@ -4,7 +4,7 @@
 Config shape::
 
     settingsctl:
-      path: /usr/local/bin/settings              # optional; see "Finding settings" below
+      path: ~/.local/bin/settings                # optional; see "Finding settings" below
       fullDiskAccess: [kitty, Terminal]          # settings fulldiskaccess --enable / revoke
       accessibility: [Hammerspoon]               # settings accessibility enable / revoke
       loginItems: [Hammerspoon, LosslessSwitcher]  # settings login add / remove
@@ -52,7 +52,7 @@ when the section was removed; keep `settings` installed until removal finishes.
 
 Finding settings: `path` when given; otherwise, as the user, `settings` on PATH and
 then in `paths.uvBin`. Root never searches its own PATH: it uses `path`, `paths.uvBin`
-or the user's usual tool dirs (~/.local/bin, /opt/homebrew/bin, /usr/local/bin) and
+or the user's usual tool dirs (~/.local/bin, /opt/homebrew/bin, /opt/homebrew/sbin) and
 fails when none has it.
 """
 

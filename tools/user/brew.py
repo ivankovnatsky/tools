@@ -11,13 +11,8 @@ from tools.user import secrets_flow
 from tools.util import run_command
 
 _BREW_INSTALL_URL = "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh"
-# Where the installer puts brew: Apple silicon, Intel.
-_BREW_PATHS = ("/opt/homebrew/bin/brew", "/usr/local/bin/brew")
-# nix-homebrew's Library is <prefix>/Library on arm64, <prefix>/Homebrew/Library on Intel.
-_NIX_MANAGED_MARKERS = (
-    os.path.join("Library", ".homebrew-is-managed-by-nix"),
-    os.path.join("Homebrew", "Library", ".homebrew-is-managed-by-nix"),
-)
+_BREW_PATH = "/opt/homebrew/bin/brew"
+_NIX_MANAGED_MARKER = os.path.join("Library", ".homebrew-is-managed-by-nix")
 
 
 def _normalize_tap(tap: str) -> str:
@@ -43,7 +38,7 @@ def _brew_prefixes() -> List[str]:
     Not resolved through symlinks: nix-homebrew's `bin/brew` points into /nix/store.
     """
     prefixes = []
-    for path in (system_path("brew"), "/opt/homebrew/bin/brew", "/usr/local/bin/brew", _brew_bin()):
+    for path in (system_path("brew"), _BREW_PATH, _brew_bin()):
         prefix = os.path.dirname(os.path.dirname(path)) if path else None
         if prefix and prefix not in prefixes:
             prefixes.append(prefix)
@@ -57,13 +52,12 @@ def _nix_managed_error() -> str | None:
     the Homebrew installer over them.
     """
     for prefix in _brew_prefixes():
-        for rel in _NIX_MANAGED_MARKERS:
-            marker = os.path.join(prefix, rel)
-            if os.path.lexists(marker):
-                return (
-                    f"Homebrew at {prefix} is managed by nix-homebrew ({marker} exists); "
-                    "refusing to manage it until it is moved to a regular Homebrew install"
-                )
+        marker = os.path.join(prefix, _NIX_MANAGED_MARKER)
+        if os.path.lexists(marker):
+            return (
+                f"Homebrew at {prefix} is managed by nix-homebrew ({marker} exists); "
+                "refusing to manage it until it is moved to a regular Homebrew install"
+            )
     return None
 
 
@@ -100,7 +94,7 @@ def _bootstrap_brew() -> str | None:
         return None
 
     log("Homebrew installed successfully", Color.GREEN)
-    brew = _brew_bin() or next((p for p in _BREW_PATHS if os.access(p, os.X_OK)), None)
+    brew = _brew_bin() or (_BREW_PATH if os.access(_BREW_PATH, os.X_OK) else None)
     if brew:
         add_brew_to_path(brew)
     return brew

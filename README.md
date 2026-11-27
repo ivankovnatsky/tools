@@ -126,8 +126,7 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
   The user's state file is moved from a legacy location before root reads it.
 - `PATH` in the user child is the one sudo passed, with these added in front when
   they exist and are missing: `~/.local/bin`, `/opt/homebrew/bin`,
-  `/opt/homebrew/sbin`, `/usr/local/bin`; `/usr/bin:/bin:/usr/sbin:/sbin` go
-  last when missing. Shell rc files are never read.
+  `/opt/homebrew/sbin`; `/usr/bin:/bin:/usr/sbin:/sbin` go last when missing. Shell rc files are never read.
 - Both diffs are shown first (root's, then the user's from a short-lived
   dropped child) and one prompt covers both. A failed phase stops the root
   phase and `mgmt` after it; agents still run, as in a plain deploy. A failure
@@ -1083,7 +1082,7 @@ deploy would run and the current values.
 
 ```yaml
 settingsctl:
-  path: /usr/local/bin/settings               # optional, see below
+  path: ~/.local/bin/settings                 # optional, see below
   fullDiskAccess: [kitty, Terminal]           # settings fulldiskaccess --enable / revoke
   accessibility: [Hammerspoon, kitty]         # settings accessibility enable / revoke
   loginItems: [Hammerspoon, LosslessSwitcher] # settings login add / remove
@@ -1109,8 +1108,8 @@ settingsctl:
   `sudo tools deploy --scope settingsctl`.
 - Finding `settings`: `path` when set. Otherwise the user looks on `PATH`, then
   in `paths.uvBin`; root never uses its own `PATH` and looks in `paths.uvBin`,
-  `~/.local/bin`, `/opt/homebrew/bin`, `/opt/homebrew/sbin` and `/usr/local/bin`
-  of the invoking user, failing when none has it. On a fresh machine run
+  `~/.local/bin`, `/opt/homebrew/bin` and `/opt/homebrew/sbin` of the invoking
+  user, failing when none has it. On a fresh machine run
   `tools deploy` once without sudo so `uv` installs it. Root then runs a
   binary the user can replace, as with any other command in this config.
 - `appearanceInit` switches to dark mode once; tools records

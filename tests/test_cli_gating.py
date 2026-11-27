@@ -853,13 +853,13 @@ class DropPrivilegesTest(unittest.TestCase):
         )
 
     def test_user_path_keeps_sudo_path_and_adds_known_dirs(self):
-        exists = {"/Users/me/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"}
+        exists = {"/Users/me/.local/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin"}
         path = privilege.user_path(ME, "/usr/bin:/opt/homebrew/bin:/x", exists.__contains__)
         self.assertEqual(
             path.split(":"),
             [
                 "/Users/me/.local/bin",
-                "/usr/local/bin",
+                "/opt/homebrew/sbin",
                 "/usr/bin",
                 "/opt/homebrew/bin",
                 "/x",

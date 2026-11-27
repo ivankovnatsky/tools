@@ -44,7 +44,6 @@ _LINUX = {
     "perl": "/usr/bin/perl",
     "systemctl": "/usr/bin/systemctl",
     "loginctl": "/usr/bin/loginctl",
-    "udevadm": "/usr/bin/udevadm",
     "pacman": "/usr/bin/pacman",
     "useradd": "/usr/sbin/useradd",
     "usermod": "/usr/sbin/usermod",

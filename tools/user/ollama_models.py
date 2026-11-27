@@ -14,7 +14,7 @@ from typing import Dict, List, Optional, Set
 from tools.log import Color, log
 from tools.util import run_command
 
-_OLLAMA_PATH_FALLBACKS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+_OLLAMA_PATH_FALLBACKS = ["/opt/homebrew/bin", "/usr/bin"]
 
 
 def _canonical(model: str) -> str:

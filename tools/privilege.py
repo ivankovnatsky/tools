@@ -272,7 +272,6 @@ USER_PATH_DIRS = (
     "{home}/.local/bin",
     "/opt/homebrew/bin",
     "/opt/homebrew/sbin",
-    "/usr/local/bin",
 )
 BASE_PATH_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 
