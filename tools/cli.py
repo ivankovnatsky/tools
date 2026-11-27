@@ -30,8 +30,10 @@ from tools.state import (
     lock_path,
     migrate_state_file,
     migrate_state_schema,
+    reset_snapshots,
     root_records,
-    save_json,
+    save_state,
+    snapshot_state,
     state_file_path,
     state_lock,
 )
@@ -334,6 +336,10 @@ def _sudo_deploy(
         # Root may write the state file first; a legacy one must be moved before that.
         log(f"Could not migrate {inv.login}'s state file; nothing deployed", Color.RED)
         sys.exit(1)
+    if system:
+        state_file = state_file_path(_load_merged_config(config_paths))
+        with state_lock(state_file):
+            snapshot_state(state_file, inv.uid)
     restarts: list = []
     daemons: list = []
     failed = packages_failed = False
@@ -458,9 +464,10 @@ def _settle_restarts(config_paths: list[str], done: dict) -> int:
     merged = _load_merged_config(config_paths)
     state_file = os.path.expanduser(merged.get("stateFile") or "~/.local/state/tools/state.json")
     with state_lock(state_file):
+        snapshot_state(state_file)
         state = migrate_state_schema(load_json(state_file))
         secrets_flow.settle_restarts(state, done)
-        save_json(state_file, state)
+        save_state(state_file, state)
     return 0
 
 
@@ -533,6 +540,7 @@ def _deploy_locked(
     pacman_phase: str | None = None,
 ) -> bool:
     if root:
+        snapshot_state(state_file, inv.uid if inv else None)
         full = migrate_state_schema(load_json(state_file))
         state = root_records(full)
 
@@ -544,10 +552,11 @@ def _deploy_locked(
 
     else:
         migrate_state_file(state_file)
+        snapshot_state(state_file)
         state = migrate_state_schema(load_json(state_file))
 
         def save(records: dict) -> None:
-            save_json(state_file, records)
+            save_state(state_file, records)
 
         owed = None
 
@@ -625,11 +634,11 @@ def _ensure_user_owned(inv: privilege.Invoker | None, path: str) -> None:
 def _save_as_user(inv: privilege.Invoker | None, state_file: str, state: dict) -> None:
     """Save the user's state file; as root, from a child dropped to the user."""
     if not (inv and inv.root):
-        save_json(state_file, state)
+        save_state(state_file, state)
         return
 
     def save() -> int:
-        save_json(state_file, state)
+        save_state(state_file, state)
         return 0
 
     if privilege.run_as_user(inv, save) != 0:
@@ -1350,6 +1359,7 @@ def _watch_run(
             watched.add(os.path.realpath(p))
     narrowed = {"only": only} if only else {}
     if approve:
+        reset_snapshots()
         ok = _deploy(merged, config_dir, scope, **narrowed)
     else:
         ok = show_diff(merged, config_dir, scope, **narrowed)

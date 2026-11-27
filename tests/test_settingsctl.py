@@ -1060,7 +1060,7 @@ class WiringTest(unittest.TestCase):
         with (
             mock.patch.object(cli, "load_json", return_value={}),
             mock.patch.object(cli, "migrate_state_file"),
-            mock.patch.object(cli, "save_json"),
+            mock.patch.object(cli, "save_state"),
             mock.patch.object(cli, "state_lock"),
             mock.patch.object(cli, "install_settingsctl", return_value=True) as inst,
         ):
@@ -1084,7 +1084,7 @@ class WiringTest(unittest.TestCase):
         with (
             mock.patch.object(cli, "load_json", return_value=state),
             mock.patch.object(cli, "migrate_state_file"),
-            mock.patch.object(cli, "save_json"),
+            mock.patch.object(cli, "save_state"),
             mock.patch.object(cli, "state_lock"),
             mock.patch.object(cli, "install_settingsctl", return_value=True) as inst,
         ):
@@ -1095,7 +1095,7 @@ class WiringTest(unittest.TestCase):
     def test_root_phase_runs_only_with_root_keys(self):
         with (
             mock.patch.object(cli, "load_json", return_value={}),
-            mock.patch.object(cli, "save_json"),
+            mock.patch.object(cli, "save_state"),
             mock.patch.object(cli, "state_lock"),
             mock.patch.object(cli, "install_settingsctl", return_value=True) as inst,
         ):
@@ -1110,7 +1110,7 @@ class WiringTest(unittest.TestCase):
         full = {"version": 2, "root": {"settingsctl": {"previous": {"timeZone": {"prior": "X"}}}}}
         with (
             mock.patch.object(cli, "load_json", return_value=full),
-            mock.patch.object(cli, "save_json"),
+            mock.patch.object(cli, "save_state"),
             mock.patch.object(cli, "_save_as_user"),
             mock.patch.object(cli, "state_lock"),
             mock.patch.object(cli, "install_settingsctl", return_value=True) as inst,

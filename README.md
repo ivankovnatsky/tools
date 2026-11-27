@@ -170,7 +170,7 @@ tools watch --config PATH... [--scope SECTION]... [--approve]
   ```json
   { "ignore_patterns": ["README.md", ".direnv", "*.sync-conflict-*", "*.swp"] }
   ```
-- The state file (and its `.lock` and `.tmp` siblings) is never watched. Other deploy targets inside a watched directory make each
+- The state file (and its `.lock`, `.tmp` and `.backup` siblings) is never watched. Other deploy targets inside a watched directory make each
   deploy trigger the next; keep them outside.
 - Log lines are prefixed `[tools watch]`. `--tmux` runs it in tmux window
   `tools-watch` of session `<hostname>` (reused if already running) and switches
@@ -1416,6 +1416,12 @@ installed, `cargo` runs `cargo uninstall` and keeps the record for the next
 deploy when `cargo` is not on `PATH`; `curlShell` entries without `uninstall`
 only release tracking). Git checkout removal refuses to
 delete repos with uncommitted, unpushed, stashed, or local-ref-only work.
+
+Like terraform's `terraform.tfstate.backup`, a deploy that changes the state
+first copies the state as it was before the deploy to `state.json.backup` next
+to it (one copy, replaced by the next deploy that changes state; same owner and
+`0600` mode). A failed deploy still saves what it did to `state.json`, so a
+retry owns what it installed; restore the backup by hand to roll back.
 
 Single config files tools manages are deleted outright when they leave
 config, since their content lives in the config repo: `files`, `sops`,

@@ -3,8 +3,9 @@ import fcntl
 import json
 import os
 import shutil
+import stat
 import tempfile
-from typing import Dict, Iterator, List
+from typing import Dict, Iterator, List, Optional
 
 from tools.log import Color, log
 
@@ -54,6 +55,10 @@ def load_json(path: str) -> Dict:
 
 
 def save_json(path: str, data: Dict):
+    _write_atomic(path, json.dumps(data, indent=2).encode())
+
+
+def _write_atomic(path: str, payload: bytes):
     # Written atomically: this file is the only record of what we installed, and
     # a crash mid-dump would truncate it into a partial ownership set.
     _remove_if_dir(path)
@@ -67,8 +72,8 @@ def save_json(path: str, data: Dict):
         dir=dirname or ".", prefix=f"{os.path.basename(path)}.", suffix=".tmp"
     )
     try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(data, f, indent=2)
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
@@ -76,6 +81,83 @@ def save_json(path: str, data: Dict):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp_path)
         raise
+
+
+def _read_bytes(path: str) -> Optional[bytes]:
+    if not os.path.isfile(path):
+        return None
+    with open(path, "rb") as f:
+        return f.read()
+
+
+# State file contents at the start of the current run, keyed by absolute path.
+# Forked phases of `sudo tools deploy` inherit the root parent's snapshot.
+_snapshots: Dict[str, Optional[bytes]] = {}
+_backup_warned: set = set()
+
+
+def backup_path(state_file: str) -> str:
+    return f"{state_file}.backup"
+
+
+def _read_snapshot(state_file: str, owner_uid: int) -> Optional[bytes]:
+    # Root snapshots a path in the user's directory, and the bytes land in a
+    # user-readable backup: accept only the user's own single-link regular file.
+    try:
+        fd = os.open(state_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        log(f"Not backing up {state_file}: {exc}", Color.YELLOW)
+        return None
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != owner_uid or st.st_nlink != 1:
+            log(
+                f"Not backing up {state_file}: not a single-link file owned by uid {owner_uid}",
+                Color.YELLOW,
+            )
+            return None
+        data = f.read()
+    try:
+        if not isinstance(json.loads(data), dict):
+            return None
+    except ValueError:
+        return None
+    return data
+
+
+def snapshot_state(state_file: str, owner_uid: Optional[int] = None):
+    """Remember state_file as it is now as this run's rollback point; the first
+    snapshot of a run wins. Call with the state lock held."""
+    key = os.path.abspath(state_file)
+    if key not in _snapshots:
+        uid = os.geteuid() if owner_uid is None else owner_uid
+        _snapshots[key] = _read_snapshot(state_file, uid)
+
+
+def reset_snapshots():
+    """Start a new run, for processes that deploy more than once (watch)."""
+    _snapshots.clear()
+    _backup_warned.clear()
+
+
+def save_state(state_file: str, data: Dict):
+    """save_json, first copying the run's snapshot to backup_path when this
+    write changes the state, so the backup is the state before the run."""
+    payload = json.dumps(data, indent=2).encode()
+    previous = _snapshots.get(os.path.abspath(state_file))
+    if previous is not None and payload != previous:
+        backup = backup_path(state_file)
+        try:
+            if _read_bytes(backup) != previous:
+                _write_atomic(backup, previous)
+        except Exception as exc:
+            # Best effort: a failed backup must never cost the ownership records.
+            if backup not in _backup_warned:
+                _backup_warned.add(backup)
+                log(f"Could not write {backup}: {exc}", Color.YELLOW)
+    _write_atomic(state_file, payload)
 
 
 DEFAULT_STATE_FILE = "~/.local/state/tools/state.json"

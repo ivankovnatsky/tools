@@ -22,7 +22,7 @@ class DeployGatingTest(unittest.TestCase):
         with (
             mock.patch.object(cli, "load_json", return_value=state),
             mock.patch.object(cli, "migrate_state_file"),
-            mock.patch.object(cli, "save_json"),
+            mock.patch.object(cli, "save_state"),
             mock.patch.object(cli, "state_lock"),
         ):
             return cli._deploy(config, "/tmp", scope)
@@ -34,7 +34,7 @@ class DeployGatingTest(unittest.TestCase):
             mock.patch.object(cli, "_load_merged_config", return_value=config),
             mock.patch.object(cli, "load_json", return_value={}),
             mock.patch.object(cli, "migrate_state_file"),
-            mock.patch.object(cli, "save_json"),
+            mock.patch.object(cli, "save_state"),
             mock.patch.object(cli, "state_lock"),
             mock.patch.object(cli, "install_git_repos", return_value=True) as git,
             mock.patch.object(cli, "install_brew_packages", return_value=True) as brew,
@@ -56,7 +56,7 @@ class DeployGatingTest(unittest.TestCase):
             mock.patch.object(cli, "_load_merged_config", return_value=config),
             mock.patch.object(cli, "load_json", return_value={}),
             mock.patch.object(cli, "migrate_state_file"),
-            mock.patch.object(cli, "save_json"),
+            mock.patch.object(cli, "save_state"),
             mock.patch.object(cli, "state_lock"),
             mock.patch.object(cli, "install_files", return_value=True) as inst,
         ):
@@ -383,7 +383,7 @@ class RestartUnitsWiringTest(unittest.TestCase):
             mock.patch.object(cli, "env_export_process"),
             mock.patch.object(cli, "load_json", return_value=state),
             mock.patch.object(cli, "migrate_state_file"),
-            mock.patch.object(cli, "save_json"),
+            mock.patch.object(cli, "save_state"),
             mock.patch.object(cli, "state_lock"),
         ):
             return cli._deploy(config, "/tmp", ("launchd",), daemons=daemons)
@@ -433,7 +433,7 @@ class RestartUnitsWiringTest(unittest.TestCase):
                 mock.patch.object(cli, "env_export_process"),
                 mock.patch.object(cli, "load_json", return_value=state),
                 mock.patch.object(cli, "migrate_state_file"),
-                mock.patch.object(cli, "save_json"),
+                mock.patch.object(cli, "save_state"),
                 mock.patch.object(cli, "state_lock"),
                 mock.patch.object(cli, "install_launchd", side_effect=fake_install),
                 mock.patch("tools.user.fetch._open", return_value=io.BytesIO(b"bin")),
@@ -512,7 +512,7 @@ class SkillsGatingTest(unittest.TestCase):
         with (
             mock.patch.object(cli, "load_json", return_value=state),
             mock.patch.object(cli, "migrate_state_file"),
-            mock.patch.object(cli, "save_json"),
+            mock.patch.object(cli, "save_state"),
             mock.patch.object(cli, "state_lock"),
             mock.patch.object(cli, "install_skills", return_value=True) as install,
         ):
@@ -705,7 +705,7 @@ class UserDeploySystemKeysTest(unittest.TestCase):
             mock.patch.object(defaults.DefaultsCLI, "for_host", return_value=fake.cli()),
             mock.patch.object(cli, "load_json", return_value={}),
             mock.patch.object(cli, "migrate_state_file"),
-            mock.patch.object(cli, "save_json"),
+            mock.patch.object(cli, "save_state"),
             mock.patch.object(cli, "state_lock"),
             mock.patch("tools.state.load_json", return_value={}),
             mock.patch.object(cli.click, "prompt") as prompt,
@@ -1406,7 +1406,7 @@ class DeployOrderTest(unittest.TestCase):
             "env_export_process": None,
             "load_json": {},
             "migrate_state_file": None,
-            "save_json": None,
+            "save_state": None,
             "state_lock": mock.MagicMock(),
             "install_files": True,
             "install_ollama_models": True,

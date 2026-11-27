@@ -457,7 +457,7 @@ class GatingTest(unittest.TestCase):
         with (
             mock.patch.object(cli, "load_json", return_value=state),
             mock.patch.object(cli, "migrate_state_file"),
-            mock.patch.object(cli, "save_json"),
+            mock.patch.object(cli, "save_state"),
             mock.patch.object(cli, "state_lock"),
             mock.patch.object(cli, "install_mgmt", return_value=True) as install,
         ):

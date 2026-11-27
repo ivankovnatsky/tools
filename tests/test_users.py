@@ -647,7 +647,7 @@ class WiringTest(unittest.TestCase):
         with (
             mock.patch.object(cli, "load_json", return_value={}),
             mock.patch.object(cli, "migrate_state_file"),
-            mock.patch.object(cli, "save_json"),
+            mock.patch.object(cli, "save_state"),
             mock.patch.object(cli, "state_lock"),
             mock.patch.object(cli, "install_users", return_value=True) as inst,
         ):
@@ -672,7 +672,7 @@ class WiringTest(unittest.TestCase):
             mock.patch.object(cli, "load_json", return_value={"root": state}),
             mock.patch.object(cli, "migrate_state_schema", side_effect=lambda s: s),
             mock.patch.object(cli, "migrate_state_file"),
-            mock.patch.object(cli, "save_json"),
+            mock.patch.object(cli, "save_state"),
             mock.patch.object(cli, "state_lock"),
             mock.patch.object(cli, "install_users", return_value=True) as inst,
         ):
