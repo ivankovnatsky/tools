@@ -194,6 +194,29 @@ class GoRemovalTest(unittest.TestCase):
         self.assertTrue(success)
         self.assertEqual(state["go"]["packages"], {})
 
+    def test_removal_is_saved_when_install_cannot_start(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            (Path(temp_dir) / "rclone").touch()
+            state = {
+                "go": {
+                    "context": f"{temp_dir}|",
+                    "packages": {"rclone": {"path": str(Path(temp_dir) / "rclone")}},
+                }
+            }
+            packages = {"hey": {"source": "github.com/rakyll/hey"}}
+            for patch in (
+                mock.patch("tools.user.go._resolve_go_bin", return_value=None),
+                mock.patch("tools.user.go.shutil.which", return_value=None),
+            ):
+                with self.subTest(patch=patch.attribute):
+                    s = {"go": dict(state["go"])}
+                    (Path(temp_dir) / "rclone").touch()
+                    with patch:
+                        ok = install_go_packages(packages, {"goBin": temp_dir}, s)
+                    self.assertFalse(ok)
+                    self.assertFalse((Path(temp_dir) / "rclone").exists())
+                    self.assertNotIn("rclone", s["go"]["packages"])
+
 
 class GoReinstallTest(unittest.TestCase):
     def test_failed_reinstall_after_dir_change_is_retried(self):

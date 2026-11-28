@@ -2,10 +2,9 @@ import contextlib
 import fcntl
 import json
 import os
-import shutil
 import stat
 import tempfile
-from typing import Dict, Iterator, List, Optional
+from typing import Dict, Iterator, Optional
 
 from tools.log import Color, log
 
@@ -21,19 +20,6 @@ _OWNERSHIP_SECTIONS = {
     "flatpak": ("packages", "remotes"),
     "ollamaModels": ("installed",),
 }
-
-LEGACY_STATE_DIRS = [
-    "manual-packages",  # Original name, renamed to "tools" in 2026-01
-]
-
-# Full legacy state file paths, tried in order. Used when the state
-# file was relocated into a different parent directory (e.g. moving
-# out of ~/.config/ into the XDG state dir).
-# Each entry is expanded with os.path.expanduser at lookup time.
-LEGACY_STATE_FILES: List[str] = [
-    "~/.config/home-manager/tools/state.json",
-    "~/.config/home-manager/manual-packages/state.json",
-]
 
 
 def _remove_if_dir(path: str):
@@ -251,50 +237,6 @@ def migrate_state_schema(state: Dict) -> Dict:
     return state
 
 
-def _legacy_state_file(new_state_file: str) -> Optional[str]:
-    """First legacy state file: sibling-directory renames, then full-path relocations
-    (e.g. ~/.config/home-manager/tools/state.json before ~/.local/state/tools/)."""
-    parent_dir = os.path.dirname(os.path.dirname(new_state_file))
-    state_filename = os.path.basename(new_state_file)
-    candidates = [os.path.join(parent_dir, d, state_filename) for d in LEGACY_STATE_DIRS]
-    candidates += [os.path.expanduser(t) for t in LEGACY_STATE_FILES]
-    for candidate in candidates:
-        if os.path.isfile(candidate) and os.path.abspath(candidate) != os.path.abspath(
-            new_state_file
-        ):
-            return candidate
-    return None
-
-
-def find_state_file(new_state_file: str) -> str:
-    """Return the path deploy would read after migration, without copying.
-
-    Read-only counterpart to `migrate_state_file` for `tools diff`: a
-    dry run must preview against the same state deploy will act on, but
-    must not relocate anything on disk.
-    """
-    if os.path.isfile(new_state_file):
-        return new_state_file
-    return _legacy_state_file(new_state_file) or new_state_file
-
-
-def migrate_state_file(new_state_file: str):
-    """Migrate state file from legacy locations to current location."""
-    _remove_if_dir(new_state_file)
-    if os.path.isfile(new_state_file):
-        return
-    old_state_file = _legacy_state_file(new_state_file)
-    if old_state_file:
-        _migrate(old_state_file, new_state_file)
-
-
-def _migrate(old_state_file: str, new_state_file: str):
-    log(
-        f"Migrating state file from {old_state_file} to {new_state_file}",
-        Color.YELLOW,
-    )
-    os.makedirs(os.path.dirname(new_state_file), exist_ok=True)
-    shutil.copy2(old_state_file, new_state_file)
-    # Out of every lookup path, so removing state.json later can't bring its records back.
-    os.replace(old_state_file, f"{old_state_file}.migrated")
-    log("State file migrated successfully", Color.GREEN)
+def migrate_state_file(state_file: str):
+    """Repair an empty directory squatting where the state file belongs."""
+    _remove_if_dir(state_file)

@@ -236,10 +236,12 @@ def install_go_packages(packages: Dict, paths: Dict, state: Dict, update: bool =
         go_bin = _resolve_go_bin(paths)
         if not go_bin:
             log("Failed to resolve Go install dir (no goBin, no go env GOPATH)", Color.RED)
+            _save_packages(state, state_pkgs, tracked)
             return False
         go_cmd = shutil.which("go")
         if not go_cmd:
             log("go binary not found on PATH, cannot install Go packages", Color.RED)
+            _save_packages(state, state_pkgs, tracked)
             return False
         go_env = _go_env(paths)
         # When goBin isn't pinned in config, propagate the resolved value
@@ -286,11 +288,15 @@ def install_go_packages(packages: Dict, paths: Dict, state: Dict, update: bool =
             old = tracked[pkg] if isinstance(tracked[pkg], dict) else {}
             tracked[pkg] = _go_entry(pkg_info, old.get("path"))
 
-    if tracked != state_pkgs:
-        state.setdefault("go", {})["packages"] = tracked
+    _save_packages(state, state_pkgs, tracked)
     state.setdefault("go", {})["context"] = context
 
     return success
+
+
+def _save_packages(state: Dict, state_pkgs: Dict, tracked: Dict):
+    if tracked != state_pkgs:
+        state.setdefault("go", {})["packages"] = tracked
 
 
 def _install_spec(pkg: str, pkg_info: Dict) -> str:

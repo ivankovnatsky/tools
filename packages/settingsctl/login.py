@@ -8,7 +8,13 @@ from pathlib import Path
 
 import click
 
-from common import is_macos, list_state_matches, quit_app, write_list_state
+from common import (
+    is_macos,
+    list_state,
+    list_state_matches,
+    quit_app,
+    write_list_state,
+)
 
 
 STATE = "login-items"
@@ -106,13 +112,23 @@ def login_set(target_apps: list[str]) -> bool:
                 print(f"Quit running app: {app}")
         else:
             ok = False
+    failed_adds = set()
     for app in sorted(to_add):
         if login_add(app):
             print(f"Added login item: {_app_name(app)}")
         else:
             ok = False
-    write_list_state(STATE, target_apps)
+            failed_adds.add(app)
+    write_list_state(STATE, [a for a in target_apps if a not in failed_adds])
     return ok
+
+
+def _forget_removed(removed: set[str]) -> None:
+    """Drop removed login items from the state file so a later add redoes them."""
+    managed = list_state(STATE)
+    kept = [a for a in managed if _app_name(a) not in removed]
+    if kept != managed:
+        write_list_state(STATE, kept)
 
 
 def register(cli):
@@ -175,18 +191,23 @@ def register(cli):
                 print("Error: specify app name(s) to remove", file=sys.stderr)
                 sys.exit(1)
             ok = True
+            removed = set()
             for app in app_list:
                 read, existing = login_list_status()
                 if not read:
+                    _forget_removed(removed)
                     print("Could not read login items", file=sys.stderr)
                     sys.exit(1)
                 if app not in existing:
                     print(f"Not a login item: {app}")
+                    removed.add(app)
                     continue
                 if login_remove(app):
                     print(f"Removed login item: {app}")
+                    removed.add(app)
                 else:
                     ok = False
+            _forget_removed(removed)
             if not ok:
                 sys.exit(1)
             return

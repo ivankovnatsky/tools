@@ -163,10 +163,8 @@ def _selection(scope, only) -> tuple[tuple[str, ...], selection.Only]:
 
 
 def _read_state(config: dict, root: bool) -> dict:
-    """The state a run would act on, read without migrating anything."""
-    from tools.state import find_state_file
-
-    state = migrate_state_schema(load_json(find_state_file(state_file_path(config))))
+    """The state a run would act on, read without repairing anything."""
+    state = migrate_state_schema(load_json(state_file_path(config)))
     return root_records(state) if root else state
 
 
@@ -333,7 +331,7 @@ def _sudo_deploy(
         if late:
             user = tuple(s for s in (scope or ALL_SECTIONS) if s not in late)
     if system and privilege.run_as_user(inv, lambda: _migrate_state(config_paths)) != 0:
-        # Root may write the state file first; a legacy one must be moved before that.
+        # Root must not be the one to create the user's state dir or lock file.
         log(f"Could not migrate {inv.login}'s state file; nothing deployed", Color.RED)
         sys.exit(1)
     if system:
@@ -402,7 +400,7 @@ def _sudo_deploy(
 
 
 def _migrate_state(config_paths: list[str]) -> int:
-    """As the user: move a legacy state file into place, as a user deploy does first."""
+    """As the user: create the state dir and lock and repair the state file path."""
     state_file = state_file_path(_load_merged_config(config_paths))
     with state_lock(state_file):
         migrate_state_file(state_file)
@@ -1234,11 +1232,9 @@ def plan(config, scope, only):
 @machine_option
 def status(config):
     """Show live status of managed launchd jobs (read-only)."""
-    from tools.state import find_state_file
-
     inv = _invoker()
     merged = _load_merged_config(list(config))
-    state = migrate_state_schema(load_json(find_state_file(state_file_path(merged))))
+    state = migrate_state_schema(load_json(state_file_path(merged)))
     if inv.root:
         state = root_records(state)
     try:

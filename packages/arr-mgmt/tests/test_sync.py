@@ -83,5 +83,68 @@ class SyncIndexerCredentialsTest(unittest.TestCase):
         self.assertEqual(self.sync([], {"username": "u"}), {"username": "u"})
 
 
+class FakeArr:
+    def __init__(self, items):
+        self.items = items
+        self.updates = []
+
+    def list_downloadclients(self):
+        return self.items
+
+    def list_applications(self):
+        return self.items
+
+    def update_downloadclient(self, item_id, data):
+        self.updates.append((item_id, data))
+
+    def update_application(self, item_id, data):
+        self.updates.append((item_id, data))
+
+
+class SyncMaskedSecretTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(sync, "CHANGES", [])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_downloadclient_update_keeps_masked_password(self):
+        current = {
+            "id": 3,
+            "name": "tx",
+            "fields": [
+                {"name": "host", "value": "old-host"},
+                {"name": "username", "value": "u"},
+                {"name": "password", "value": "real"},
+            ],
+        }
+        client = FakeArr([current])
+        desired = {"name": "tx", "host": "new-host", "username": "u"}
+        desired["password"] = "********"
+        with mock.patch("click.echo"):
+            sync._sync_downloadclients(client, [desired], "radarr", dry_run=False)
+        self.assertEqual(len(client.updates), 1)
+        fields = {f["name"]: f["value"] for f in client.updates[0][1]["fields"]}
+        self.assertEqual(fields["host"], "new-host")
+        self.assertEqual(fields["password"], "real")
+
+    def test_application_update_keeps_masked_api_key(self):
+        current = {
+            "id": 4,
+            "name": "Radarr",
+            "syncLevel": "addOnly",
+            "fields": [
+                {"name": "baseUrl", "value": "http://r"},
+                {"name": "apiKey", "value": "real"},
+            ],
+        }
+        client = FakeArr([current])
+        desired = {"name": "Radarr", "baseUrl": "http://r", "apiKey": "********"}
+        with mock.patch("click.echo"):
+            sync._sync_applications(client, [desired], dry_run=False)
+        self.assertEqual(len(client.updates), 1)
+        fields = {f["name"]: f["value"] for f in client.updates[0][1]["fields"]}
+        self.assertEqual(fields["apiKey"], "real")
+
+
 if __name__ == "__main__":
     unittest.main()

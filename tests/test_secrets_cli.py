@@ -53,7 +53,7 @@ class SecretsGatingTest(unittest.TestCase):
                 mock.patch.object(cli, "state_lock"),
             ):
                 self.assertFalse(cli._deploy(config, "/tmp"), config)
-            with mock.patch("tools.state.find_state_file", return_value="/nonexistent"):
+            with mock.patch("tools.state.state_file_path", return_value="/nonexistent"):
                 self.assertFalse(diff.show_diff(config, "/tmp"), config)
 
     def test_malformed_files_entry_confined_to_files(self):
@@ -78,7 +78,7 @@ class SecretsGatingTest(unittest.TestCase):
             self.assertEqual(calls, ["sops"], files)
             self.assertIn("files:", out.getvalue())
             with (
-                mock.patch("tools.state.find_state_file", return_value="/nonexistent"),
+                mock.patch("tools.state.state_file_path", return_value="/nonexistent"),
                 mock.patch.object(secrets_flow, "diff_sops", return_value=[]),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
@@ -136,7 +136,7 @@ class SecretsGatingTest(unittest.TestCase):
 
     def test_diff_skips_sops_when_absent(self):
         with mock.patch.object(sops, "Decryptor") as dec:
-            with mock.patch("tools.state.find_state_file", return_value="/nonexistent"):
+            with mock.patch("tools.state.state_file_path", return_value="/nonexistent"):
                 self.assertTrue(diff.show_diff({}, "/tmp"))
         dec.assert_not_called()
 
@@ -203,7 +203,7 @@ class GitReposFixture(unittest.TestCase):
             for p in self.patches():
                 stack.enter_context(p)
             stack.enter_context(
-                mock.patch("tools.state.find_state_file", return_value="/nonexistent")
+                mock.patch("tools.state.state_file_path", return_value="/nonexistent")
             )
             stack.enter_context(contextlib.redirect_stdout(out))
             diff.show_diff({**self.config, "stateFile": "/nonexistent"}, self.tmp, scope)

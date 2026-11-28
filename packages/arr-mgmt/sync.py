@@ -9,6 +9,8 @@ from clients import ArrClient, ProwlarrClient
 
 
 SECRET_KEYS = ("apiKey", "username", "password")
+# Servarr APIs return secrets as this placeholder instead of their value.
+MASKED = "********"
 
 # `sync --dry-run` exits with this when it would change something, 0 when not.
 PENDING_EXIT = 10
@@ -60,6 +62,11 @@ def _merge_fields(current_fields, new_fields):
         else:
             merged.append(dict(field))
     return merged
+
+
+def _unmasked(fields):
+    """Drop fields still holding the server's masked secret placeholder."""
+    return [f for f in fields if f["value"] != MASKED]
 
 
 def _build_transmission_fields(config, category_field="movieCategory"):
@@ -214,7 +221,7 @@ def _sync_downloadclients(
             for field in new_fields:
                 field_name = field["name"]
                 if field_name == "password":
-                    if desired["password"] != "********":
+                    if desired["password"] != MASKED:
                         needs_update = True
                         update_parts.append("password")
                 elif field_name in current_fields:
@@ -228,7 +235,7 @@ def _sync_downloadclients(
                     # Build full update payload
                     update_data = current.copy()
                     update_data["fields"] = _merge_fields(
-                        current.get("fields", []), new_fields
+                        current.get("fields", []), _unmasked(new_fields)
                     )
                     client.update_downloadclient(current["id"], update_data)
             else:
@@ -319,7 +326,7 @@ def _sync_applications(client: ProwlarrClient, desired_apps: list, dry_run: bool
             for field in new_fields:
                 field_name = field["name"]
                 if field_name == "apiKey":
-                    if desired["apiKey"] != "********":
+                    if desired["apiKey"] != MASKED:
                         needs_update = True
                         update_parts.append("apiKey")
                 elif field_name in current_fields:
@@ -338,7 +345,7 @@ def _sync_applications(client: ProwlarrClient, desired_apps: list, dry_run: bool
                     update_data = current.copy()
                     update_data["syncLevel"] = desired.get("syncLevel", "fullSync")
                     update_data["fields"] = _merge_fields(
-                        current.get("fields", []), new_fields
+                        current.get("fields", []), _unmasked(new_fields)
                     )
                     client.update_application(current["id"], update_data)
             else:
@@ -427,7 +434,7 @@ def _sync_indexers(client: ProwlarrClient, desired_indexers: list, dry_run: bool
                 if current_username != desired["username"]:
                     needs_update = True
                     update_parts.append("username")
-            if "password" in desired and desired["password"] != "********":
+            if "password" in desired and desired["password"] != MASKED:
                 needs_update = True
                 update_parts.append("password")
 
@@ -441,7 +448,7 @@ def _sync_indexers(client: ProwlarrClient, desired_indexers: list, dry_run: bool
                     credentials = [
                         {"name": key, "value": desired[key]}
                         for key in ("username", "password")
-                        if key in desired and desired[key] != "********"
+                        if key in desired and desired[key] != MASKED
                     ]
                     if credentials:
                         update_data["fields"] = _merge_fields(

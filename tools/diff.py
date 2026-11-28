@@ -633,7 +633,6 @@ def show_diff(
     With ``update``, also what `deploy --update` upgrades, pulls, refetches and reruns.
     """
     from tools.state import (
-        find_state_file,
         load_json,
         migrate_state_schema,
         root_records,
@@ -642,9 +641,7 @@ def show_diff(
 
     view = selection.view(only or {}, config, config_dir)
     if root:
-        state = root_records(
-            migrate_state_schema(load_json(find_state_file(state_file_path(config))))
-        )
+        state = root_records(migrate_state_schema(load_json(state_file_path(config))))
         if view and not _hide(view, state):
             return False
         return _print_sections(
@@ -659,11 +656,7 @@ def show_diff(
         )
 
     state = {}
-    state_file = os.path.expanduser(config.get("stateFile") or "~/.local/state/tools/state.json")
-    # Read the same state deploy would act on — including a not-yet-migrated
-    # legacy location — but without copying anything: diff is a dry run and
-    # must not modify the filesystem.
-    state_file = find_state_file(state_file)
+    state_file = state_file_path(config)
     if os.path.exists(state_file):
         state = migrate_state_schema(load_json(state_file))
     full, full_state = config, state
