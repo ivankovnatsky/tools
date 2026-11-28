@@ -44,7 +44,7 @@ from tools.log import Color, log
 from tools.util import run_command
 
 KEYS = ("uid", "shell", "create", "trashHome")
-LINUX_KEYS = ("uid", "shell", "create", "home", "groups", "linger")
+LINUX_KEYS = ("uid", "shell", "create", "home", "groups", "linger", "system", "createHome")
 LINUX_MIN_UID = 1000
 SHELLS_FILE = "/etc/shells"
 DSCL = "/usr/bin/dscl"
@@ -81,14 +81,17 @@ def _entry_errors(entry, linux: bool = False) -> List[str]:
         errors.append("shell: required")
     elif not isinstance(shell, str) or not os.path.isabs(shell) or "\n" in shell:
         errors.append("shell: must be an absolute path")
-    for key in ("create", "trashHome", "linger"):
+    for key in ("create", "trashHome", "linger", "system", "createHome"):
         if key in entry and not isinstance(entry[key], bool):
             errors.append(f"{key}: must be true or false")
     if linux:
         errors += _linux_entry_errors(entry)
-    if entry.get("create") is True:
+    if entry.get("create") is True and entry.get("system") is True:
+        if not isinstance(uid, int) or isinstance(uid, bool) or not 0 < uid < min_uid:
+            errors.append(f"create: a system user needs uid 1 to {min_uid - 1}")
+    elif entry.get("create") is True:
         if not isinstance(uid, int) or isinstance(uid, bool) or uid < min_uid:
-            hint = "; service users go in sysusers.d files" if linux else ""
+            hint = "; set system: true for a service user" if linux else ""
             errors.append(f"create: needs uid, at least {min_uid}{hint}")
     elif "trashHome" in entry:
         errors.append("trashHome: only applies with create: true")
@@ -116,6 +119,12 @@ def _linux_entry_errors(entry) -> List[str]:
             errors.append("groups: lists a group twice")
         elif any("," in g for g in groups):
             errors.append("groups: names must not contain ','")
+        elif entry.get("system") is True and "wheel" in groups:
+            errors.append("groups: a system user is never an admin; drop wheel")
+    if entry.get("system") is True and entry.get("create") is not True:
+        errors.append("system: only applies with create: true")
+    if "createHome" in entry and not (entry.get("system") is True and entry.get("create")):
+        errors.append("createHome: only applies with system: true and create: true")
     return errors
 
 

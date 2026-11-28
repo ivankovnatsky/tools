@@ -13,11 +13,17 @@ Config shape::
         shell: /bin/bash           # required for every user
         create: true               # useradd -m -U when missing
         home: /home/guest          # create only; default /home/NAME
+      immich:
+        uid: 950                   # a system user needs a uid below 1000
+        shell: /usr/bin/nologin    # system users skip the /etc/shells check
+        create: true
+        system: true               # useradd --system; never an admin
+        home: /var/lib/immich      # not made unless createHome: true
 
 Root only (`sudo tools deploy`); NixOS is skipped (its activation owns
-accounts). Service users and standalone groups belong in sysusers.d files
-written with `files` and `onChange: systemd-sysusers`, the way packages ship
-them; this section never runs systemd-sysusers.
+accounts). A system user is created and deleted like the others; its home
+is left alone unless `createHome: true`, and once recorded as created it
+never counts as a wheel member for the lockout guards.
 
 Groups and linger are undone only where tools did them: a group tools added
 that leaves `groups` (or the user leaves config) is removed with gpasswd -d,
@@ -55,6 +61,7 @@ USERADD = "/usr/sbin/useradd"
 USERMOD = "/usr/sbin/usermod"
 USERDEL = "/usr/sbin/userdel"
 GPASSWD = "/usr/bin/gpasswd"
+INSTALL = "/usr/bin/install"
 LOGINCTL = "/usr/bin/loginctl"
 PASSWD_FILE = "/etc/passwd"
 LINGER_DIR = "/var/lib/systemd/linger"
@@ -218,13 +225,16 @@ def plan_delete(spec: Dict, state: Optional[Dict], rec: Recorder, sys_: System, 
         if isinstance(uid, bool) or not isinstance(uid, int) or not isinstance(home, str):
             errors.append(f"{name}: malformed state record; not deleting")
             continue
-        why = sys_.protected(name, uid) or (
-            "is the last member of an admin group" if _last_admin(name, sys_, leaving) else None
+        pw = _exists(name, sys_)
+        system = r.get("system") is True and (pw is None or _is_system(name, None, state, sys_))
+        why = (base._protected(name, uid, 1) if system else sys_.protected(name, uid)) or (
+            "is the last member of an admin group"
+            if _last_admin(name, sys_, leaving, ignore=_system_accounts(spec, state, sys_))
+            else None
         )
         if why:
             errors.append(f"{name}: {why}; never deleted")
             continue
-        pw = _exists(name, sys_)
         if pw is None:
 
             def forget(name=name, uid=uid):
@@ -310,6 +320,10 @@ def _home_reusable(path: str, uid: int, sys_: System) -> Optional[bool]:
     return stat.S_ISDIR(st.st_mode) and st.st_uid == uid
 
 
+def _makes_home(entry: Dict) -> bool:
+    return entry.get("system") is not True or entry.get("createHome") is True
+
+
 def plan_create(spec: Dict, state: Optional[Dict], rec: Recorder, sys_: System, strict: bool):
     steps: List[Step] = []
     warnings: List[str] = []
@@ -323,7 +337,7 @@ def plan_create(spec: Dict, state: Optional[Dict], rec: Recorder, sys_: System, 
     allowed: Optional[List[str]] = None
     homes: Dict[str, List[str]] = {}
     for name, entry in spec.items():
-        if entry.get("create"):
+        if entry.get("create") and _makes_home(entry):
             home = os.path.realpath(entry.get("home", f"/home/{name}"))
             homes.setdefault(home, []).append(name)
     for name, entry in spec.items():
@@ -332,8 +346,22 @@ def plan_create(spec: Dict, state: Optional[Dict], rec: Recorder, sys_: System, 
         pw = _exists(name, sys_)
         if pw is not None:
             made = _dict(_records(state), "created").get(name)
-            if isinstance(made, dict) and made.get("uid") == pw.pw_uid:
-                if _home_reusable(made.get("home", ""), pw.pw_uid, sys_) is not True:
+            if isinstance(made, dict) and made.get("uid") == pw.pw_uid and _makes_home(entry):
+                home = made.get("home", "")
+                reuse = _home_reusable(home, pw.pw_uid, sys_)
+                if reuse is None and made.get("system") is True:
+                    # createHome turned on after useradd --system -M; make it like -m.
+                    bad = _non_root_ancestor(home, sys_)
+                    if bad:
+                        errors.append(
+                            f"{name}: {bad} is not a root-owned directory only root can"
+                            " write; not creating its home"
+                        )
+                        continue
+                    argv = [INSTALL, "-d", "-m", "0700", "-o", str(pw.pw_uid)]
+                    argv += ["-g", str(pw.pw_gid), home]
+                    steps.append(Step(f"  + create home {home} for {name}", argv))
+                elif reuse is not True:
                     errors.append(
                         f"{name}: home {made.get('home')} is missing or not owned by"
                         f" {name} (useradd failed part way?); create it by hand"
@@ -365,29 +393,32 @@ def plan_create(spec: Dict, state: Optional[Dict], rec: Recorder, sys_: System, 
             (errors if strict else warnings).append(msg)
             continue
         home = entry.get("home", f"/home/{name}")
-        sharing = homes[os.path.realpath(home)]
-        if len(sharing) > 1:
-            errors.append(f"{name}: home {home} is also {', '.join(sharing)}'s; not creating")
-            continue
-        bad = _non_root_ancestor(home, sys_)
-        if bad:
-            errors.append(
-                f"{name}: {bad} is not a root-owned directory only root can write; not creating"
-            )
-            continue
-        reuse = _home_reusable(home, uid, sys_)
-        if reuse is False or (reuse and old != name):
-            errors.append(f"{name}: {home} already exists; not creating")
-            continue
+        system = entry.get("system") is True
+        reuse = None
+        if _makes_home(entry):
+            sharing = homes[os.path.realpath(home)]
+            if len(sharing) > 1:
+                errors.append(f"{name}: home {home} is also {', '.join(sharing)}'s; not creating")
+                continue
+            bad = _non_root_ancestor(home, sys_)
+            if bad:
+                errors.append(
+                    f"{name}: {bad} is not a root-owned directory only root can write; not creating"
+                )
+                continue
+            reuse = _home_reusable(home, uid, sys_)
+            if reuse is False or (reuse and old != name):
+                errors.append(f"{name}: {home} already exists; not creating")
+                continue
         shell = entry["shell"]
-        if allowed is None:
+        if not system and allowed is None:
             try:
                 allowed = sys_.shells()
             except OSError as e:
                 errors.append(f"{name}: cannot read {base.SHELLS_FILE}: {e}")
                 allowed = []
                 continue
-        if shell not in allowed:
+        if not system and shell not in allowed:
             errors.append(f"{name}: shell {shell} is not listed in {base.SHELLS_FILE}")
             continue
         why = sys_.shell_error(shell, pwd.struct_passwd((name, "x", uid, -1, "", home, shell)))
@@ -398,18 +429,19 @@ def plan_create(spec: Dict, state: Optional[Dict], rec: Recorder, sys_: System, 
             errors.append(f"{name}: shell {shell} {why}; not creating")
             continue
         groups = list(entry.get("groups", []))
-        argv = [USERADD, "-u", str(uid), "-U", "-s", shell, "-d", home]
-        argv += ["-M"] if reuse else ["-m"]
+        argv = [USERADD] + (["--system"] if system else [])
+        argv += ["-u", str(uid), "-U", "-s", shell, "-d", home]
+        argv += ["-m"] if _makes_home(entry) and not reuse else ["-M"]
         if groups:
             argv += ["-G", ",".join(groups)]
         argv.append(name)
-        how = "reuse kept home" if reuse else "home"
+        how = "reuse kept home" if reuse else "home" if _makes_home(entry) else "home (not made)"
 
-        def made(name=name, uid=uid, home=home, groups=groups):
+        def made(name=name, uid=uid, home=home, groups=groups, system=system):
             prior = rec.created().get(name)
             if isinstance(prior, dict) and isinstance(prior.get("uid"), int):
                 rec.retired().setdefault(str(prior["uid"]), name)
-            rec.created()[name] = {"uid": uid, "home": home}
+            rec.created()[name] = {"uid": uid, "home": home, **({"system": True} if system else {})}
             rec.retired().pop(str(uid), None)
             for g in groups:
                 rec.add_group(name, g)
@@ -420,22 +452,63 @@ def plan_create(spec: Dict, state: Optional[Dict], rec: Recorder, sys_: System, 
             if pw is not None and pw.pw_uid == uid:
                 made()
 
-        row = f"  + create account {name} (uid {uid}, shell {shell}, {how} {home}, no password)"
+        kind = "system account" if system else "account"
+        row = f"  + create {kind} {name} (uid {uid}, shell {shell}, {how} {home}, no password)"
         steps.append(
             Step(row, argv, made, creates=name, gate=f"create:{name}", recover=partly_made)
         )
     return steps, warnings, errors
 
 
-def plan_shells(spec: Dict, sys_: System):
-    todo, warnings, errors = base.plan(
-        spec,
-        sys_.getpwnam,
-        shells=sys_.shells,
-        shell_error=sys_.shell_error,
-        local=sys_.local_uid,
+def _in_admin_group(pw, sys_: System) -> bool:
+    for g in SUDO_GROUPS:
+        gr = _group(g, sys_)
+        if gr is not None and (pw.pw_name in gr.gr_mem or pw.pw_gid == gr.gr_gid):
+            return True
+    return False
+
+
+def _is_system(name: str, entry: Optional[Dict], state: Optional[Dict], sys_: System) -> bool:
+    """True while tools created name with system: true, its live uid is that
+    record's and below 1000, it is in no admin group, and its config entry (None
+    once it left config) still says system: true. Only then are guards skipped."""
+    r = _dict(_records(state), "created").get(name)
+    pw = _exists(name, sys_)
+    return (
+        isinstance(r, dict)
+        and r.get("system") is True
+        and pw is not None
+        and pw.pw_uid == r.get("uid")
+        and 0 < pw.pw_uid < MIN_UID
+        and not _in_admin_group(pw, sys_)
+        and (entry is None or entry.get("system") is True)
     )
-    steps = [Step(row, [USERMOD, "-s", shell, name]) for row, name, shell in todo]
+
+
+def _system_accounts(spec: Dict, state: Optional[Dict], sys_: System) -> set:
+    """Configured accounts that count as system users (see _is_system)."""
+    return {n for n, e in spec.items() if _is_system(n, e, state, sys_)}
+
+
+def plan_shells(spec: Dict, state: Optional[Dict], sys_: System):
+    # Shells (nologin) of system users tools created skip /etc/shells.
+    ours = _system_accounts(spec, state, sys_)
+    system = {n: e for n, e in spec.items() if n in ours}
+    steps, warnings, errors = [], [], []
+    for part, shells in (
+        ({n: e for n, e in spec.items() if n not in system}, sys_.shells),
+        (system, lambda: [e["shell"] for e in system.values()]),
+    ):
+        todo, w, e = base.plan(
+            part,
+            sys_.getpwnam,
+            shells=shells,
+            shell_error=sys_.shell_error,
+            local=sys_.local_uid,
+        )
+        steps += [Step(row, [USERMOD, "-s", shell, name]) for row, name, shell in todo]
+        warnings += w
+        errors += e
     return steps, warnings, errors
 
 
@@ -448,10 +521,12 @@ def _uid_ok(name: str, entry: Dict, pw, state: Optional[Dict]) -> bool:
     return "uid" not in entry or pw.pw_uid == entry["uid"]
 
 
-def _last_admin(name: str, sys_: System, leaving=None, groups=SUDO_GROUPS) -> bool:
+def _last_admin(
+    name: str, sys_: System, leaving=None, groups=SUDO_GROUPS, ignore=frozenset()
+) -> bool:
     """True when name is the only existing non-root member (listed or by primary gid)
     of an existing wheel group left once the members in leaving ({group: names}
-    already planned out) go."""
+    already planned out) go. Accounts in ignore (tools' system users) never count."""
     for g in groups:
         gr = _group(g, sys_)
         if gr is None:
@@ -459,7 +534,7 @@ def _last_admin(name: str, sys_: System, leaving=None, groups=SUDO_GROUPS) -> bo
         listed = [_exists(m, sys_) for m in gr.gr_mem]
         accounts = [p for p in listed if p is not None]
         accounts += [p for p in sys_.getpwall() if p.pw_gid == gr.gr_gid]
-        members = {p.pw_name for p in accounts if p.pw_uid != 0}
+        members = {p.pw_name for p in accounts if p.pw_uid != 0 and p.pw_name not in ignore}
         gone = (leaving or {}).get(g, set()) | {name}
         if name in members and not members - gone:
             return True
@@ -487,6 +562,7 @@ def plan_groups(
     warnings: List[str] = []
     errors: List[str] = []
     recorded = _dict(_records(state), "groups")
+    system_accounts = _system_accounts(spec, state, sys_)
     names = list(spec) + [n for n in recorded if n not in spec and n not in deleting]
     for name in names:
         entry = spec.get(name, {})
@@ -535,13 +611,14 @@ def plan_groups(
                     )
                 )
                 continue
-            if g in SUDO_GROUPS and _invoker_login() in (name, None):
+            admin = g in SUDO_GROUPS and name not in system_accounts
+            if admin and _invoker_login() in (name, None):
                 errors.append(
                     f"{name}: not removing the invoking user from {g} (sudo lockout);"
                     f" run gpasswd -d {name} {g} by hand"
                 )
                 continue
-            if g in SUDO_GROUPS and _last_admin(name, sys_, leaving, (g,)):
+            if admin and _last_admin(name, sys_, leaving, (g,), system_accounts):
                 errors.append(f"{name}: is the last member of {g}; not removing (sudo lockout)")
                 continue
             leaving.setdefault(g, set()).add(name)
@@ -627,7 +704,7 @@ def plan_all(
     deleting = {n for n in _dict(_records(state), "created") if n not in spec}
     for s, w, e in (
         plan_create(spec, state, rec, sys_, strict),
-        plan_shells(spec, sys_),
+        plan_shells(spec, state, sys_),
         plan_groups(spec, state, rec, sys_, strict, deleting, leaving),
     ):
         steps += s

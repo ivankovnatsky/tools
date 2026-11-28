@@ -1208,8 +1208,9 @@ users:
 ### users on Linux
 
 On Linux (not NixOS, whose activation owns accounts) the same section takes
-`uid`, `shell`, `create`, `home`, `groups` and `linger`; `trashHome` is an
-error there.
+`uid`, `shell`, `create`, `home`, `groups`, `linger`, `system` and
+`createHome`; `trashHome` is an error there, and `system`/`createHome` are
+errors on macOS.
 
 ```yaml
 users:
@@ -1223,22 +1224,27 @@ users:
     shell: /bin/bash
     create: true               # useradd -m -U, no password
     home: /home/guest          # create only; default /home/NAME
+  immich:
+    uid: 950                   # system users: 1 to 999
+    shell: /usr/bin/nologin    # set explicitly; not checked against /etc/shells
+    create: true               # useradd --system -U -M
+    system: true
+    home: /var/lib/immich      # written to passwd only
+    # createHome: true         # make the home like a normal user's (useradd -m)
 ```
 
-- Service users and standalone groups go in sysusers.d files, the way
-  packages ship them (sysusers.d is not meant for human users); `users`
-  never runs systemd-sysusers:
-
-  ```yaml
-  files:
-    - source: etc/sysusers.d/desktop.conf
-      target: /etc/sysusers.d/desktop.conf
-      onChange: systemd-sysusers
-  ```
-
-  sysusers never changes or deletes existing entries, so a removed line
-  leaves its user or group. Put memberships in groups that file adds in the
-  file too (`m USER GROUP`), so they don't depend on when the hook runs.
+- `system: true` marks a service account, kept here with every other user.
+  It needs `create: true` and is made with `useradd --system` and the given uid
+  (below 1000), and created, recorded and deleted like other created
+  accounts (retired uid, sessions check, `userdel` without `-r`). Its home is
+  only written to passwd unless `createHome: true`, which applies the normal
+  home rules and `-m`. Once tools has created it, its shell skips the
+  `/etc/shells` check but must exist. App data folders are not part of this: write them as
+  `/etc/tmpfiles.d` files with `files`.
+- A system user is never an admin: `groups` may not list `wheel`, and an
+  account tools' state records as a created system user never counts as a
+  `wheel` member for the lockout guards, nor is protected by them. Every
+  other account counts, whatever its uid.
 - Groups and linger tools set are recorded in root's state and undone when
   they leave config (or the user does); `linger: false` disables linger either
   way. Memberships and linger set by hand stay. A missing group fails
@@ -1256,7 +1262,7 @@ users:
   must be an existing root-owned directory no other account can write (never
   inside another account's home or a world-writable dir like `/tmp`).
 - No rollback, so a possible lockout stops with an error: root, uids below
-  1000, the current user, `SUDO_USER` and the last member of `wheel` are never
+  1000 (except system users tools created), the current user, `SUDO_USER` and the last member of `wheel` are never
   deleted; the invoking user and a last member are never removed from
   `wheel`, the only group treated as admin. On distros that use `sudo`
   (Debian, Ubuntu) the guard does not protect that group.

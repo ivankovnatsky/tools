@@ -608,6 +608,163 @@ class CreateDeleteTest(LinuxCase):
         self.assertEqual(self.install(GUEST, None, fake), (False, []))
 
 
+NOLOGIN = "/usr/bin/nologin"
+IMMICH = {
+    "immich": {
+        "uid": 950, "shell": NOLOGIN, "create": True, "system": True, "home": "/var/lib/immich"
+    }
+}  # fmt: skip
+USERADD_IMMICH = [
+    "/usr/sbin/useradd", "--system", "-u", "950", "-U", "-s", NOLOGIN, "-d", "/var/lib/immich"
+]  # fmt: skip
+
+
+class SystemUserTest(LinuxCase):
+    def test_parse(self):
+        self.assertEqual(users.parse(IMMICH, linux=True), (IMMICH, []))
+        for entry in (
+            {"system": True, "create": True},
+            {"uid": 950, "system": True},
+            {"system": True},
+            {"uid": 0, "system": True, "create": True},
+            {"uid": 1000, "system": True, "create": True},
+            {"uid": 950, "system": True, "create": True, "groups": ["wheel"]},
+            {"uid": 950, "system": "yes", "create": True},
+            {"uid": 950, "create": True, "createHome": True},
+            {"uid": 950, "system": True, "createHome": True},
+            {"uid": 1001, "create": True, "createHome": True},
+        ):
+            raw = {"svc": {"shell": NOLOGIN, **entry}}
+            self.assertTrue(users.parse(raw, linux=True)[1], entry)
+
+    def test_rejected_on_macos(self):
+        self.assertTrue(users.parse(IMMICH)[1])
+
+    def test_create_with_useradd_system_keeps_home_alone(self):
+        # /var/lib/immich exists (owned by someone else) and nologin is not in /etc/shells.
+        fake = Fake([account()], homes={"/var/lib/immich": (0o40755, 0)})
+        state = {}
+        self.assertEqual(
+            self.diff(IMMICH, state, fake),
+            [
+                "  + create system account immich (uid 950, shell /usr/bin/nologin,"
+                " home (not made) /var/lib/immich, no password)"
+            ],
+        )
+        ok, commands = self.install(IMMICH, state, fake)
+        self.assertEqual((ok, commands), (True, [USERADD_IMMICH + ["-M", "immich"]]))
+        self.assertEqual(
+            state["users"]["created"],
+            {"immich": {"uid": 950, "home": "/var/lib/immich", "system": True}},
+        )
+
+    def test_create_home_when_asked(self):
+        raw = {"immich": {**IMMICH["immich"], "createHome": True}}
+        homes = {"/var": (0o40755, 0), "/var/lib": (0o40755, 0)}
+        ok, commands = self.install(raw, {}, Fake([account()], homes=homes))
+        self.assertEqual((ok, commands), (True, [USERADD_IMMICH + ["-m", "immich"]]))
+        homes["/var/lib/immich"] = (0o40755, 0)
+        self.assertEqual(self.install(raw, {}, Fake([account()], homes=homes)), (False, []))
+
+    def test_system_without_create_is_config_error(self):
+        fake = Fake([account("root", 0), account()])
+        for name in ("root", "jane"):
+            raw = {name: {"shell": NOLOGIN, "system": True}}
+            self.assertEqual(self.install(raw, {}, fake), (False, []), name)
+
+    def test_only_created_system_users_skip_etc_shells(self):
+        fake = Fake([account(), account("immich", 950, shell=BASH)])
+        made = {"immich": {"uid": 950, "home": "/var/lib/immich", "system": True}}
+        ok, commands = self.install(IMMICH, {"users": {"created": dict(made)}}, fake)
+        self.assertEqual((ok, commands), (True, [["/usr/sbin/usermod", "-s", NOLOGIN, "immich"]]))
+        self.assertEqual(self.install(IMMICH, {}, fake), (False, []))
+
+    def test_create_home_turned_on_later(self):
+        raw = {"immich": {**IMMICH["immich"], "createHome": True}}
+        made = {"immich": {"uid": 950, "home": "/var/lib/immich", "system": True}}
+        homes = {"/var": (0o40755, 0), "/var/lib": (0o40755, 0)}
+        fake = Fake([account(), account("immich", 950, shell=NOLOGIN, gid=960)], homes=homes)
+        ok, commands = self.install(raw, {"users": {"created": dict(made)}}, fake)
+        mkdir = ["/usr/bin/install", "-d", "-m", "0700", "-o", "950", "-g", "960"]
+        self.assertEqual((ok, commands), (True, [mkdir + ["/var/lib/immich"]]))
+        fake.homes["/var/lib/immich"] = (0o40700, 950)
+        self.assertEqual(self.install(raw, {"users": {"created": dict(made)}}, fake), (True, []))
+
+    def test_delete_like_other_users(self):
+        fake = Fake([account(), account("immich", 950, shell=NOLOGIN)])
+        made = {"immich": {"uid": 950, "home": "/var/lib/immich", "system": True}}
+        state = {"users": {"created": dict(made)}}
+        self.assertEqual(self.install({}, state, fake), (True, [["/usr/sbin/userdel", "immich"]]))
+        self.assertEqual(state["users"]["retired"], {"950": "immich"})
+        state = {"users": {"created": {"immich": {"uid": 950, "home": "/var/lib/immich"}}}}
+        self.assertEqual(self.install({}, state, fake), (False, []))
+
+    def test_ex_system_user_in_wheel_keeps_guards(self):
+        made = {"svc": {"uid": 950, "home": "/x", "system": True}}
+        svc = {"uid": 950, "shell": NOLOGIN, "create": True, "system": True, "home": "/x"}
+        fake = Fake([account(), account("svc", 950, shell=NOLOGIN)], [group("wheel", 998, "svc")])
+        state = {"users": {"created": dict(made), "groups": {"svc": ["wheel"]}}}
+        self.assertEqual(self.install({"svc": svc}, state, fake), (False, []))
+        state = {"users": {"created": dict(made)}}
+        self.assertEqual(self.install({}, state, fake), (False, []))
+        self.assertIn("svc", state["users"]["created"])
+
+    def test_stale_system_record_not_trusted(self):
+        fake = Fake(
+            [account("bob", 1001), account("svc", 1002)], [group("wheel", 998, "bob", "svc")]
+        )
+        made = {"svc": {"uid": 1002, "home": "/x", "system": True}}
+        state = {"users": {"created": made, "groups": {"bob": ["wheel"]}}}
+        raw = {"bob": {"shell": BASH, "groups": []}, "svc": {"shell": BASH}}
+        self.assertEqual(
+            self.install(raw, state, fake), (True, [["/usr/bin/gpasswd", "-d", "bob", "wheel"]])
+        )
+        fake = Fake([account("bob", 1001), account("svc", 1002)], [group("wheel", 998, "svc")])
+        state = {"users": {"created": dict(made), "groups": {"svc": ["wheel"]}}}
+        self.assertEqual(
+            self.install({"svc": {"shell": BASH, "groups": []}}, state, fake), (False, [])
+        )
+
+    def test_delete_counts_system_record_in_wheel(self):
+        fake = Fake(
+            [account(), account("bob", 1001), account("svc", 950)],
+            [group("wheel", 998, "bob", "svc")],
+        )
+        made = {
+            "bob": {"uid": 1001, "home": "/home/bob"},
+            "svc": {"uid": 950, "home": "/x", "system": True},
+        }
+        svc = {"uid": 950, "shell": BASH, "create": True, "system": True, "home": "/x"}
+        state = {"users": {"created": made}}
+        ok, commands = self.install({"svc": svc}, state, fake)
+        self.assertEqual(commands, [["/usr/sbin/userdel", "bob"]])
+
+    def test_low_uid_admin_still_counts(self):
+        fake = Fake(
+            [account("bob", 1001), account("admin", 999)], [group("wheel", 998, "bob", "admin")]
+        )
+        state = {"users": {"groups": {"admin": ["wheel"]}}}
+        ok, commands = self.install({"admin": {"shell": BASH, "groups": []}}, state, fake)
+        self.assertEqual((ok, commands), (True, [["/usr/bin/gpasswd", "-d", "admin", "wheel"]]))
+        fake = Fake([account("admin", 999), account("bob", 1001)], [group("wheel", 998, "admin")])
+        state = {"users": {"groups": {"admin": ["wheel"]}}}
+        self.assertEqual(
+            self.install({"admin": {"shell": BASH, "groups": []}}, state, fake), (False, [])
+        )
+        fake = Fake([account("admin", 999), account("bob", 1001)], [group("wheel", 998, "admin")])
+        state = {"users": {"groups": {"bob": ["wheel"]}}}
+        fake.groups["wheel"] = group("wheel", 998, "admin", "bob")
+        self.assertEqual(
+            self.install({"bob": {"shell": BASH, "groups": []}}, state, fake),
+            (True, [["/usr/bin/gpasswd", "-d", "bob", "wheel"]]),
+        )
+
+    def test_delete_system_user(self):
+        fake = Fake([account(), account("svc", 950)], [group("wheel", 998)])
+        state = {"users": {"created": {"svc": {"uid": 950, "home": "/x", "system": True}}}}
+        self.assertEqual(self.install({}, state, fake), (True, [["/usr/sbin/userdel", "svc"]]))
+
+
 class PlatformTest(LinuxCase):
     def test_nixos_skips(self):
         with mock.patch.object(users_linux, "is_nixos", return_value=True):
