@@ -106,30 +106,33 @@ class ParseTest(unittest.TestCase):
     def test_linux_keys(self):
         raw = {
             "jane": {"uid": 1000, "shell": FISH, "groups": ["wheel"], "linger": True},
-            "guest": {"uid": 1001, "create": True, "home": "/srv/guest"},
+            "guest": {"uid": 1001, "shell": BASH, "create": True, "home": "/srv/guest"},
         }
         self.assertEqual(users.parse(raw, linux=True), (raw, []))
 
     def test_linux_errors(self):
         for raw in (
-            {"g": {"uid": 1001, "create": True, "trashHome": True}},
-            {"g": {"uid": 999, "create": True}},
+            {"g": {"uid": 1001, "shell": BASH, "create": True, "trashHome": True}},
+            {"g": {"uid": 999, "shell": BASH, "create": True}},
             {"g": {"uid": 1001, "home": "/x"}},
-            {"g": {"uid": 1001, "create": True, "home": "rel"}},
-            {"g": {"uid": 1001, "create": True, "home": "/"}},
-            {"g": {"uid": 1001, "create": True, "home": "/a/../b"}},
-            {"g": {"groups": "wheel"}},
-            {"g": {"groups": ["wheel", "wheel"]}},
-            {"g": {"groups": ["-x"]}},
-            {"g": {"groups": ["a,b"]}},
-            {"g": {"linger": "yes"}},
+            {"g": {"uid": 1001, "shell": BASH, "create": True, "home": "rel"}},
+            {"g": {"uid": 1001, "shell": BASH, "create": True, "home": "/"}},
+            {"g": {"uid": 1001, "shell": BASH, "create": True, "home": "/a/../b"}},
+            {"g": {"shell": BASH, "groups": "wheel"}},
+            {"g": {"shell": BASH, "groups": ["wheel", "wheel"]}},
+            {"g": {"shell": BASH, "groups": ["-x"]}},
+            {"g": {"shell": BASH, "groups": ["a,b"]}},
+            {"g": {"shell": BASH, "linger": "yes"}},
         ):
             spec, errors = users.parse(raw, linux=True)
             self.assertEqual(spec, {}, raw)
             self.assertTrue(errors, raw)
 
     def test_linux_keys_rejected_on_macos(self):
-        for raw in ({"g": {"groups": ["staff"]}}, {"g": {"linger": True}}):
+        for raw in (
+            {"g": {"shell": BASH, "groups": ["staff"]}},
+            {"g": {"shell": BASH, "linger": True}},
+        ):
             self.assertTrue(users.parse(raw)[1], raw)
 
     def test_local_uid_reads_passwd_file(self):
@@ -167,15 +170,15 @@ class ShellGroupsLingerTest(LinuxCase):
         fake = Fake(
             [account("bob", 1001)], [group("video", 985, "bob"), group("audio", 986, "bob")]
         )
-        state = {"users": {"groups": {"bob": ["video"]}}}
-        ok, commands = self.install({"bob": {"groups": []}}, state, fake)
+        state = {"users": {"shell": BASH, "groups": {"bob": ["video"]}}}
+        ok, commands = self.install({"bob": {"shell": BASH, "groups": []}}, state, fake)
         self.assertTrue(ok)
         self.assertEqual(commands, [["/usr/bin/gpasswd", "-d", "bob", "video"]])
         self.assertEqual(state["users"]["groups"], {})
 
     def test_user_leaving_config_drops_tools_groups_and_linger(self):
         fake = Fake([account("bob", 1001)], [group("video", 985, "bob")], linger=["bob"])
-        state = {"users": {"groups": {"bob": ["video"]}, "linger": ["bob"]}}
+        state = {"users": {"shell": BASH, "groups": {"bob": ["video"]}, "linger": ["bob"]}}
         ok, commands = self.install({}, state, fake)
         self.assertTrue(ok)
         self.assertEqual(
@@ -189,21 +192,23 @@ class ShellGroupsLingerTest(LinuxCase):
 
     def test_hand_set_linger_kept_unless_false(self):
         fake = Fake([account()], linger=["jane"])
-        self.assertEqual(self.install({"jane": {"uid": 1000}}, {}, fake), (True, []))
-        ok, commands = self.install({"jane": {"linger": False}}, {}, fake)
+        self.assertEqual(self.install({"jane": {"uid": 1000, "shell": BASH}}, {}, fake), (True, []))
+        ok, commands = self.install({"jane": {"shell": BASH, "linger": False}}, {}, fake)
         self.assertEqual(commands, [["/usr/bin/loginctl", "disable-linger", "jane"]])
 
     def test_never_removes_invoker_from_wheel(self):
         fake = Fake([account()], [group("wheel", 998, "jane")])
-        state = {"users": {"groups": {"jane": ["wheel"]}}}
-        ok, commands = self.install({"jane": {"groups": []}}, state, fake)
+        state = {"users": {"shell": BASH, "groups": {"jane": ["wheel"]}}}
+        ok, commands = self.install({"jane": {"shell": BASH, "groups": []}}, state, fake)
         self.assertEqual((ok, commands), (False, []))
         self.assertEqual(state["users"]["groups"], {"jane": ["wheel"]})
 
     def test_never_removes_last_wheel_member(self):
         fake = Fake([account("bob", 1001)], [group("wheel", 998, "bob")])
-        state = {"users": {"groups": {"bob": ["wheel"]}}}
-        self.assertEqual(self.install({"bob": {"groups": []}}, state, fake), (False, []))
+        state = {"users": {"shell": BASH, "groups": {"bob": ["wheel"]}}}
+        self.assertEqual(
+            self.install({"bob": {"shell": BASH, "groups": []}}, state, fake), (False, [])
+        )
 
     def test_never_deletes_last_wheel_member(self):
         fake = Fake([account(), account("guest", 1001)], [group("wheel", 998, "guest")])
@@ -234,15 +239,21 @@ class ShellGroupsLingerTest(LinuxCase):
         fake = Fake(
             [account("root", 0), account("bob", 1001)], [group("wheel", 998, "root", "bob")]
         )
-        state = {"users": {"groups": {"bob": ["wheel"]}}}
-        self.assertEqual(self.install({"bob": {"groups": []}}, state, fake), (False, []))
+        state = {"users": {"shell": BASH, "groups": {"bob": ["wheel"]}}}
+        self.assertEqual(
+            self.install({"bob": {"shell": BASH, "groups": []}}, state, fake), (False, [])
+        )
 
     def test_never_removes_every_wheel_member_at_once(self):
         fake = Fake(
             [account("bob", 1001), account("carol", 1002)], [group("wheel", 998, "bob", "carol")]
         )
-        state = {"users": {"groups": {"bob": ["wheel"], "carol": ["wheel"]}}}
-        ok, commands = self.install({"bob": {"groups": []}, "carol": {"groups": []}}, state, fake)
+        state = {"users": {"shell": BASH, "groups": {"bob": ["wheel"], "carol": ["wheel"]}}}
+        ok, commands = self.install(
+            {"bob": {"shell": BASH, "groups": []}, "carol": {"shell": BASH, "groups": []}},
+            state,
+            fake,
+        )
         self.assertFalse(ok)
         self.assertEqual(commands, [["/usr/bin/gpasswd", "-d", "bob", "wheel"]])
 
@@ -271,34 +282,34 @@ class ShellGroupsLingerTest(LinuxCase):
                 "groups": {"carol": ["wheel"]},
             }
         }
-        ok, commands = self.install({"carol": {"groups": []}}, state, fake)
+        ok, commands = self.install({"carol": {"shell": BASH, "groups": []}}, state, fake)
         self.assertFalse(ok)
         self.assertEqual(commands, [["/usr/sbin/userdel", "bob"]])
 
-    def test_last_wheel_member_may_leave_sudo(self):
+    def test_sudo_group_is_not_admin(self):
         fake = Fake(
             [account(), account("bob", 1001)],
-            [group("wheel", 998, "bob"), group("sudo", 27, "bob", "jane")],
+            [group("wheel", 998, "bob"), group("sudo", 27, "bob")],
         )
-        state = {"users": {"groups": {"bob": ["sudo"]}}}
-        ok, commands = self.install({"bob": {"groups": []}}, state, fake)
+        state = {"users": {"shell": BASH, "groups": {"bob": ["sudo"]}}}
+        ok, commands = self.install({"bob": {"shell": BASH, "groups": []}}, state, fake)
         self.assertEqual((ok, commands), (True, [["/usr/bin/gpasswd", "-d", "bob", "sudo"]]))
 
     def test_missing_group_fails_deploy_warns_diff(self):
         fake = Fake([account()])
-        raw = {"jane": {"groups": ["media"]}}
+        raw = {"jane": {"shell": BASH, "groups": ["media"]}}
         self.assertEqual(self.install(raw, {}, fake), (False, []))
         self.assertEqual(self.diff(raw, {}, fake), ["  ? jane: no such group media"])
 
     def test_failed_step_keeps_record(self):
         fake = Fake([account("bob", 1001)], [group("video", 985, "bob")])
-        state = {"users": {"groups": {"bob": ["video"]}}}
+        state = {"users": {"shell": BASH, "groups": {"bob": ["video"]}}}
         ok, _ = self.install({}, state, fake, fail=[["/usr/bin/gpasswd", "-d", "bob", "video"]])
         self.assertFalse(ok)
         self.assertEqual(state["users"]["groups"], {"bob": ["video"]})
 
 
-GUEST = {"guest": {"uid": 1001, "create": True, "groups": ["video"], "linger": True}}
+GUEST = {"guest": {"uid": 1001, "shell": BASH, "create": True, "groups": ["video"], "linger": True}}
 
 
 class CreateDeleteTest(LinuxCase):
@@ -391,10 +402,14 @@ class CreateDeleteTest(LinuxCase):
     def test_vanished_account_uid_reserved_and_home_reused(self):
         fake = Fake([account()], homes={"/home/guest": (0o40700, 1001)})
         state = {"users": {"created": {"guest": {"uid": 1001, "home": "/home/guest"}}}}
-        ok, commands = self.install({"other": {"uid": 1001, "create": True}}, state, fake)
+        ok, commands = self.install(
+            {"other": {"uid": 1001, "shell": BASH, "create": True}}, state, fake
+        )
         self.assertEqual((ok, commands), (False, []))
         state = {"users": {"created": {"guest": {"uid": 1001, "home": "/home/guest"}}}}
-        ok, commands = self.install({"guest": {"uid": 1001, "create": True}}, state, fake)
+        ok, commands = self.install(
+            {"guest": {"uid": 1001, "shell": BASH, "create": True}}, state, fake
+        )
         self.assertTrue(ok)
         self.assertEqual(commands[0][-2:], ["-M", "guest"])
 
@@ -402,10 +417,14 @@ class CreateDeleteTest(LinuxCase):
         fake = Fake([account("bob", 1001)], [group("video", 985, "bob")])
         system = fake.system()
         system.local_uid = lambda _name: None
-        state = {"users": {"groups": {"bob": ["video"]}}}
+        state = {"users": {"shell": BASH, "groups": {"bob": ["video"]}}}
         with mock.patch.object(users_linux, "log"):
             ok = users_linux.install_users(
-                {"bob": {"groups": []}}, state, root=True, sys_=system, run=lambda c: (0, "", "")
+                {"bob": {"shell": BASH, "groups": []}},
+                state,
+                root=True,
+                sys_=system,
+                run=lambda c: (0, "", ""),
             )
         self.assertFalse(ok)
         self.assertEqual(state["users"]["groups"], {"bob": ["video"]})
@@ -451,7 +470,7 @@ class CreateDeleteTest(LinuxCase):
     def test_partial_useradd_is_recorded(self):
         fake = Fake([account()])
         state = {}
-        raw = {"guest": {"uid": 1001, "create": True}}
+        raw = {"guest": {"uid": 1001, "shell": BASH, "create": True}}
 
         def run(cmd, env=None, cwd=None):
             fake.accounts["guest"] = account("guest", 1001)
@@ -469,7 +488,7 @@ class CreateDeleteTest(LinuxCase):
     def test_vanished_account_recreated_with_new_uid_retires_old(self):
         fake = Fake([account()])
         state = {"users": {"created": {"guest": {"uid": 1001, "home": "/home/guest"}}}}
-        raw = {"guest": {"uid": 1005, "create": True, "home": "/home/guest2"}}
+        raw = {"guest": {"uid": 1005, "shell": BASH, "create": True, "home": "/home/guest2"}}
         ok, _ = self.install(raw, state, fake)
         self.assertTrue(ok)
         self.assertEqual(state["users"]["retired"], {"1001": "guest"})
@@ -518,7 +537,9 @@ class CreateDeleteTest(LinuxCase):
     def test_same_name_back_reuses_kept_home(self):
         fake = Fake([account()], homes={"/home/guest": (0o40700, 1001)})
         state = {"users": {"retired": {"1001": "guest", "1005": "guest"}}}
-        ok, commands = self.install({"guest": {"uid": 1001, "create": True}}, state, fake)
+        ok, commands = self.install(
+            {"guest": {"uid": 1001, "shell": BASH, "create": True}}, state, fake
+        )
         self.assertTrue(ok)
         self.assertEqual(
             commands[0],
@@ -541,41 +562,45 @@ class CreateDeleteTest(LinuxCase):
     def test_same_name_new_uid_keeps_old_uid_retired(self):
         fake = Fake([account()])
         state = {"users": {"retired": {"1001": "guest"}}}
-        ok, _ = self.install({"guest": {"uid": 1005, "create": True}}, state, fake)
+        ok, _ = self.install({"guest": {"uid": 1005, "shell": BASH, "create": True}}, state, fake)
         self.assertTrue(ok)
         self.assertEqual(state["users"]["retired"], {"1001": "guest"})
 
     def test_shared_home_refused(self):
         fake = Fake([account()])
         raw = {
-            "a": {"uid": 1001, "create": True},
-            "b": {"uid": 1002, "create": True, "home": "/home/a"},
+            "a": {"uid": 1001, "shell": BASH, "create": True},
+            "b": {"uid": 1002, "shell": BASH, "create": True, "home": "/home/a"},
         }
         self.assertEqual(self.install(raw, {}, fake), (False, []))
 
     def test_wheel_kept_when_invoker_unknown(self):
         fake = Fake([account("bob", 1001)], [group("wheel", 998, "bob")])
-        state = {"users": {"groups": {"bob": ["wheel"]}}}
+        state = {"users": {"shell": BASH, "groups": {"bob": ["wheel"]}}}
         with mock.patch.object(
             users_linux.privilege, "invoker", side_effect=privilege.SudoUserError("x")
         ):
-            self.assertEqual(self.install({"bob": {"groups": []}}, state, fake), (False, []))
+            self.assertEqual(
+                self.install({"bob": {"shell": BASH, "groups": []}}, state, fake), (False, [])
+            )
 
     def test_home_inside_user_home_refused(self):
         fake = Fake([account()], homes={"/home/jane": (0o40700, 1000)})
-        raw = {"guest": {"uid": 1001, "create": True, "home": "/home/jane/guest"}}
+        raw = {"guest": {"uid": 1001, "shell": BASH, "create": True, "home": "/home/jane/guest"}}
         self.assertEqual(self.install(raw, {}, fake), (False, []))
 
     def test_home_below_root_owned_dir_in_user_home_refused(self):
         homes = {"/home/jane": (0o40700, 1000), "/home/jane/x": (0o40755, 0)}
         fake = Fake([account()], homes=homes)
-        raw = {"guest": {"uid": 1001, "create": True, "home": "/home/jane/x/guest"}}
+        raw = {"guest": {"uid": 1001, "shell": BASH, "create": True, "home": "/home/jane/x/guest"}}
         self.assertEqual(self.install(raw, {}, fake), (False, []))
 
     def test_home_below_writable_root_dir_refused(self):
         for mode in (0o41777, 0o40777, 0o40775):
             fake = Fake([account()], homes={"/srv": (0o40755, 0), "/srv/accounts": (mode, 0)})
-            raw = {"guest": {"uid": 1001, "create": True, "home": "/srv/accounts/guest"}}
+            raw = {
+                "guest": {"uid": 1001, "shell": BASH, "create": True, "home": "/srv/accounts/guest"}
+            }
             self.assertEqual(self.install(raw, {}, fake), (False, []), oct(mode))
 
     def test_create_needs_state(self):

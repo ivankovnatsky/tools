@@ -37,12 +37,16 @@ def getpwnam_of(*accounts):
 class ParseTest(unittest.TestCase):
     def test_valid(self):
         self.assertEqual(users.parse(SERVER), (SERVER, []))
-        self.assertEqual(users.parse({"a": {"uid": 0}}), ({"a": {"uid": 0}}, []))
+        self.assertEqual(
+            users.parse({"a": {"uid": 0, "shell": "/bin/sh"}}),
+            ({"a": {"uid": 0, "shell": "/bin/sh"}}, []),
+        )
 
     def test_errors_hold_section(self):
         for raw in (
             [],
             {"jane": {}},
+            {"jane": {"uid": 502}},
             {"jane": {"uid": "502"}},
             {"jane": {"uid": True}},
             {"jane": {"uid": -1}},
@@ -224,7 +228,7 @@ class InstallTest(unittest.TestCase):
 
     def test_diff(self):
         getpwnam = getpwnam_of(account(), account("bob", 600))
-        raw = {**SERVER, "bob": {"uid": 601}, "eve": {"uid": 1}}
+        raw = {**SERVER, "bob": {"uid": 601, "shell": FISH}, "eve": {"uid": 1, "shell": FISH}}
         rows = users.diff_users(raw, root=True, getpwnam=getpwnam)
         self.assertEqual(
             rows,
@@ -239,7 +243,7 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(users.diff_users(raw, root=False, getpwnam=getpwnam), [])
 
 
-GUEST = {"guest": {"uid": 600, "create": True}}
+GUEST = {"guest": {"uid": 600, "shell": "/bin/zsh", "create": True}}
 GUEST_REC = {"uid": 600, "home": "/Users/guest", "trashHome": False}
 INVOKER = privilege.Invoker(True, 502, "/Users/jane", "jane")
 
@@ -254,18 +258,21 @@ def no_uid(uid):
 
 class CreateParseTest(unittest.TestCase):
     def test_valid(self):
-        raw = {"guest": {"uid": 600, "create": True, "trashHome": True}}
+        raw = {"guest": {"uid": 600, "shell": "/bin/zsh", "create": True, "trashHome": True}}
         self.assertEqual(users.parse(raw), (raw, []))
 
     def test_errors(self):
         for raw in (
-            {"guest": {"create": True}},
-            {"guest": {"uid": 500, "create": True}},
-            {"guest": {"uid": 600, "create": "yes"}},
+            {"guest": {"shell": "/bin/zsh", "create": True}},
+            {"guest": {"uid": 500, "shell": "/bin/zsh", "create": True}},
+            {"guest": {"uid": 600, "shell": "/bin/zsh", "create": "yes"}},
             {"guest": {"uid": 600, "trashHome": True}},
-            {"guest": {"uid": 600, "create": True, "trashHome": 1}},
-            {"guest": {"uid": 600, "create": True, "deleteHome": True}},
-            {"a": {"uid": 600, "create": True}, "b": {"uid": 600, "create": True}},
+            {"guest": {"uid": 600, "shell": "/bin/zsh", "create": True, "trashHome": 1}},
+            {"guest": {"uid": 600, "shell": "/bin/zsh", "create": True, "deleteHome": True}},
+            {
+                "a": {"uid": 600, "shell": "/bin/zsh", "create": True},
+                "b": {"uid": 600, "shell": "/bin/zsh", "create": True},
+            },
         ):
             spec, errors = users.parse(raw)
             self.assertEqual(spec, {}, raw)

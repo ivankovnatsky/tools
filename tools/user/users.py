@@ -8,6 +8,7 @@ Config shape::
         shell: /opt/homebrew/bin/fish   # set with dscl when it differs
       guest:
         uid: 600                        # required with create, at least 501
+        shell: /bin/zsh                 # required for every user
         create: true                    # create the account when missing
         trashHome: false                # on deletion, rename its home to /Users/.NAME.trash-TIME
 
@@ -52,7 +53,6 @@ CHMOD = "/bin/chmod"
 USERS_DIR = "/Users"
 MIN_UID = 501
 STAFF_GID = 20
-DEFAULT_SHELL = "/bin/zsh"
 ROOT_HINT = "run sudo tools deploy --scope users"
 
 
@@ -77,9 +77,9 @@ def _entry_errors(entry, linux: bool = False) -> List[str]:
     if "uid" in entry and (isinstance(uid, bool) or not isinstance(uid, int) or uid < 0):
         errors.append("uid: must be a non-negative integer")
     shell = entry.get("shell")
-    if "shell" in entry and (
-        not isinstance(shell, str) or not os.path.isabs(shell) or "\n" in shell
-    ):
+    if "shell" not in entry:
+        errors.append("shell: required")
+    elif not isinstance(shell, str) or not os.path.isabs(shell) or "\n" in shell:
         errors.append("shell: must be an absolute path")
     for key in ("create", "trashHome", "linger"):
         if key in entry and not isinstance(entry[key], bool):
@@ -313,7 +313,7 @@ def plan_create(
         if exists(home):
             errors.append(f"{name}: {home} already exists; not creating")
             continue
-        shell = entry.get("shell", DEFAULT_SHELL)
+        shell = entry["shell"]
         if allowed is None:
             try:
                 allowed = shells()

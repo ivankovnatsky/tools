@@ -1169,10 +1169,12 @@ users:
     shell: /opt/homebrew/bin/fish  # dscl . -create /Users/jane UserShell ...
   guest:
     uid: 600                       # required with create; 501 or higher
+    shell: /bin/zsh                # required for every user
     create: true                   # create when missing
     trashHome: false               # on deletion rename /Users/guest to /Users/.guest.trash-TIME
 ```
 
+- `shell` is required for every user; a user without it is a config error.
 - Runs in the sudo phase, after system `files` (which may write `/etc/shells`).
   Without sudo, `deploy` and `diff` read the accounts and print a note pointing
   at `sudo tools deploy --scope users`.
@@ -1186,10 +1188,9 @@ users:
 - `diff` checks the current `/etc/shells`, not one the same run's `files`
   section is about to write.
 - `create: true` creates a missing account with `dscl .`: the given uid,
-  primary group staff (20), `shell` (default `/bin/zsh`, must be in
-  `/etc/shells`) and home `/Users/NAME` made by `createhomedir`. It has no
-  password (`Password *`, login disabled); tools never handles passwords, so
-  set one yourself (`sudo passwd NAME`) if it should log in. Creation is
+  primary group staff (20), `shell` (must be in `/etc/shells`) and home
+  `/Users/NAME` made by `createhomedir`. It has no password (`Password *`,
+  login disabled); tools never handles passwords, so set one yourself (`sudo passwd NAME`) if it should log in. Creation is
   refused, and the section fails, when the name or uid is taken or
   `/Users/NAME` already exists.
 - Created accounts are recorded in root's state. Once one leaves config it is
@@ -1219,6 +1220,7 @@ users:
     linger: true               # loginctl enable-linger
   guest:
     uid: 1001                  # required with create; 1000 or higher
+    shell: /bin/bash
     create: true               # useradd -m -U, no password
     home: /home/guest          # create only; default /home/NAME
 ```
@@ -1254,9 +1256,10 @@ users:
   must be an existing root-owned directory no other account can write (never
   inside another account's home or a world-writable dir like `/tmp`).
 - No rollback, so a possible lockout stops with an error: root, uids below
-  1000, the current user, `SUDO_USER` and the last member of `wheel` or `sudo`
-  are never deleted; the invoking user and a last member are never removed
-  from `wheel` or `sudo`.
+  1000, the current user, `SUDO_USER` and the last member of `wheel` are never
+  deleted; the invoking user and a last member are never removed from
+  `wheel`, the only group treated as admin. On distros that use `sudo`
+  (Debian, Ubuntu) the guard does not protect that group.
 - TODO: the deleted account's private-group gid is not reserved, so a later
   group may get it and with it group access to the kept files.
 - TODO: group and linger records are keyed by name only, so a different
@@ -1390,6 +1393,8 @@ module builds it, and deploy runs:
 - `F` is a 0600 temp file removed after the run. It holds only paths and
   plain settings: secrets are `*File` paths the package reads itself; an
   inline secret key (`apiKey`, `password`, ...) is a config error.
+- Every service but nextdns needs `baseUrl` (each arr app its own); forgejo
+  also needs `forgejoBin`. There is no built-in default address or path.
 - Relative `*File`, `configDir`, `baseUrlFiles` and `varsFiles` paths resolve
   against the config directory; `~` is expanded in those and in forgejo's
   `workPath`/`forgejoBin`.

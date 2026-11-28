@@ -56,6 +56,7 @@ def server_config():
                 "rootFolders": ["/media/Movies"],
             },
             "prowlarr": {
+                "baseUrl": "http://127.0.0.1:9696",
                 "apiKeyFile": "/s/prowlarr",
                 "indexers": [{"name": "X", "definitionName": "x", "usernameFile": "/s/xu"}],
                 "applications": [{"name": "Radarr", "baseUrl": "u", "apiKeyFile": "/s/radarr"}],
@@ -72,6 +73,7 @@ def server_config():
         },
         "forgejo": {
             "baseUrl": "http://127.0.0.1:3300",
+            "forgejoBin": "/opt/homebrew/bin/forgejo",
             "configFile": "/r/app.ini",
             "workPath": "~/forgejo",
             "tokenFile": "~/forgejo/mgmt-token",
@@ -150,7 +152,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(arr["radarr"]["hostConfig"], {"bindAddress": "*"})
         self.assertNotIn("bindAddress", arr["radarr"])
         self.assertEqual(arr["radarr"]["downloadClients"][0]["passwordFile"], "/s/tp")
-        self.assertEqual(arr["prowlarr"]["baseUrl"], "http://localhost:9696")
+        self.assertEqual(arr["prowlarr"]["baseUrl"], "http://127.0.0.1:9696")
 
         beszel = jobs["beszel"].payload
         self.assertEqual(beszel["base_url"], "https://beszel.@DOMAIN@")
@@ -203,7 +205,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(st.payload["folders"]["Notes"]["path"], "~/Notes")
 
     def test_syncthing_restart_flag(self):
-        config = {"syncthing": {"configDir": "/st", "restart": True}}
+        config = {"syncthing": {"baseUrl": "u", "configDir": "/st", "restart": True}}
         self.assertIn("--restart", self.jobs(config)["syncthing"].argv)
 
     def test_errors_hold_only_their_service(self):
@@ -212,7 +214,7 @@ class PlanTest(unittest.TestCase):
             "beszel": {"baseUrl": "u", "systems": [], "typo": 1},
             "bogus": {},
             "arr": None,
-            "syncthing": {"configDir": "/st"},
+            "syncthing": {"baseUrl": "u", "configDir": "/st"},
         }
         jobs, errors = mgmt.plan(config, "/cfg")
         self.assertEqual([j.label for j in jobs], ["syncthing"])
@@ -233,8 +235,8 @@ class PlanTest(unittest.TestCase):
     def test_required_keys(self):
         for config, msg in (
             ({"beszel": {"baseUrl": "u"}}, "beszel: baseUrl and systems are required"),
-            ({"syncthing": {}}, "syncthing.configDir is required"),
-            ({"syncthing": {"configDir": ""}}, "syncthing.configDir is required"),
+            ({"syncthing": {"baseUrl": "u"}}, "syncthing.configDir is required"),
+            ({"syncthing": {"baseUrl": "u", "configDir": ""}}, "syncthing.configDir is required"),
             ({"nextdns": {"profiles": {"p": {}}}}, "nextdns.profiles.p.profileFile is required"),
             (
                 {"nextdns": {"profiles": {"p": {"profileFile": ""}}}},
@@ -250,7 +252,7 @@ class PlanTest(unittest.TestCase):
             "nextdns": {
                 "profiles": {"p": {"profileFile": "p.json", "apiKeyFile": "", "profileIdFile": ""}}
             },
-            "jellyfin": {"apiKeyFile": ""},
+            "jellyfin": {"baseUrl": "u", "apiKeyFile": ""},
             "beszel": {"baseUrl": "u", "systems": [], "discordWebhookFile": ""},
         }
         jobs = self.jobs(config)
@@ -260,18 +262,18 @@ class PlanTest(unittest.TestCase):
         self.assertNotIn("apiKeyFile", jobs["jellyfin"].payload)
         self.assertNotIn("discord_webhook_file", jobs["beszel"].payload)
 
-    def test_arr_null_fields_are_unmanaged_or_defaulted(self):
+    def test_arr_null_fields_are_unmanaged(self):
         config = {
             "arr": {
                 "radarr": {
-                    "baseUrl": None,
+                    "baseUrl": "r",
                     "apiKeyFile": "/s/radarr",
                     "bindAddress": None,
                     "downloadClients": None,
                     "rootFolders": None,
                 },
                 "prowlarr": {
-                    "baseUrl": None,
+                    "baseUrl": "p",
                     "apiKeyFile": "/s/prowlarr",
                     "indexers": None,
                     "applications": [],
@@ -279,34 +281,27 @@ class PlanTest(unittest.TestCase):
             }
         }
         arr = self.jobs(config)["arr"].payload
+        self.assertEqual(arr["radarr"], {"apiKeyFile": "/s/radarr", "baseUrl": "r"})
         self.assertEqual(
-            arr["radarr"], {"apiKeyFile": "/s/radarr", "baseUrl": "http://localhost:7878"}
-        )
-        self.assertEqual(
-            arr["prowlarr"],
-            {"apiKeyFile": "/s/prowlarr", "baseUrl": "http://localhost:9696", "applications": []},
+            arr["prowlarr"], {"apiKeyFile": "/s/prowlarr", "baseUrl": "p", "applications": []}
         )
 
-    def test_null_base_urls_use_defaults(self):
-        jobs = self.jobs(
-            {"jellyfin": {"baseUrl": None}, "forgejo": {"baseUrl": None, "forgejoBin": None}}
-        )
-        self.assertEqual(jobs["jellyfin"].payload["baseUrl"], "http://localhost:8096")
-        self.assertEqual(jobs["forgejo"].payload["baseUrl"], "http://localhost:3300")
-        self.assertEqual(jobs["forgejo"].payload["forgejoBin"], "/opt/homebrew/bin/forgejo")
-
-    def test_syncthing_null_base_url_uses_default(self):
-        st = self.jobs({"syncthing": {"baseUrl": None, "configDir": "/st"}})["syncthing"]
-        self.assertEqual(
-            st.argv,
-            [
-                "declarative",
-                "--base-url",
-                "http://localhost:8384",
-                "--config-xml",
-                "/st/config.xml",
-            ],
-        )
+    def test_missing_base_url_or_forgejo_bin_is_an_error(self):
+        for config, msg in (
+            ({"arr": {"lidarr": {"apiKeyFile": "/s/l"}}}, "arr.lidarr.baseUrl is required"),
+            ({"arr": {"radarr": {"baseUrl": None}}}, "arr.radarr.baseUrl is required"),
+            ({"jellyfin": {"baseUrl": None}}, "jellyfin.baseUrl is required"),
+            ({"syncthing": {"configDir": "/st"}}, "syncthing.baseUrl is required"),
+            (
+                {"forgejo": {"forgejoBin": "/bin/forgejo"}},
+                "forgejo: baseUrl and forgejoBin are required",
+            ),
+            ({"forgejo": {"baseUrl": "u"}}, "forgejo: baseUrl and forgejoBin are required"),
+        ):
+            with self.subTest(msg):
+                jobs, errors = mgmt.plan(config, "/cfg")
+                self.assertEqual(jobs, [])
+                self.assertIn(msg, errors[0][1])
 
     def test_malformed_section(self):
         self.assertEqual(mgmt.plan(["x"], "/cfg"), ([], [("mgmt", "mgmt must be a mapping")]))
@@ -376,7 +371,7 @@ class RunTest(unittest.TestCase):
             self.assertTrue(self.calls(service), service)
 
     def test_config_error_fails_but_others_run(self):
-        config = {"jellyfin": {"apiKey": "x"}, "syncthing": {"configDir": "/st"}}
+        config = {"jellyfin": {"apiKey": "x"}, "syncthing": {"baseUrl": "u", "configDir": "/st"}}
         with mock.patch("tools.mgmt.log"):
             self.assertFalse(mgmt.install_mgmt(config, "/cfg", {}))
         self.assertEqual(self.calls("jellyfin"), [])
@@ -388,7 +383,9 @@ class RunTest(unittest.TestCase):
             mock.patch("tools.mgmt.log") as log,
             mock.patch.object(sys, "argv", [os.path.join(self.tmp, "nowhere", "tools")]),
         ):
-            self.assertFalse(mgmt.install_mgmt({"jellyfin": {"apiKeyFile": "/k"}}, "/c", {}))
+            self.assertFalse(
+                mgmt.install_mgmt({"jellyfin": {"baseUrl": "u", "apiKeyFile": "/k"}}, "/c", {})
+            )
         logged = " ".join(str(c.args[0]) for c in log.call_args_list)
         self.assertIn("jellyfin-mgmt not found", logged)
         self.assertEqual(os.listdir(self.tmpdir), [])
@@ -399,7 +396,7 @@ class RunTest(unittest.TestCase):
             mock.patch.object(sys, "argv", [os.path.join(self.bin, "tools")]),
         ):
             self.assertEqual(mgmt.binary("arr"), os.path.join(self.bin, "arr-mgmt"))
-            self.assertTrue(mgmt.install_mgmt({"arr": {"radarr": {}}}, "/c", {}))
+            self.assertTrue(mgmt.install_mgmt({"arr": {"radarr": {"baseUrl": "u"}}}, "/c", {}))
         self.assertEqual(len(self.calls("arr")), 1)
 
     def test_diff_shows_only_pending_services(self):
@@ -422,12 +419,12 @@ class RunTest(unittest.TestCase):
 
     def test_diff_reports_failures(self):
         with mock.patch.dict(os.environ, {"FAKE_EXIT_JELLYFIN": "1"}):
-            rows = dict(mgmt.diff_mgmt({"jellyfin": {}, "bogus": {}}, "/cfg"))
+            rows = dict(mgmt.diff_mgmt({"jellyfin": {"baseUrl": "u"}, "bogus": {}}, "/cfg"))
         self.assertEqual(rows["jellyfin"][-1], "    ! jellyfin-mgmt dry-run failed (exit 1)")
         self.assertEqual(rows["bogus"], ["    ! unknown service 'bogus'"])
 
     def test_show_diff_is_clean_when_packages_converged(self):
-        config = {"stateFile": f"{self.tmp}/state.json", "mgmt": {"jellyfin": {}}}
+        config = {"stateFile": f"{self.tmp}/state.json", "mgmt": {"jellyfin": {"baseUrl": "u"}}}
         with mock.patch.object(diff_mod, "log") as log:
             self.assertTrue(diff_mod.show_diff(config, self.tmp, ("mgmt",)))
         self.assertNotIn("mgmt:", [c.args[0] for c in log.call_args_list])
@@ -443,7 +440,7 @@ class RunTest(unittest.TestCase):
                 raise OSError(28, "No space left on device")
             return real(prefix=prefix, suffix=suffix)
 
-        config = {"jellyfin": {}, "syncthing": {"configDir": "/st"}}
+        config = {"jellyfin": {"baseUrl": "u"}, "syncthing": {"baseUrl": "u", "configDir": "/st"}}
         with mock.patch.object(mgmt.tempfile, "mkstemp", side_effect=mkstemp):
             with mock.patch("tools.mgmt.log") as log:
                 self.assertFalse(mgmt.install_mgmt(config, "/cfg", {}))

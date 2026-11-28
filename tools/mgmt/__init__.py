@@ -22,12 +22,7 @@ _PATH_KEYS = {"configDir"}
 _PATH_MAPS = {"baseUrlFiles", "varsFiles"}
 _EXPAND_KEYS = {"workPath", "forgejoBin"}
 
-ARR_URLS = {
-    "radarr": "http://localhost:7878",
-    "sonarr": "http://localhost:8989",
-    "lidarr": "http://localhost:8686",
-    "prowlarr": "http://localhost:9696",
-}
+ARR_APPS = ("radarr", "sonarr", "lidarr", "prowlarr")
 
 
 class MgmtError(Exception):
@@ -94,7 +89,7 @@ def _mapping(raw, where: str) -> Dict:
 
 
 def _arr(raw: Dict, base_dir) -> List[Job]:
-    _check_keys(raw, ARR_URLS, "arr")
+    _check_keys(raw, ARR_APPS, "arr")
     payload = {}
     for app, sub in raw.items():
         if sub is None:
@@ -109,7 +104,8 @@ def _arr(raw: Dict, base_dir) -> List[Job]:
         sub = {k: v for k, v in sub.items() if v is not None}
         if "bindAddress" in sub:
             sub["hostConfig"] = {"bindAddress": sub.pop("bindAddress")}
-        sub.setdefault("baseUrl", ARR_URLS[app])
+        if not sub.get("baseUrl"):
+            raise MgmtError(f"{where}.baseUrl is required")
         payload[app] = sub
     return [Job("arr", "arr", ["sync"], payload)]
 
@@ -148,15 +144,17 @@ def _forgejo(raw: Dict, base_dir) -> List[Job]:
         {"baseUrl", "forgejoBin", "configFile", "workPath", "tokenFile", "users", "repositories"},
         "forgejo",
     )
-    raw["baseUrl"] = raw.get("baseUrl") or "http://localhost:3300"
-    raw["forgejoBin"] = raw.get("forgejoBin") or "/opt/homebrew/bin/forgejo"
+    if not raw.get("baseUrl") or not raw.get("forgejoBin"):
+        raise MgmtError("forgejo: baseUrl and forgejoBin are required")
     return [Job("forgejo", "forgejo", ["sync"], raw)]
 
 
 def _jellyfin(raw: Dict, base_dir) -> List[Job]:
     raw = _resolve(raw, base_dir, "jellyfin")
     _check_keys(raw, {"baseUrl", "apiKeyFile", "bindAddress", "libraries"}, "jellyfin")
-    payload = {"baseUrl": raw.get("baseUrl") or "http://localhost:8096"}
+    if not raw.get("baseUrl"):
+        raise MgmtError("jellyfin.baseUrl is required")
+    payload = {"baseUrl": raw["baseUrl"]}
     if raw.get("apiKeyFile"):
         payload["apiKeyFile"] = raw["apiKeyFile"]
     if raw.get("bindAddress") is not None:
@@ -204,12 +202,14 @@ def _syncthing(raw: Dict, base_dir) -> List[Job]:
         | {"deviceDefinitionsFile", "folders", "restart"},
         "syncthing",
     )
+    if not raw.get("baseUrl"):
+        raise MgmtError("syncthing.baseUrl is required")
     if not raw.get("configDir"):
         raise MgmtError("syncthing.configDir is required (the API key is read from config.xml)")
     argv = [
         "declarative",
         "--base-url",
-        raw.get("baseUrl") or "http://localhost:8384",
+        raw["baseUrl"],
         "--config-xml",
         os.path.join(raw["configDir"], "config.xml"),
     ]

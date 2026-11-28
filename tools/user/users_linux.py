@@ -10,6 +10,7 @@ Config shape::
         linger: true               # loginctl enable-linger / disable-linger
       guest:
         uid: 1001                  # required with create, at least 1000
+        shell: /bin/bash           # required for every user
         create: true               # useradd -m -U when missing
         home: /home/guest          # create only; default /home/NAME
 
@@ -33,8 +34,8 @@ created with it, so a new account never inherits the old
 files; the same name and uid coming back reuses the kept home. userdel
 refuses while the user has running processes; the record stays and the next
 deploy retries. Unrecorded accounts, root, uids below 1000, the current user,
-SUDO_USER and the last member of wheel or sudo are never deleted, and the
-invoking user or a last member is never removed from wheel or sudo: tools has
+SUDO_USER and the last member of wheel are never deleted, and the
+invoking user or a last member is never removed from wheel: tools has
 no rollback, so a change that could lock the user out stops with an error.
 """
 
@@ -59,8 +60,7 @@ PASSWD_FILE = "/etc/passwd"
 LINGER_DIR = "/var/lib/systemd/linger"
 NIXOS_MARKER = "/etc/NIXOS"
 MIN_UID = base.LINUX_MIN_UID
-DEFAULT_SHELL = "/bin/bash"
-SUDO_GROUPS = ("wheel", "sudo")
+SUDO_GROUPS = ("wheel",)
 
 
 @dataclass
@@ -379,7 +379,7 @@ def plan_create(spec: Dict, state: Optional[Dict], rec: Recorder, sys_: System, 
         if reuse is False or (reuse and old != name):
             errors.append(f"{name}: {home} already exists; not creating")
             continue
-        shell = entry.get("shell", DEFAULT_SHELL)
+        shell = entry["shell"]
         if allowed is None:
             try:
                 allowed = sys_.shells()
@@ -450,7 +450,7 @@ def _uid_ok(name: str, entry: Dict, pw, state: Optional[Dict]) -> bool:
 
 def _last_admin(name: str, sys_: System, leaving=None, groups=SUDO_GROUPS) -> bool:
     """True when name is the only existing non-root member (listed or by primary gid)
-    of an existing wheel or sudo group left once the members in leaving ({group: names}
+    of an existing wheel group left once the members in leaving ({group: names}
     already planned out) go."""
     for g in groups:
         gr = _group(g, sys_)
