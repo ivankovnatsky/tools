@@ -37,7 +37,7 @@ def detect_rebuild_command():
     args = "switch --impure -L --flake ."
 
     is_root = os.geteuid() == 0
-    sudo_prefix = "" if is_root else "sudo -E "
+    sudo_prefix = "" if is_root else "sudo -E -H "
 
     if system == "Darwin":
         return f"{sudo_prefix}/run/current-system/sw/bin/darwin-rebuild {args}"
