@@ -49,6 +49,7 @@ _LINUX = {
     "usermod": "/usr/sbin/usermod",
     "userdel": "/usr/sbin/userdel",
     "groupadd": "/usr/sbin/groupadd",
+    "stat": "/usr/bin/stat",
 }
 
 # NixOS variant of Linux: stable system-profile paths, no per-build
@@ -58,6 +59,7 @@ _NIXOS = {
     "curl": "/run/current-system/sw/bin/curl",
     "bash": "/run/current-system/sw/bin/bash",
     "perl": "/run/current-system/sw/bin/perl",
+    "stat": "/run/current-system/sw/bin/stat",
 }
 
 

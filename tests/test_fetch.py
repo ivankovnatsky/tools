@@ -846,23 +846,74 @@ class FetchInstallTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.app))
         self.assertEqual(self.leftovers(self.app), [])
 
+    @unittest.skipUnless(hasattr(os.stat_result, "st_birthtime"), "no st_birthtime")
     def test_edited_directory_removed_when_dropped(self):
         self.deploy(self.app_raw())
         with open(os.path.join(self.app, "new"), "wb") as f:
             f.write(b"x")
-        if not hasattr(os.stat_result, "st_birthtime"):
-            # Linux: identity falls back to mtime, which the edit changed.
-            self.assertEqual(
-                self.diff({}),
-                [f"  ~ keep {self.app} (no longer the dir tools installed; not removed)"],
-            )
-            self.assertTrue(self.deploy({}))
-            self.assertTrue(os.path.isdir(self.app))
-            self.assertIn(self.app, self.state["fetch"]["installed"])
-            return
         self.assertTrue(self.deploy({}))
         self.assertFalse(os.path.lexists(self.app))
         self.assertEqual(self.state["fetch"]["installed"], {})
+
+    @contextlib.contextmanager
+    def linux_stat(self, out):
+        """Linux birth time from a fake GNU ``stat -c %W`` printing ``out``."""
+        real_run = fetch.subprocess.run
+        calls = []
+
+        def run(argv, *args, **kwargs):
+            if argv[0] != "/fake/stat":
+                return real_run(argv, *args, **kwargs)
+            calls.append(argv)
+            return fetch.subprocess.CompletedProcess(argv, 0, stdout=out + "\n", stderr="")
+
+        with (
+            mock.patch.object(fetch, "_LINUX", True),
+            mock.patch.object(fetch, "system_bin_optional", return_value="/fake/stat"),
+            mock.patch.object(fetch.subprocess, "run", side_effect=run),
+        ):
+            yield calls
+
+    def edit_app(self):
+        with open(os.path.join(self.app, "new"), "wb") as f:
+            f.write(b"x")
+
+    def test_linux_edited_directory_removed_when_dropped(self):
+        with self.linux_stat("1756057663") as calls:
+            self.deploy(self.app_raw())
+            self.assertEqual(self.state["fetch"]["installed"][self.app]["birthtime"], 1756057663.0)
+            self.assertIn(["/fake/stat", "-c", "%W", "--", self.app], calls)
+            self.edit_app()
+            self.assertEqual(self.diff({}), [f"  - remove {self.app}"])
+            self.assertTrue(self.deploy({}), self.output)
+        self.assertFalse(os.path.lexists(self.app))
+        self.assertEqual(self.state["fetch"]["installed"], {})
+
+    def test_linux_mtime_only_record_unchanged(self):
+        keep = [f"  ~ keep {self.app} (no longer the dir tools installed; not removed)"]
+        with self.linux_stat("1756057663"):
+            self.deploy(self.app_raw())
+            record = self.state["fetch"]["installed"][self.app]
+            record.pop("birthtime")
+            self.assertEqual(self.diff({}), [f"  - remove {self.app}"])
+            self.edit_app()
+            self.assertEqual(self.diff({}), keep)
+            self.assertTrue(self.deploy({}))
+        self.assertTrue(os.path.isdir(self.app))
+        self.assertNotIn("birthtime", self.state["fetch"]["installed"][self.app])
+
+    def test_linux_unknown_birthtime_falls_back_to_mtime(self):
+        keep = [f"  ~ keep {self.app} (no longer the dir tools installed; not removed)"]
+        for out in ("0", "-"):
+            with self.subTest(out=out), self.linux_stat(out):
+                self.deploy(self.app_raw())
+                self.assertNotIn("birthtime", self.state["fetch"]["installed"][self.app])
+                self.edit_app()
+                self.assertEqual(self.diff({}), keep)
+                self.assertTrue(self.deploy({}))
+                self.assertTrue(os.path.isdir(self.app))
+                fetch._force_rmtree(self.app)
+                self.state["fetch"]["installed"].clear()
 
     def test_diff_never_runs_script_or_downloads(self):
         marker = os.path.join(self.tmp, "ran")

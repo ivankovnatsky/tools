@@ -39,6 +39,7 @@ import posixpath
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.parse
@@ -48,6 +49,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 from tools import fsutil
 from tools.log import Color, debug, log
+from tools.system_paths import system_bin_optional
 from tools.user import files, secrets_flow
 from tools.user.files import _file_hash, _is_real_dir, _record, _removable, _tracked
 from tools.util import SKIPPED_ROW
@@ -156,7 +158,27 @@ def _is_install_record(record) -> bool:
     return isinstance(record, dict) and "type" in record
 
 
+_LINUX = sys.platform.startswith("linux")
+
+
+def _linux_birthtime(path: str) -> Optional[float]:
+    """GNU ``stat %W`` (statx, not following symlinks): 0 or ``-`` when unknown."""
+    binary = system_bin_optional("stat")
+    if binary is None:
+        return None
+    try:
+        out = subprocess.run(
+            [binary, "-c", "%W", "--", path], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        birth = float(out)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return None
+    return birth or None
+
+
 def _birthtime(path: str) -> Optional[float]:
+    if _LINUX:
+        return _linux_birthtime(path)
     try:
         return getattr(os.lstat(path), "st_birthtime", None)
     except OSError:
@@ -167,7 +189,7 @@ def _same_result(target: str, record) -> bool:
     """Whether ``target`` is the install result tools moved into place.
 
     A directory's dev moves with remounts, so it is matched on inode plus
-    birth time, or mtime where the platform has no birth time: a freed
+    birth time, or mtime when the record has none (no birth time known): a freed
     inode number is reused (ext4), so the inode alone is not identity.
     Records without an inode predate identity tracking and pass.
     """
