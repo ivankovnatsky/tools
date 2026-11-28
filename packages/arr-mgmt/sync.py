@@ -438,25 +438,14 @@ def _sync_indexers(client: ProwlarrClient, desired_indexers: list, dry_run: bool
                     update_data["enable"] = desired.get("enable", True)
                     update_data["priority"] = desired.get("priority", 25)
                     # Update credential fields if present
-                    if "username" in desired or "password" in desired:
-                        fields = update_data.get("fields", [])
-                        fields_map = {f["name"]: f for f in fields}
-                        if "username" in desired:
-                            if "username" in fields_map:
-                                fields_map["username"]["value"] = desired["username"]
-                            else:
-                                fields.append(
-                                    {"name": "username", "value": desired["username"]}
-                                )
-                        if "password" in desired:
-                            if "password" in fields_map:
-                                fields_map["password"]["value"] = desired["password"]
-                            else:
-                                fields.append(
-                                    {"name": "password", "value": desired["password"]}
-                                )
-                        update_data["fields"] = (
-                            list(fields_map.values()) if fields_map else fields
+                    credentials = [
+                        {"name": key, "value": desired[key]}
+                        for key in ("username", "password")
+                        if key in desired and desired[key] != "********"
+                    ]
+                    if credentials:
+                        update_data["fields"] = _merge_fields(
+                            update_data.get("fields", []), credentials
                         )
                     client.update_indexer(current["id"], update_data)
             else:

@@ -132,6 +132,25 @@
                 touch "$out"
               '';
 
+          arr-mgmt-tests =
+            pkgs.runCommand "arr-mgmt-tests"
+              {
+                nativeBuildInputs = [
+                  (pkgs.python3.withPackages (ps: [
+                    ps.click
+                    ps.requests
+                  ]))
+                ];
+                src = cleanPythonSource ./packages/arr-mgmt;
+              }
+              ''
+                cp -r "$src" arr-mgmt
+                chmod -R u+w arr-mgmt
+                cd arr-mgmt
+                python -m unittest discover -s tests -v
+                touch "$out"
+              '';
+
           # treefmt and the devShell use pkgs.ruff; uv uses the dev group pin.
           ruff-pin =
             let

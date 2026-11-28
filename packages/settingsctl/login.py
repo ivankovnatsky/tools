@@ -37,16 +37,25 @@ def _app_path(entry: str) -> str:
     return entry if "/" in entry else f"/Applications/{entry}.app"
 
 
+def _osascript_argv(statement: str, arg: str) -> subprocess.CompletedProcess:
+    """Run statement with arg as `item 1 of argv`, so arg needs no quoting."""
+    return subprocess.run(
+        ["osascript", "-e", "on run argv", "-e", statement, "-e", "end run", "--", arg],
+        capture_output=True,
+        text=True,
+    )
+
+
 def login_add(entry: str) -> bool:
     app_path = _app_path(entry)
     if not Path(app_path).exists():
         print(f"Error: {app_path} does not exist", file=sys.stderr)
         return False
-    script = (
-        f'tell application "System Events" to make login item at end '
-        f'with properties {{path:"{app_path}", hidden:false}}'
+    result = _osascript_argv(
+        'tell application "System Events" to make login item at end '
+        "with properties {path:(item 1 of argv), hidden:false}",
+        app_path,
     )
-    result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
     if result.returncode != 0:
         print(f"Error adding login item: {result.stderr.strip()}", file=sys.stderr)
         return False
@@ -54,8 +63,10 @@ def login_add(entry: str) -> bool:
 
 
 def login_remove(item_name: str) -> bool:
-    script = f'tell application "System Events" to delete login item "{item_name}"'
-    result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    result = _osascript_argv(
+        'tell application "System Events" to delete login item (item 1 of argv)',
+        item_name,
+    )
     if result.returncode != 0:
         print(f"Error removing login item: {result.stderr.strip()}", file=sys.stderr)
         return False
