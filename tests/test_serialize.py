@@ -32,7 +32,7 @@ class SerializeTest(unittest.TestCase):
         self.assertEqual(tomllib.loads(serialize("toml", data)), data)
 
     def test_toml_rejects_null(self):
-        with self.assertRaisesRegex(SerializeError, "null"):
+        with self.assertRaisesRegex(SerializeError, "NoneType"):
             serialize("toml", {"a": None})
 
     def test_ini_sectionless_head_then_sections(self):

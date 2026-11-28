@@ -251,6 +251,21 @@ def migrate_state_schema(state: Dict) -> Dict:
     return state
 
 
+def _legacy_state_file(new_state_file: str) -> Optional[str]:
+    """First legacy state file: sibling-directory renames, then full-path relocations
+    (e.g. ~/.config/home-manager/tools/state.json before ~/.local/state/tools/)."""
+    parent_dir = os.path.dirname(os.path.dirname(new_state_file))
+    state_filename = os.path.basename(new_state_file)
+    candidates = [os.path.join(parent_dir, d, state_filename) for d in LEGACY_STATE_DIRS]
+    candidates += [os.path.expanduser(t) for t in LEGACY_STATE_FILES]
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.path.abspath(candidate) != os.path.abspath(
+            new_state_file
+        ):
+            return candidate
+    return None
+
+
 def find_state_file(new_state_file: str) -> str:
     """Return the path deploy would read after migration, without copying.
 
@@ -260,26 +275,7 @@ def find_state_file(new_state_file: str) -> str:
     """
     if os.path.isfile(new_state_file):
         return new_state_file
-
-    state_dir = os.path.dirname(new_state_file)
-    parent_dir = os.path.dirname(state_dir)
-    state_filename = os.path.basename(new_state_file)
-
-    for legacy_dir in LEGACY_STATE_DIRS:
-        candidate = os.path.join(parent_dir, legacy_dir, state_filename)
-        if os.path.isfile(candidate) and os.path.abspath(candidate) != os.path.abspath(
-            new_state_file
-        ):
-            return candidate
-
-    for legacy_template in LEGACY_STATE_FILES:
-        candidate = os.path.expanduser(legacy_template)
-        if os.path.isfile(candidate) and os.path.abspath(candidate) != os.path.abspath(
-            new_state_file
-        ):
-            return candidate
-
-    return new_state_file
+    return _legacy_state_file(new_state_file) or new_state_file
 
 
 def migrate_state_file(new_state_file: str):
@@ -287,30 +283,9 @@ def migrate_state_file(new_state_file: str):
     _remove_if_dir(new_state_file)
     if os.path.isfile(new_state_file):
         return
-
-    # 1. Sibling-directory renames: same parent dir, different leaf name.
-    state_dir = os.path.dirname(new_state_file)
-    parent_dir = os.path.dirname(state_dir)
-    state_filename = os.path.basename(new_state_file)
-
-    for legacy_dir in LEGACY_STATE_DIRS:
-        old_state_file = os.path.join(parent_dir, legacy_dir, state_filename)
-        if os.path.exists(old_state_file) and os.path.abspath(old_state_file) != os.path.abspath(
-            new_state_file
-        ):
-            _migrate(old_state_file, new_state_file)
-            return
-
-    # 2. Full-path relocations: file used to live somewhere else
-    # entirely (e.g. ~/.config/home-manager/tools/state.json before the
-    # move to ~/.local/state/tools/state.json).
-    for legacy_template in LEGACY_STATE_FILES:
-        old_state_file = os.path.expanduser(legacy_template)
-        if os.path.exists(old_state_file) and os.path.abspath(old_state_file) != os.path.abspath(
-            new_state_file
-        ):
-            _migrate(old_state_file, new_state_file)
-            return
+    old_state_file = _legacy_state_file(new_state_file)
+    if old_state_file:
+        _migrate(old_state_file, new_state_file)
 
 
 def _migrate(old_state_file: str, new_state_file: str):

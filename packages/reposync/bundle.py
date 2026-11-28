@@ -39,14 +39,13 @@ def _conflict_copies(bundle_file):
     return sorted(glob.glob(f"{glob.escape(stem)} [0-9]*{glob.escape(ext)}"))
 
 
-def bundle_state(bundle_file, name, webhook_url, act=True):
+def bundle_state(bundle_file, name, act=True):
     """Classify the bundle file on disk. With `act`, CONFLICT and ERROR
     alert and PLACEHOLDER (evicted by iCloud) requests a download."""
     copies = _conflict_copies(bundle_file)
     if copies:
         if act:
             alert(
-                webhook_url,
                 f"`{name}`: conflict copies next to bundle, merge or delete them — "
                 + ", ".join(os.path.basename(c) for c in copies),
             )
@@ -62,12 +61,12 @@ def bundle_state(bundle_file, name, webhook_url, act=True):
             try:
                 os.makedirs(bundle_dir, exist_ok=True)
             except OSError as exc:
-                alert(webhook_url, f"`{name}`: could not create {bundle_dir} — {exc}")
+                alert(f"`{name}`: could not create {bundle_dir} — {exc}")
                 return ERROR
         return MISSING
     except OSError as exc:
         if act:
-            alert(webhook_url, f"`{name}`: cannot stat bundle — {exc}")
+            alert(f"`{name}`: cannot stat bundle — {exc}")
         return ERROR
     if getattr(st, "st_flags", 0) & SF_DATALESS:
         # Evicted by "Optimize Mac Storage": the path exists but reading it
@@ -95,7 +94,7 @@ def bundle_tip(bundle_file, branch):
     return None
 
 
-def write_bundle(path, branch, bundle_file, name, webhook_url):
+def write_bundle(path, branch, bundle_file, name):
     """Rewrite the bundle from the local branch. Returns True on success."""
     cache_root = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
     cache_dir = os.path.join(cache_root, "reposync")
@@ -106,7 +105,7 @@ def write_bundle(path, branch, bundle_file, name, webhook_url):
         )
         os.close(fd)
     except OSError as exc:
-        alert(webhook_url, f"`{name}`: could not prepare bundle temp file — {exc}")
+        alert(f"`{name}`: could not prepare bundle temp file — {exc}")
         return False
 
     try:
@@ -115,7 +114,6 @@ def write_bundle(path, branch, bundle_file, name, webhook_url):
         )
         if result.returncode != 0:
             alert(
-                webhook_url,
                 f"`{name}`: bundle create failed — {result.stderr.strip()}",
             )
             return False
@@ -127,9 +125,7 @@ def write_bundle(path, branch, bundle_file, name, webhook_url):
                 if exc.errno == errno.EXDEV
                 else ""
             )
-            alert(
-                webhook_url, f"`{name}`: could not move bundle into place{hint} — {exc}"
-            )
+            alert(f"`{name}`: could not move bundle into place{hint} — {exc}")
             return False
     finally:
         if os.path.exists(tmp):
@@ -145,7 +141,6 @@ def publish_bundle(
     local_sha,
     remote_sha,
     name,
-    webhook_url,
     missing=False,
     force=False,
 ):
@@ -180,12 +175,11 @@ def publish_bundle(
                 )
                 return True, None
             alert(
-                webhook_url,
                 f"`{name}`: {branch} and bundle diverged — resolve manually",
             )
             return False, None
 
-    if not write_bundle(path, branch, bundle_file, name, webhook_url):
+    if not write_bundle(path, branch, bundle_file, name):
         return False, None
 
     # Mirror what `git push` does: advance the tracking ref, so the next

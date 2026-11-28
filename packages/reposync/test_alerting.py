@@ -50,17 +50,17 @@ class AlertingDigestTest(unittest.TestCase):
         return json.loads(self.state_file.read_text()).get("pending", {})
 
     def test_failure_is_recorded_not_sent(self):
-        self.alerting.alert("ignored", "`repo`: fetch failed — detail")
+        self.alerting.alert("`repo`: fetch failed — detail")
         self.assertEqual(len(self._pending()), 1)
 
     def test_same_failure_collapses_to_one_entry(self):
-        self.alerting.alert("x", "`repo`: fetch failed — first detail")
-        self.alerting.alert("x", "`repo`: fetch failed — second detail")
+        self.alerting.alert("`repo`: fetch failed — first detail")
+        self.alerting.alert("`repo`: fetch failed — second detail")
         self.assertEqual(len(self._pending()), 1)
 
     def test_success_clears_pending_for_that_repo_only(self):
-        self.alerting.alert("x", "`repo-a`: failed")
-        self.alerting.alert("x", "`repo-b`: failed")
+        self.alerting.alert("`repo-a`: failed")
+        self.alerting.alert("`repo-b`: failed")
         self.assertEqual(len(self._pending()), 2)
 
         self.alerting.clear_alerts_for_repo("repo-a")
@@ -69,7 +69,7 @@ class AlertingDigestTest(unittest.TestCase):
         self.assertTrue(any("`repo-b`" in v["message"] for v in pending.values()))
 
     def test_flush_posts_and_clears(self):
-        self.alerting.alert("x", "`repo-a`: failed")
+        self.alerting.alert("`repo-a`: failed")
         sent = []
         self.digest.flush(
             lambda url, content: sent.append((url, content)) or True,

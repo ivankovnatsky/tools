@@ -59,8 +59,7 @@ class PaneTest(unittest.TestCase):
         self.pane = FakePane({"kitty": False, "Terminal": True, "old": True})
         for patch in (
             mock.patch.object(privacy_pane, "set_listed", self.pane.set_listed),
-            mock.patch.object(fulldiskaccess, "_get_state_dir", lambda: Path(self.dir.name)),
-            mock.patch.object(accessibility_state, "_get_state_dir", lambda: Path(self.dir.name)),
+            mock.patch.object(common, "_get_state_dir", lambda: Path(self.dir.name)),
             mock.patch.object(accessibility_state, "list_apps", self.list_apps),
             mock.patch.object(accessibility_state, "quit_app", lambda _: True),
         ):
@@ -121,7 +120,7 @@ class PaneTest(unittest.TestCase):
         (Path(self.dir.name) / "fda-enabled").write_text("Terminal")
         self.assertFalse(fulldiskaccess.fda_set({"Terminal": None, "kitty": None, "nope": None}))
         self.assertEqual(self.state("fda-enabled"), "Terminal,kitty")
-        self.assertFalse(fulldiskaccess.fda_state_matches(["Terminal", "kitty", "nope"]))
+        self.assertFalse(common.list_state_matches("fda-enabled", ["Terminal", "kitty", "nope"]))
 
     def test_unreadable_pane_exits_non_zero(self):
         self.pane.rows = None

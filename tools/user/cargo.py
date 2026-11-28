@@ -10,6 +10,7 @@ from tools.util import (
     get_pkg_commit,
     get_pkg_source,
     get_pkg_version,
+    pkg_state_entry,
     pkg_unpinned,
     run_command,
     version_changed,
@@ -50,18 +51,6 @@ def _cargo_env(paths: Dict) -> Dict[str, str]:
 
 class CrateRecordError(Exception):
     """cargo's install record exists but cannot be read."""
-
-
-def _cargo_entry(pkg_info: Dict) -> Dict:
-    entry = {
-        "installed": True,
-        "version": get_pkg_version(pkg_info),
-        "source": get_pkg_source(pkg_info),
-    }
-    commit = get_pkg_commit(pkg_info)
-    if commit:
-        entry["commit"] = commit
-    return entry
 
 
 def _context(paths: Dict, state: Dict):
@@ -237,7 +226,7 @@ def install_cargo_packages(packages: Dict, paths: Dict, state: Dict, update: boo
                     tracked.pop(pkg, None)
                 continue
             log(f"Installed: {' '.join(args)}", Color.GREEN)
-            tracked[pkg] = _cargo_entry(packages[pkg])
+            tracked[pkg] = pkg_state_entry(packages[pkg])
             secrets_flow.owe_restarts(state, units[pkg], f"cargo/{pkg}")
     elif not orphaned:
         debug("All cargo packages already installed", Color.BLUE)
@@ -245,7 +234,7 @@ def install_cargo_packages(packages: Dict, paths: Dict, state: Dict, update: boo
     # Refresh metadata for desired packages already installed and unchanged.
     for pkg, pkg_info in packages.items():
         if pkg in tracked and pkg not in to_install:
-            tracked[pkg] = _cargo_entry(pkg_info)
+            tracked[pkg] = pkg_state_entry(pkg_info)
 
     if tracked != state_pkgs:
         state.setdefault("cargo", {})["packages"] = tracked

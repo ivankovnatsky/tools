@@ -133,7 +133,7 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
   in any exits non-zero.
 - `--scope` restricts both phases; a scope without `files`, `launchd`,
   `defaults`, `settingsctl`, `users` or `pacman` skips the root phase. `sudo tools diff` shows both diffs the same way.
-  `watch` and `reconcile` refuse root.
+  `watch` refuses root.
 - Without sudo, `deploy` runs only the user part and prints one note per
   section pointing at `sudo tools deploy --scope ...` for the system part.
 

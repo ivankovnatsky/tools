@@ -172,6 +172,20 @@ end tell
         return []
 
 
+ACTIONS = {
+    "close": (
+        windows_close,
+        "Closed windows of {}",
+        "Could not close windows of {} (not running or no windows)",
+    ),
+    "quit": (windows_quit, "Quit {}", "Could not quit {} (not running)"),
+    "hide": (windows_hide, "Hidden {}", "Could not hide {} (not running)"),
+    "open": (windows_open, "Opened {}", "Could not open {}"),
+    "restart": (windows_restart, "Restarted {}", "Could not restart {}"),
+}
+RETRIED = ("close", "quit")
+
+
 def register(cli):
     @cli.command()
     @click.argument(
@@ -201,82 +215,29 @@ def register(cli):
                 print("No apps with visible windows")
             return
 
-        if action == "close":
-            if not apps:
-                print("Error: app name(s) required for close action", file=sys.stderr)
-                sys.exit(1)
-            remaining = list(apps)
-            max_attempts = 18 if wait > 0 else 1
-            for attempt in range(1, max_attempts + 1):
-                still_remaining = []
-                for app in remaining:
-                    if windows_close(app):
-                        print(f"Closed windows of {app}")
-                    else:
-                        still_remaining.append(app)
-                remaining = still_remaining
-                if not remaining:
-                    return
-                if attempt < max_attempts:
-                    time.sleep(wait)
-            for app in remaining:
-                print(f"Could not close windows of {app} (not running or no windows)")
+        if not apps:
+            print(f"Error: app name(s) required for {action} action", file=sys.stderr)
             sys.exit(1)
+        run, done, failed = ACTIONS[action]
+        if action not in RETRIED:
+            for app in apps:
+                print((done if run(app) else failed).format(app))
+            return
 
-        if action == "quit":
-            if not apps:
-                print("Error: app name(s) required for quit action", file=sys.stderr)
-                sys.exit(1)
-            remaining = list(apps)
-            max_attempts = 18 if wait > 0 else 1
-            for attempt in range(1, max_attempts + 1):
-                still_remaining = []
-                for app in remaining:
-                    if windows_quit(app):
-                        print(f"Quit {app}")
-                    else:
-                        still_remaining.append(app)
-                remaining = still_remaining
-                if not remaining:
-                    return
-                if attempt < max_attempts:
-                    time.sleep(wait)
+        remaining = list(apps)
+        max_attempts = 18 if wait > 0 else 1
+        for attempt in range(1, max_attempts + 1):
+            still_remaining = []
             for app in remaining:
-                print(f"Could not quit {app} (not running)")
-            sys.exit(1)
-
-        if action == "hide":
-            if not apps:
-                print("Error: app name(s) required for hide action", file=sys.stderr)
-                sys.exit(1)
-            for app in apps:
-                if windows_hide(app):
-                    print(f"Hidden {app}")
+                if run(app):
+                    print(done.format(app))
                 else:
-                    print(f"Could not hide {app} (not running)")
-            return
-
-        if action == "open":
-            if not apps:
-                print("Error: app name(s) required for open action", file=sys.stderr)
-                sys.exit(1)
-            for app in apps:
-                if windows_open(app):
-                    print(f"Opened {app}")
-                else:
-                    print(f"Could not open {app}")
-            return
-
-        if action == "restart":
-            if not apps:
-                print("Error: app name(s) required for restart action", file=sys.stderr)
-                sys.exit(1)
-            for app in apps:
-                if windows_restart(app):
-                    print(f"Restarted {app}")
-                else:
-                    print(f"Could not restart {app}")
-            return
-
-        print("Unknown action", file=sys.stderr)
+                    still_remaining.append(app)
+            remaining = still_remaining
+            if not remaining:
+                return
+            if attempt < max_attempts:
+                time.sleep(wait)
+        for app in remaining:
+            print(failed.format(app))
         sys.exit(1)

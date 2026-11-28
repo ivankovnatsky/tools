@@ -35,7 +35,7 @@ def _content(message):
     return f"**[{CATEGORY}@{_hostname}]** {message}"
 
 
-def alert(webhook_url, message):
+def alert(message):
     click.echo(f"ALERT: {message}", err=True)
     if not _webhook_file:
         click.echo(

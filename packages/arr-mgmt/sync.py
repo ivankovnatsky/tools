@@ -77,12 +77,13 @@ def _build_transmission_fields(config, category_field="movieCategory"):
     return fields
 
 
-def sync_radarr(config, dry_run=False):
-    """Sync Radarr configuration."""
-    client = ArrClient(config["baseUrl"], config["apiKey"])
+def _sync_arr(service, config, dry_run, api_version=3):
+    """Sync Radarr/Sonarr/Lidarr configuration."""
+    title = service.capitalize()
+    client = ArrClient(config["baseUrl"], config["apiKey"], api_version=api_version)
 
     click.echo("", err=True)
-    click.echo("=== Radarr Sync ===", err=True)
+    click.echo(f"=== {title} Sync ===", err=True)
 
     # Sync host configuration (bind address, port, etc.)
     if "hostConfig" in config:
@@ -94,81 +95,36 @@ def sync_radarr(config, dry_run=False):
     if "downloadClients" in config:
         click.echo("", err=True)
         click.echo("Syncing download clients...", err=True)
-        _sync_downloadclients(client, config["downloadClients"], "radarr", dry_run)
-
-    # Sync root folders
-    if "rootFolders" in config:
-        click.echo("", err=True)
-        click.echo("Syncing root folders...", err=True)
-        _sync_rootfolders(client, config["rootFolders"], dry_run)
-
-    click.echo("", err=True)
-    click.echo("Radarr sync complete!", err=True)
-
-
-def sync_lidarr(config, dry_run=False):
-    """Sync Lidarr configuration."""
-    client = ArrClient(config["baseUrl"], config["apiKey"], api_version=1)
-
-    click.echo("", err=True)
-    click.echo("=== Lidarr Sync ===", err=True)
-
-    # Sync host configuration (bind address, port, etc.)
-    if "hostConfig" in config:
-        click.echo("", err=True)
-        click.echo("Syncing host configuration...", err=True)
-        _sync_host_config(client, config["hostConfig"], dry_run)
-
-    # Sync download clients
-    if "downloadClients" in config:
-        click.echo("", err=True)
-        click.echo("Syncing download clients...", err=True)
-        _sync_downloadclients(client, config["downloadClients"], "lidarr", dry_run)
+        _sync_downloadclients(client, config["downloadClients"], service, dry_run)
 
     # Sync root folders (Lidarr requires name + profile IDs)
     if "rootFolders" in config:
         click.echo("", err=True)
         click.echo("Syncing root folders...", err=True)
-        quality_profiles = client.list_qualityprofiles()
-        metadata_profiles = client.list_metadataprofiles()
         extra_kwargs = {}
-        if quality_profiles:
-            extra_kwargs["defaultQualityProfileId"] = quality_profiles[0]["id"]
-        if metadata_profiles:
-            extra_kwargs["defaultMetadataProfileId"] = metadata_profiles[0]["id"]
+        if service == "lidarr":
+            quality_profiles = client.list_qualityprofiles()
+            metadata_profiles = client.list_metadataprofiles()
+            if quality_profiles:
+                extra_kwargs["defaultQualityProfileId"] = quality_profiles[0]["id"]
+            if metadata_profiles:
+                extra_kwargs["defaultMetadataProfileId"] = metadata_profiles[0]["id"]
         _sync_rootfolders(client, config["rootFolders"], dry_run, **extra_kwargs)
 
     click.echo("", err=True)
-    click.echo("Lidarr sync complete!", err=True)
+    click.echo(f"{title} sync complete!", err=True)
+
+
+def sync_radarr(config, dry_run=False):
+    _sync_arr("radarr", config, dry_run)
+
+
+def sync_lidarr(config, dry_run=False):
+    _sync_arr("lidarr", config, dry_run, api_version=1)
 
 
 def sync_sonarr(config, dry_run=False):
-    """Sync Sonarr configuration."""
-    client = ArrClient(config["baseUrl"], config["apiKey"])
-
-    click.echo("", err=True)
-    click.echo("=== Sonarr Sync ===", err=True)
-
-    # Sync host configuration (bind address, port, etc.)
-    if "hostConfig" in config:
-        click.echo("", err=True)
-        click.echo("Syncing host configuration...", err=True)
-        _sync_host_config(client, config["hostConfig"], dry_run)
-
-    # Sync download clients
-    if "downloadClients" in config:
-        click.echo("", err=True)
-        click.echo("Syncing download clients...", err=True)
-        _sync_downloadclients(client, config["downloadClients"], "sonarr", dry_run)
-
-    # Sync root folders
-    if "rootFolders" in config:
-        click.echo("", err=True)
-        click.echo("Syncing root folders...", err=True)
-        _sync_rootfolders(client, config["rootFolders"], dry_run)
-
-    click.echo("", err=True)
-    click.echo("Sonarr sync complete!", err=True)
+    _sync_arr("sonarr", config, dry_run)
 
 
 def sync_prowlarr(config, dry_run=False):

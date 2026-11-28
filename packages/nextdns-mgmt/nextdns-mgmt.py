@@ -504,59 +504,56 @@ def update(name, profile_file, api_key_file, profile_id_file, variables, var_fil
 
         for section in sections:
             if section in profile:
-                if dry_run:
-                    click.echo(f"  Would update {section}")
-                else:
-                    try:
-                        section_data = profile[section].copy()
+                try:
+                    section_data = profile[section].copy()
 
-                        # Clean privacy blocklists metadata
-                        if section == "privacy" and "blocklists" in section_data:
-                            for blocklist in section_data["blocklists"]:
-                                blocklist.pop("name", None)
-                                blocklist.pop("website", None)
-                                blocklist.pop("description", None)
-                                blocklist.pop("entries", None)
-                                blocklist.pop("updatedOn", None)
+                    # Clean privacy blocklists metadata
+                    if section == "privacy" and "blocklists" in section_data:
+                        for blocklist in section_data["blocklists"]:
+                            blocklist.pop("name", None)
+                            blocklist.pop("website", None)
+                            blocklist.pop("description", None)
+                            blocklist.pop("entries", None)
+                            blocklist.pop("updatedOn", None)
 
-                        # ParentalControl: remove arrays, handle separately below
-                        parental_services = None
-                        parental_categories = None
-                        if section == "parentalControl":
-                            parental_services = section_data.pop("services", None)
-                            parental_categories = section_data.pop("categories", None)
+                    # ParentalControl: remove arrays, handle separately below
+                    parental_services = None
+                    parental_categories = None
+                    if section == "parentalControl":
+                        parental_services = section_data.pop("services", None)
+                        parental_categories = section_data.pop("categories", None)
 
-                        client._api_call(
-                            "PATCH",
-                            f"/profiles/{profile_id}/{section}",
-                            data=section_data,
-                        )
-                        click.echo(f"  ✓ Updated {section}")
+                    client._api_call(
+                        "PATCH",
+                        f"/profiles/{profile_id}/{section}",
+                        data=section_data,
+                    )
+                    click.echo(f"  ✓ Updated {section}")
 
-                        # Update parentalControl arrays using dedicated endpoints
-                        if section == "parentalControl":
-                            if parental_categories is not None:
-                                try:
-                                    client._api_call(
-                                        "PUT",
-                                        f"/profiles/{profile_id}/parentalControl/categories",
-                                        data=parental_categories,
-                                    )
-                                    click.echo("  ✓ Updated parentalControl/categories")
-                                except Exception as e:
-                                    fail(f"  ✗ Failed to update parentalControl/categories: {e}")
-                            if parental_services is not None:
-                                try:
-                                    client._api_call(
-                                        "PUT",
-                                        f"/profiles/{profile_id}/parentalControl/services",
-                                        data=parental_services,
-                                    )
-                                    click.echo("  ✓ Updated parentalControl/services")
-                                except Exception as e:
-                                    fail(f"  ✗ Failed to update parentalControl/services: {e}")
-                    except Exception as e:
-                        fail(f"  ✗ Failed to update {section}: {e}")
+                    # Update parentalControl arrays using dedicated endpoints
+                    if section == "parentalControl":
+                        if parental_categories is not None:
+                            try:
+                                client._api_call(
+                                    "PUT",
+                                    f"/profiles/{profile_id}/parentalControl/categories",
+                                    data=parental_categories,
+                                )
+                                click.echo("  ✓ Updated parentalControl/categories")
+                            except Exception as e:
+                                fail(f"  ✗ Failed to update parentalControl/categories: {e}")
+                        if parental_services is not None:
+                            try:
+                                client._api_call(
+                                    "PUT",
+                                    f"/profiles/{profile_id}/parentalControl/services",
+                                    data=parental_services,
+                                )
+                                click.echo("  ✓ Updated parentalControl/services")
+                            except Exception as e:
+                                fail(f"  ✗ Failed to update parentalControl/services: {e}")
+                except Exception as e:
+                    fail(f"  ✗ Failed to update {section}: {e}")
 
         # Update denylist
         if "denylist" in profile:
@@ -565,44 +562,41 @@ def update(name, profile_file, api_key_file, profile_id_file, variables, var_fil
                 for entry in profile["denylist"]
                 if entry.get("active", True)
             }
-            if dry_run:
-                click.echo(f"  Would sync denylist ({len(desired_denylist)} domains)")
-            else:
-                try:
-                    current_data = client._api_call(
-                        "GET", f"/profiles/{profile_id}/denylist"
+            try:
+                current_data = client._api_call(
+                    "GET", f"/profiles/{profile_id}/denylist"
+                )
+                current_denylist = {
+                    entry["id"] for entry in current_data.get("data", [])
+                }
+
+                to_add = desired_denylist - current_denylist
+                to_remove = current_denylist - desired_denylist
+
+                if to_add or to_remove:
+                    click.echo("  Denylist changes:", err=True)
+                    if to_add:
+                        click.echo(f"    Adding: {sorted(to_add)}", err=True)
+                    if to_remove:
+                        click.echo(f"    Removing: {sorted(to_remove)}", err=True)
+
+                for domain in to_add:
+                    client._api_call(
+                        "POST",
+                        f"/profiles/{profile_id}/denylist",
+                        data={"id": domain, "active": True},
                     )
-                    current_denylist = {
-                        entry["id"] for entry in current_data.get("data", [])
-                    }
 
-                    to_add = desired_denylist - current_denylist
-                    to_remove = current_denylist - desired_denylist
-
-                    if to_add or to_remove:
-                        click.echo("  Denylist changes:", err=True)
-                        if to_add:
-                            click.echo(f"    Adding: {sorted(to_add)}", err=True)
-                        if to_remove:
-                            click.echo(f"    Removing: {sorted(to_remove)}", err=True)
-
-                    for domain in to_add:
-                        client._api_call(
-                            "POST",
-                            f"/profiles/{profile_id}/denylist",
-                            data={"id": domain, "active": True},
-                        )
-
-                    for domain in to_remove:
-                        client._api_call(
-                            "DELETE", f"/profiles/{profile_id}/denylist/{domain}"
-                        )
-
-                    click.echo(
-                        f"  ✓ Updated denylist (+{len(to_add)} -{len(to_remove)})"
+                for domain in to_remove:
+                    client._api_call(
+                        "DELETE", f"/profiles/{profile_id}/denylist/{domain}"
                     )
-                except Exception as e:
-                    fail(f"  ✗ Failed to update denylist: {e}")
+
+                click.echo(
+                    f"  ✓ Updated denylist (+{len(to_add)} -{len(to_remove)})"
+                )
+            except Exception as e:
+                fail(f"  ✗ Failed to update denylist: {e}")
 
         # Update allowlist
         if "allowlist" in profile:
@@ -611,44 +605,41 @@ def update(name, profile_file, api_key_file, profile_id_file, variables, var_fil
                 for entry in profile["allowlist"]
                 if entry.get("active", True)
             }
-            if dry_run:
-                click.echo(f"  Would sync allowlist ({len(desired_allowlist)} domains)")
-            else:
-                try:
-                    current_data = client._api_call(
-                        "GET", f"/profiles/{profile_id}/allowlist"
+            try:
+                current_data = client._api_call(
+                    "GET", f"/profiles/{profile_id}/allowlist"
+                )
+                current_allowlist = {
+                    entry["id"] for entry in current_data.get("data", [])
+                }
+
+                to_add = desired_allowlist - current_allowlist
+                to_remove = current_allowlist - desired_allowlist
+
+                if to_add or to_remove:
+                    click.echo("  Allowlist changes:", err=True)
+                    if to_add:
+                        click.echo(f"    Adding: {sorted(to_add)}", err=True)
+                    if to_remove:
+                        click.echo(f"    Removing: {sorted(to_remove)}", err=True)
+
+                for domain in to_add:
+                    client._api_call(
+                        "POST",
+                        f"/profiles/{profile_id}/allowlist",
+                        data={"id": domain, "active": True},
                     )
-                    current_allowlist = {
-                        entry["id"] for entry in current_data.get("data", [])
-                    }
 
-                    to_add = desired_allowlist - current_allowlist
-                    to_remove = current_allowlist - desired_allowlist
-
-                    if to_add or to_remove:
-                        click.echo("  Allowlist changes:", err=True)
-                        if to_add:
-                            click.echo(f"    Adding: {sorted(to_add)}", err=True)
-                        if to_remove:
-                            click.echo(f"    Removing: {sorted(to_remove)}", err=True)
-
-                    for domain in to_add:
-                        client._api_call(
-                            "POST",
-                            f"/profiles/{profile_id}/allowlist",
-                            data={"id": domain, "active": True},
-                        )
-
-                    for domain in to_remove:
-                        client._api_call(
-                            "DELETE", f"/profiles/{profile_id}/allowlist/{domain}"
-                        )
-
-                    click.echo(
-                        f"  ✓ Updated allowlist (+{len(to_add)} -{len(to_remove)})"
+                for domain in to_remove:
+                    client._api_call(
+                        "DELETE", f"/profiles/{profile_id}/allowlist/{domain}"
                     )
-                except Exception as e:
-                    fail(f"  ✗ Failed to update allowlist: {e}")
+
+                click.echo(
+                    f"  ✓ Updated allowlist (+{len(to_add)} -{len(to_remove)})"
+                )
+            except Exception as e:
+                fail(f"  ✗ Failed to update allowlist: {e}")
 
         # Update rewrites
         if "rewrites" in profile:
@@ -657,79 +648,69 @@ def update(name, profile_file, api_key_file, profile_id_file, variables, var_fil
                 for r in profile["rewrites"]
             ]
 
-            if dry_run:
-                click.echo(f"  Would sync rewrites ({len(desired_rewrites)} entries)")
-                for r in desired_rewrites:
-                    click.echo(f"    {r['name']} → {r['content']}")
-            else:
-                try:
-                    current_data = client._api_call(
-                        "GET", f"/profiles/{profile_id}/rewrites"
-                    )
-                    current_rewrites = current_data.get("data", [])
-                    current_set = {(r["name"], r["content"]) for r in current_rewrites}
-                    desired_set = {(r["name"], r["content"]) for r in desired_rewrites}
+            try:
+                current_data = client._api_call(
+                    "GET", f"/profiles/{profile_id}/rewrites"
+                )
+                current_rewrites = current_data.get("data", [])
+                current_set = {(r["name"], r["content"]) for r in current_rewrites}
+                desired_set = {(r["name"], r["content"]) for r in desired_rewrites}
 
-                    to_add = desired_set - current_set
-                    to_remove = current_set - desired_set
+                to_add = desired_set - current_set
+                to_remove = current_set - desired_set
 
-                    # Build id lookup for removals
-                    id_lookup = {
-                        (r["name"], r["content"]): r["id"] for r in current_rewrites
-                    }
+                # Build id lookup for removals
+                id_lookup = {
+                    (r["name"], r["content"]): r["id"] for r in current_rewrites
+                }
 
-                    if to_add or to_remove:
-                        click.echo("  Rewrite changes:", err=True)
-                        if to_add:
-                            click.echo(
-                                f"    Adding: {sorted(to_add)}",
-                                err=True,
-                            )
-                        if to_remove:
-                            click.echo(
-                                f"    Removing: {sorted(to_remove)}",
-                                err=True,
-                            )
-
-                    for name, content in to_add:
-                        client._api_call(
-                            "POST",
-                            f"/profiles/{profile_id}/rewrites",
-                            data={"name": name, "content": content},
+                if to_add or to_remove:
+                    click.echo("  Rewrite changes:", err=True)
+                    if to_add:
+                        click.echo(
+                            f"    Adding: {sorted(to_add)}",
+                            err=True,
+                        )
+                    if to_remove:
+                        click.echo(
+                            f"    Removing: {sorted(to_remove)}",
+                            err=True,
                         )
 
-                    for name, content in to_remove:
-                        rewrite_id = id_lookup.get((name, content))
-                        if rewrite_id:
-                            client._api_call(
-                                "DELETE",
-                                f"/profiles/{profile_id}/rewrites/{rewrite_id}",
-                            )
-
-                    click.echo(
-                        f"  ✓ Updated rewrites (+{len(to_add)} -{len(to_remove)})"
+                for name, content in to_add:
+                    client._api_call(
+                        "POST",
+                        f"/profiles/{profile_id}/rewrites",
+                        data={"name": name, "content": content},
                     )
-                except Exception as e:
-                    fail(f"  ✗ Failed to update rewrites: {e}")
+
+                for name, content in to_remove:
+                    rewrite_id = id_lookup.get((name, content))
+                    if rewrite_id:
+                        client._api_call(
+                            "DELETE",
+                            f"/profiles/{profile_id}/rewrites/{rewrite_id}",
+                        )
+
+                click.echo(
+                    f"  ✓ Updated rewrites (+{len(to_add)} -{len(to_remove)})"
+                )
+            except Exception as e:
+                fail(f"  ✗ Failed to update rewrites: {e}")
 
         # Update settings last
         if "settings" in profile:
-            if dry_run:
-                click.echo("  Would update settings")
-            else:
-                try:
-                    client._api_call(
-                        "PATCH",
-                        f"/profiles/{profile_id}/settings",
-                        data=profile["settings"],
-                    )
-                    click.echo("  ✓ Updated settings")
-                except Exception as e:
-                    fail(f"  ✗ Failed to update settings: {e}")
+            try:
+                client._api_call(
+                    "PATCH",
+                    f"/profiles/{profile_id}/settings",
+                    data=profile["settings"],
+                )
+                click.echo("  ✓ Updated settings")
+            except Exception as e:
+                fail(f"  ✗ Failed to update settings: {e}")
 
-        if dry_run:
-            click.echo("Dry-run complete - no changes made.")
-        elif failures:
+        if failures:
             click.echo(f"Error: {len(failures)} section(s) failed", err=True)
             sys.exit(1)
         else:

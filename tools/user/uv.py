@@ -5,38 +5,23 @@ from tools.log import Color, debug, log
 from tools.user import files as files_section
 from tools.user import secrets_flow
 from tools.util import (
+    binary_missing,
     checked_packages,
     get_pkg_commit,
     get_pkg_source,
     get_pkg_version,
     pkg_install_spec,
+    pkg_state_entry,
     pkg_unpinned,
     run_command,
     version_changed,
 )
 
 
-def _uv_entry(pkg_info: Dict) -> Dict:
-    entry = {
-        "installed": True,
-        "version": get_pkg_version(pkg_info),
-        "source": get_pkg_source(pkg_info),
-    }
-    commit = get_pkg_commit(pkg_info)
-    if commit:
-        entry["commit"] = commit
-    return entry
-
-
 def _uv_commit_spec(source: str, commit: str) -> str:
     """Pin `source` to `commit`: the ref goes before any `#fragment`."""
     base, sep, fragment = source.partition("#")
     return f"{base}@{commit}{sep}{fragment}"
-
-
-def binary_missing(pkg_info: Dict, bin_dir: str) -> bool:
-    binary = pkg_info.get("binary")
-    return bool(binary) and not os.path.exists(os.path.join(os.path.expanduser(bin_dir), binary))
 
 
 def _context(paths: Dict, state: Dict):
@@ -266,7 +251,7 @@ def install_uv_packages(
                 success = False
                 continue
             log(f"Installed: {spec}", Color.GREEN)
-            tracked[pkg] = _uv_entry(pkg_info)
+            tracked[pkg] = pkg_state_entry(pkg_info)
             secrets_flow.owe_restarts(state, units[pkg], f"uv/{pkg}")
     elif not to_remove:
         debug("All UV packages already installed", Color.BLUE)
@@ -287,7 +272,7 @@ def install_uv_packages(
     # (drops any legacy fields such as the old "binary").
     for pkg, pkg_info in packages.items():
         if pkg in tracked and pkg not in to_install:
-            tracked[pkg] = _uv_entry(pkg_info)
+            tracked[pkg] = pkg_state_entry(pkg_info)
 
     if tracked != state_pkgs:
         state.setdefault("uv", {})["packages"] = tracked

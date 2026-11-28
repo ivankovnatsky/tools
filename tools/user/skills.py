@@ -549,11 +549,6 @@ def plan(skills_config: Dict, config_dir: str, state: Dict) -> Dict[str, List]:
     return result
 
 
-def _entry(section: Dict, path: str) -> Dict:
-    entry = section.get(path)
-    return entry if isinstance(entry, dict) else {}
-
-
 def _git_sources(skills_config: Dict) -> Dict[str, Dict]:
     """Git sources that at least one enable entry refers to."""
     sources = skills_config.get("sources") or {}

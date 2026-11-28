@@ -1,10 +1,13 @@
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict
+from types import SimpleNamespace
+from typing import Callable, Dict, Optional, Tuple
 
 from tools.log import Color, debug, log
 from tools.user import secrets_flow
 from tools.util import (
+    binary_missing,
     checked_packages,
     get_pkg_post_install,
     get_pkg_subpackages,
@@ -19,22 +22,32 @@ from tools.util import (
 CONFIG_FILE_REMOVED = "configFile is no longer supported; manage the dotfile with files"
 
 
-def binary_missing(pkg_info: Dict, bin_dir: str) -> bool:
-    binary = pkg_info.get("binary")
-    return bool(binary) and not os.path.exists(os.path.join(os.path.expanduser(bin_dir), binary))
+@dataclass(frozen=True)
+class JsManager:
+    """A prefix-based global JS package manager (npm, bun)."""
+
+    section: str
+    prefix: str  # paths key of the global bin dir that ownership is recorded against
+    path: Tuple[str, ...]  # paths keys put on PATH; the first holds the CLI
+    required: Tuple[str, ...]
+    remove: str
+    reinstall_missing: bool
 
 
-def _prefix(paths: Dict, state: Dict):
+NPM = JsManager("npm", "npmBin", ("nodejs",), ("nodejs", "npmBin"), "uninstall", True)
+
+
+def _prefix(js: JsManager, paths: Dict, state: Dict):
     """((old prefix, packages tracked there) when the prefix moved, live tracked names)."""
-    state_packages = set(state.get("npm", {}).get("packages", {}).keys())
-    old = state.get("npm", {}).get("prefix", paths.get("npmBin"))
-    if old != paths.get("npmBin"):
+    state_packages = set(state.get(js.section, {}).get("packages", {}).keys())
+    old = state.get(js.section, {}).get("prefix", paths.get(js.prefix))
+    if old != paths.get(js.prefix):
         return (old, state_packages), set()
     return None, state_packages
 
 
-def plan_removals(packages: Dict, paths: Dict, state: Dict) -> Dict:
-    released, state_packages = _prefix(paths, state)
+def plan_removals(packages: Dict, paths: Dict, state: Dict, js: JsManager = NPM) -> Dict:
+    released, state_packages = _prefix(js, paths, state)
     return {
         "released": released,
         "state_packages": state_packages,
@@ -42,20 +55,26 @@ def plan_removals(packages: Dict, paths: Dict, state: Dict) -> Dict:
     }
 
 
-def plan_installs(packages: Dict, paths: Dict, state: Dict, update: bool = False) -> Dict:
+def plan_installs(
+    packages: Dict, paths: Dict, state: Dict, update: bool = False, js: JsManager = NPM
+) -> Dict:
     """Run after removals: a removal can take a binary another package declares."""
-    _, state_packages = _prefix(paths, state)
+    _, state_packages = _prefix(js, paths, state)
     actions = []
     for pkg, pkg_info in packages.items():
         if pkg not in state_packages:
             actions.append((pkg, "install"))
-        elif version_changed(pkg, pkg_info, state, "npm"):
+        elif version_changed(pkg, pkg_info, state, js.section):
             actions.append((pkg, "update"))
-        elif paths.get("npmBin") and binary_missing(pkg_info, paths["npmBin"]):
+        elif (
+            js.reinstall_missing
+            and paths.get(js.prefix)
+            and binary_missing(pkg_info, paths[js.prefix])
+        ):
             actions.append((pkg, "reinstall"))
         elif update and pkg_unpinned(pkg_info):
             actions.append((pkg, "upgrade"))
-    units, unit_errors = secrets_flow.parse_package_units("npm", packages)
+    units, unit_errors = secrets_flow.parse_package_units(js.section, packages)
     return {"actions": actions, "units": units, "unit_errors": unit_errors}
 
 
@@ -67,61 +86,71 @@ def plan(packages: Dict, paths: Dict, state: Dict, update: bool = False) -> Dict
     }
 
 
-def install_npm_packages(
-    packages: Dict, paths: Dict, state: Dict, npm_config: Dict, update: bool = False
-):
-    """Declarative npm package management.
+def sync_global(
+    js: JsManager,
+    packages: Dict,
+    paths: Dict,
+    state: Dict,
+    config: Dict,
+    update: bool,
+    run: Callable,
+    plan_removals: Callable,
+    plan_installs: Callable,
+) -> Optional[SimpleNamespace]:
+    """Remove undeclared packages, then install the declared ones.
 
-    Ensures all declared packages exist in ~/.npm/bin at the declared version.
+    None when the section cannot run. `run` and the planners come from the
+    calling module.
     """
-    packages, ok = checked_packages("npm", packages)
+    section = js.section
+    packages, ok = checked_packages(section, packages)
     if not ok:
-        return False
-    if npm_config.get("configFile") is not None:
-        log(f"npm: {CONFIG_FILE_REMOVED}", Color.RED)
-        return False
+        return None
+    if config.get("configFile") is not None:
+        log(f"{section}: {CONFIG_FILE_REMOVED}", Color.RED)
+        return None
 
     # Packages recorded against a different global prefix live somewhere we no
     # longer manage; uninstalling by name would hit whatever occupies the new
     # prefix under the same name.
     p = plan_removals(packages, paths, state)
     if p["released"]:
-        log("npm prefix changed, releasing previously tracked packages", Color.YELLOW)
-        state.setdefault("npm", {})["packages"] = {}
-    state_packages = set(state.get("npm", {}).get("packages", {}).keys())
+        log(f"{section} prefix changed, releasing previously tracked packages", Color.YELLOW)
+        state.setdefault(section, {})["packages"] = {}
+    state_packages = set(state.get(section, {}).get("packages", {}).keys())
 
     # Fail with a clear message instead of a KeyError traceback when the
     # paths a reconcile would need are not configured.
     if packages or state_packages:
-        missing = [k for k in ("nodejs", "npmBin") if not paths.get(k)]
+        missing = [k for k in js.required if not paths.get(k)]
         if missing:
             log(
-                "npm: required paths missing "
+                f"{section}: required paths missing "
                 f"({', '.join('paths.' + k for k in missing)}), cannot reconcile",
                 Color.RED,
             )
-            return False
+            return None
 
     env = os.environ.copy()
-    env["PATH"] = f"{paths.get('nodejs', '')}:{env.get('PATH', '')}"
+    env["PATH"] = ":".join([paths.get(k, "") for k in js.path] + [env.get("PATH", "")])
+    cli = f"{paths.get(js.path[0])}/{section}"
 
     state_changed = False
     success = True
 
     # 1. CLEANUP: Remove packages no longer in config (state is the source of
-    # truth; npm uninstall is keyed by package name, not a binary path).
+    # truth; removal is keyed by package name, not a binary path).
     # Keep failed removals in state so the next run retries them instead of
     # forgetting a package that is still installed.
-    state_pkgs = state.get("npm", {}).get("packages", {})
+    state_pkgs = state.get(section, {}).get("packages", {})
     to_remove = p["remove"]
     failed_removals: Dict[str, Dict] = {}
 
     if to_remove:
-        log(f"Removing npm packages: {', '.join(to_remove)}", Color.RED)
-        cmd = [f"{paths['nodejs']}/npm", "uninstall", "-g"] + to_remove
-        returncode, _, stderr = run_command(cmd, env)
+        log(f"Removing {section} packages: {', '.join(to_remove)}", Color.RED)
+        returncode, _, stderr = run([cli, js.remove, "-g"] + to_remove, env)
         if returncode != 0:
-            log(f"Failed to remove npm packages: {stderr}", Color.RED)
+            log(f"Failed to remove {section} packages: {stderr}", Color.RED)
             failed_removals = {pkg: state_pkgs[pkg] for pkg in to_remove}
             success = False
         state_changed = True
@@ -142,23 +171,68 @@ def install_npm_packages(
     # Entries with invalid restartUnits are not (re)installed: keep their old state.
     install_failed = {pkg for pkg in packages if pkg not in units}
     if to_install:
-        log(f"Installing npm packages: {', '.join(to_install)}", Color.GREEN)
-        cmd = [f"{paths['nodejs']}/npm", "install", "-g"] + to_install
-        returncode, stdout, stderr = run_command(cmd, env)
+        log(f"Installing {section} packages: {', '.join(to_install)}", Color.GREEN)
+        returncode, stdout, stderr = run([cli, "install", "-g"] + to_install, env)
         if returncode != 0:
-            log(f"Failed to install npm packages: {stderr}", Color.RED)
+            log(f"Failed to install {section} packages: {stderr}", Color.RED)
             # No early return: the removals above already mutated the system,
-            # so state must still be rewritten below or the next run retries
-            # `npm uninstall -g` on packages that are already gone — forever.
+            # so state must still be rewritten or the next run retries the
+            # removal of packages that are already gone — forever.
             success = False
             install_failed |= set(to_install_names)
         else:
             for pkg in to_install_names:
-                secrets_flow.owe_restarts(state, units[pkg], f"npm/{pkg}")
+                secrets_flow.owe_restarts(state, units[pkg], f"{section}/{pkg}")
         state_changed = True
 
     if not to_remove and not to_install:
-        debug("All npm packages in sync", Color.BLUE)
+        debug(f"All {section} packages in sync", Color.BLUE)
+
+    return SimpleNamespace(
+        packages=packages,
+        env=env,
+        success=success,
+        changed=state_changed,
+        failed_removals=failed_removals,
+        install_failed=install_failed,
+        installed=to_install_names,
+    )
+
+
+def record_state(
+    js: JsManager, r: SimpleNamespace, paths: Dict, state: Dict, entry: Callable
+) -> None:
+    """Rewrite tracked packages (always, even on partial failure). Failed
+    removals are kept so cleanup retries; packages not (re)installed keep their
+    old entry (or none) so the next run still sees the mismatch. Comparing the
+    rebuilt entries persists a pure metadata change (e.g. shedding a legacy
+    "binary" field) even on a no-op sync."""
+    stored = state.get(js.section, {}).get("packages", {})
+    tracked = dict(r.failed_removals)
+    for pkg, pkg_info in r.packages.items():
+        if pkg in r.install_failed:
+            if pkg in stored:
+                tracked[pkg] = stored[pkg]
+            continue
+        tracked[pkg] = entry(pkg, pkg_info)
+    if r.changed or tracked != stored:
+        state.setdefault(js.section, {})["packages"] = tracked
+    state.setdefault(js.section, {})["prefix"] = paths.get(js.prefix)
+
+
+def install_npm_packages(
+    packages: Dict, paths: Dict, state: Dict, npm_config: Dict, update: bool = False
+):
+    """Declarative npm package management.
+
+    Ensures all declared packages exist in ~/.npm/bin at the declared version.
+    """
+    r = sync_global(
+        NPM, packages, paths, state, npm_config, update, run_command, plan_removals, plan_installs
+    )
+    if r is None:
+        return False
+    packages, env = r.packages, r.env
 
     # 3. POST-INSTALL: Run postInstall commands for packages that need them
     # npm global prefix layout: <prefix>/lib/node_modules/<pkg>
@@ -176,7 +250,7 @@ def install_npm_packages(
         )
         # Run if: package was just installed, or postInstall command changed,
         # or never ran before
-        just_installed = pkg in to_install_names and pkg not in install_failed
+        just_installed = pkg in r.installed and pkg not in r.install_failed
         if just_installed or post_install != stored_post_install:
             log(f"Running postInstall for {pkg}: {post_install}", Color.GREEN)
             returncode, stdout, stderr = run_command(
@@ -189,7 +263,7 @@ def install_npm_packages(
                 post_install_failed.add(pkg)
             else:
                 log(f"postInstall completed for {pkg}", Color.GREEN)
-                state_changed = True
+                r.changed = True
 
     # 4. SUBPACKAGES: Install additional deps inside package's node_modules
     # pkg -> its previously recorded subpackages, kept when an install fails so
@@ -234,22 +308,14 @@ def install_npm_packages(
             subpkg_failed[pkg] = stored_subpkgs
         else:
             log(f"Installed subpackages for {pkg}", Color.GREEN)
-            state_changed = True
+            r.changed = True
 
-    # Update state (always save progress, even on partial failure). Packages
-    # whose uninstall failed are kept so cleanup is retried next run. Compare
-    # the rebuilt entries against what is stored so a pure metadata change
-    # (e.g. shedding a legacy "binary" field) is persisted even on a no-op sync.
-    stored_pkgs = state.get("npm", {}).get("packages", {})
-    npm_state = dict(failed_removals)
-    for pkg, pkg_info in packages.items():
-        if pkg in install_failed:
-            # Not (re)installed: keep the old entry (or none) so the next run
-            # still sees the mismatch and retries.
-            if pkg in stored_pkgs:
-                npm_state[pkg] = stored_pkgs[pkg]
-            continue
-        npm_state[pkg] = {
+    record_state(
+        NPM,
+        r,
+        paths,
+        state,
+        lambda pkg, pkg_info: {
             **pkg_state_entry(pkg_info),
             "subpackages": subpkg_failed.get(pkg, get_pkg_subpackages(pkg_info)),
             # A failed hook records the empty "never ran" marker, so the next
@@ -257,9 +323,6 @@ def install_npm_packages(
             # command would mask a failure of an *unchanged* hook after a
             # version update.
             "postInstall": ("" if pkg in post_install_failed else get_pkg_post_install(pkg_info)),
-        }
-    if state_changed or npm_state != stored_pkgs:
-        state.setdefault("npm", {})["packages"] = npm_state
-    state.setdefault("npm", {})["prefix"] = paths.get("npmBin")
-
-    return success and not subpkg_failed and not post_install_failed
+        },
+    )
+    return r.success and not subpkg_failed and not post_install_failed

@@ -143,7 +143,7 @@
             ) "pyproject.toml dev group must pin ${expected} to match nixpkgs, found ${toString pinned}";
             pkgs.runCommand "ruff-pin" { } "touch $out";
 
-          # test_alerting imports digest from the sibling ../discord directory.
+          # The reposync tests import digest from the sibling ../discord directory.
           reposync-tests =
             pkgs.runCommand "reposync-tests"
               {
@@ -152,6 +152,7 @@
                     ps.click
                     ps.discord-webhook
                   ]))
+                  pkgs.git
                 ];
                 reposync = cleanPythonSource ./packages/reposync;
                 discord = cleanPythonSource ./packages/discord;
@@ -162,7 +163,21 @@
                 cp -r "$discord" packages/discord
                 chmod -R u+w packages
                 cd packages/reposync
-                python -m unittest test_alerting -v
+                python -m unittest discover -p 'test_*.py' -v
+                touch "$out"
+              '';
+
+          rebuild-tests =
+            pkgs.runCommand "rebuild-tests"
+              {
+                nativeBuildInputs = [ pkgs.python3 ];
+                src = cleanPythonSource ./packages/rebuild;
+              }
+              ''
+                cp -r "$src" rebuild
+                chmod -R u+w rebuild
+                cd rebuild
+                python -m unittest discover -p 'test_*.py' -v
                 touch "$out"
               '';
         };

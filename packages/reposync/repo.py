@@ -17,7 +17,7 @@ from bundle import (
 from git_ops import commit_count, git_dir_of, has_git_lock, run_git
 
 
-def _configure_local_branch(path, branch, remote, name, webhook_url):
+def _configure_local_branch(path, branch, remote, name):
     """Configure the local branch ref + upstream tracking from an existing
     remote-tracking ref, using only plumbing so the working tree is never
     touched. If HEAD is currently unborn, also point HEAD at the new branch
@@ -47,7 +47,6 @@ def _configure_local_branch(path, branch, remote, name, webhook_url):
     )
     if result.returncode != 0:
         alert(
-            webhook_url,
             f"`{name}`: failed to create branch {branch} — {result.stderr.strip()}",
         )
         return False
@@ -58,7 +57,6 @@ def _configure_local_branch(path, branch, remote, name, webhook_url):
     )
     if result.returncode != 0:
         alert(
-            webhook_url,
             f"`{name}`: failed to set upstream tracking for {branch} — {result.stderr.strip()}",
         )
         return False
@@ -82,7 +80,6 @@ def _configure_local_branch(path, branch, remote, name, webhook_url):
     )
     if result.returncode != 0:
         alert(
-            webhook_url,
             f"`{name}`: failed to point HEAD at {branch} — {result.stderr.strip()}",
         )
         return False
@@ -92,7 +89,6 @@ def _configure_local_branch(path, branch, remote, name, webhook_url):
     result = run_git("read-tree", "HEAD", cwd=path, check=False)
     if result.returncode != 0:
         alert(
-            webhook_url,
             f"`{name}`: failed to populate index from HEAD — {result.stderr.strip()}",
         )
         return False
@@ -111,7 +107,7 @@ def _ignore_file(repo):
     return os.path.join(repo["path"], ".gitignore")
 
 
-def _ensure_gitignore(gitignore_path, lines, name, webhook_url):
+def _ensure_gitignore(gitignore_path, lines, name):
     """Enforce the content of the repo's ignore file. Rewritten whenever it
     drifts, so the config stays the single source of truth — the common case
     being `["*"]` over a directory like $HOME, where tracking is opt-in via
@@ -127,7 +123,7 @@ def _ensure_gitignore(gitignore_path, lines, name, webhook_url):
     except FileNotFoundError:
         pass
     except OSError as exc:
-        alert(webhook_url, f"`{name}`: could not read {gitignore_path} — {exc}")
+        alert(f"`{name}`: could not read {gitignore_path} — {exc}")
         return False
 
     try:
@@ -135,13 +131,13 @@ def _ensure_gitignore(gitignore_path, lines, name, webhook_url):
         with open(gitignore_path, "w") as f:
             f.write(desired)
     except OSError as exc:
-        alert(webhook_url, f"`{name}`: could not write {gitignore_path} — {exc}")
+        alert(f"`{name}`: could not write {gitignore_path} — {exc}")
         return False
     click.echo(f"{name}: wrote {gitignore_path}", err=True)
     return True
 
 
-def _ensure_identity(path, identity, name, webhook_url):
+def _ensure_identity(path, identity, name):
     """Enforce repo-local committer identity. Repo-local config outranks
     every global/include rule, so commits made in this repo use the
     configured identity no matter who commits or what the global git
@@ -163,7 +159,6 @@ def _ensure_identity(path, identity, name, webhook_url):
         result = run_git("config", "--local", key, value, cwd=path, check=False)
         if result.returncode != 0:
             alert(
-                webhook_url,
                 f"`{name}`: failed to set {key} — {result.stderr.strip()}",
             )
             return False
@@ -178,7 +173,7 @@ def _worktree_ok(path):
     return current.returncode == 0 and current.stdout.strip() == path
 
 
-def _ensure_worktree(path, name, webhook_url):
+def _ensure_worktree(path, name):
     """Enforce core.worktree for a repo with an outside `gitDir`, so plain
     `git --git-dir <gitDir>` by hand finds the work tree. reposync itself
     always passes GIT_WORK_TREE and does not depend on it.
@@ -190,7 +185,6 @@ def _ensure_worktree(path, name, webhook_url):
     result = run_git("config", "--local", "core.worktree", path, cwd=path, check=False)
     if result.returncode != 0:
         alert(
-            webhook_url,
             f"`{name}`: failed to set core.worktree — {result.stderr.strip()}",
         )
         return False
@@ -198,7 +192,7 @@ def _ensure_worktree(path, name, webhook_url):
     return True
 
 
-def init_repo(repo, webhook_url=None):
+def init_repo(repo):
     path = repo["path"]
     remote = repo["remote"]
     remote_url = repo.get("remoteUrl")
@@ -222,7 +216,7 @@ def init_repo(repo, webhook_url=None):
         try:
             os.makedirs(path, exist_ok=True)
         except OSError as exc:
-            alert(webhook_url, f"`{name}`: could not create {path} — {exc}")
+            alert(f"`{name}`: could not create {path} — {exc}")
             return False
         click.echo(f"{name}: created directory {path}", err=True)
 
@@ -233,7 +227,6 @@ def init_repo(repo, webhook_url=None):
                 os.makedirs(parent, exist_ok=True)
             except OSError as exc:
                 alert(
-                    webhook_url,
                     f"`{name}`: could not create parent directory {parent} — {exc}",
                 )
                 return False
@@ -260,9 +253,7 @@ def init_repo(repo, webhook_url=None):
                 check=False,
             )
             if result.returncode != 0:
-                alert(
-                    webhook_url, f"`{name}`: git clone failed — {result.stderr.strip()}"
-                )
+                alert(f"`{name}`: git clone failed — {result.stderr.strip()}")
                 return False
 
     git_dir = git_dir_of(path)
@@ -274,24 +265,24 @@ def init_repo(repo, webhook_url=None):
             try:
                 os.makedirs(os.path.dirname(git_dir.rstrip("/")), exist_ok=True)
             except OSError as exc:
-                alert(webhook_url, f"`{name}`: could not create {git_dir} — {exc}")
+                alert(f"`{name}`: could not create {git_dir} — {exc}")
                 return False
         click.echo(f"{name}: initializing git repo at {path}", err=True)
         result = run_git("init", "-b", branch, cwd=path)
         if result.returncode != 0:
-            alert(webhook_url, f"`{name}`: git init failed")
+            alert(f"`{name}`: git init failed")
             return False
 
-    if repo.get("gitDir") and not _ensure_worktree(path, name, webhook_url):
+    if repo.get("gitDir") and not _ensure_worktree(path, name):
         return False
 
     if gitignore is not None and not _ensure_gitignore(
-        _ignore_file(repo), gitignore, name, webhook_url
+        _ignore_file(repo), gitignore, name
     ):
         return False
 
     identity = repo.get("identity") or {}
-    if identity and not _ensure_identity(path, identity, name, webhook_url):
+    if identity and not _ensure_identity(path, identity, name):
         return False
 
     if remote_url is None and bundle_file is None:
@@ -324,7 +315,7 @@ def init_repo(repo, webhook_url=None):
     fetch_args = ["fetch"] + (["--prune"] if prune else []) + [remote]
     result = run_git(*fetch_args, cwd=path, check=False)
     if result.returncode != 0:
-        alert(webhook_url, f"`{name}`: fetch failed — {result.stderr.strip()}")
+        alert(f"`{name}`: fetch failed — {result.stderr.strip()}")
         return False
 
     # Ensure branch exists and tracks remote
@@ -335,7 +326,7 @@ def init_repo(repo, webhook_url=None):
             "rev-parse", "--verify", f"{remote}/{branch}", cwd=path, check=False
         )
         if result.returncode == 0:
-            if not _configure_local_branch(path, branch, remote, name, webhook_url):
+            if not _configure_local_branch(path, branch, remote, name):
                 return False
         else:
             click.echo(
@@ -398,7 +389,7 @@ def needs_init(repo):
     return False
 
 
-def _stage_local_changes(path, branch, name, webhook_url):
+def _stage_local_changes(path, branch, name):
     """Run `git add --all` so untracked or modified files don't block the
     next ff-only pull (incoming commits that touch the same paths would
     otherwise refuse to merge with "untracked working tree files would
@@ -421,7 +412,6 @@ def _stage_local_changes(path, branch, name, webhook_url):
     status = run_git("status", "--porcelain", cwd=path, check=False)
     if status.returncode != 0:
         alert(
-            webhook_url,
             f"`{name}`: stage status check failed — {status.stderr.strip()}",
         )
         return False, False
@@ -431,7 +421,6 @@ def _stage_local_changes(path, branch, name, webhook_url):
     add_result = run_git("add", "--all", cwd=path, check=False)
     if add_result.returncode != 0:
         alert(
-            webhook_url,
             f"`{name}`: `git add --all` failed — {add_result.stderr.strip()}",
         )
         return False, False
@@ -439,7 +428,7 @@ def _stage_local_changes(path, branch, name, webhook_url):
     return True, True
 
 
-def sync_repo(repo, webhook_url=None):
+def sync_repo(repo):
     path = repo["path"]
     remote = repo["remote"]
     remote_url = repo.get("remoteUrl")
@@ -455,14 +444,12 @@ def sync_repo(repo, webhook_url=None):
         # init_repo runs before sync_repo; reaching here means init was
         # supposed to handle this and didn't. Alert so the user investigates.
         alert(
-            webhook_url,
             f"`{name}`: cannot sync — {path} does not exist (init did not run or failed)",
         )
         return False
 
     if not os.path.isdir(git_dir_of(path)):
         alert(
-            webhook_url,
             f"`{name}`: cannot sync — {path} is not a git repo (init did not configure it)",
         )
         return False
@@ -477,11 +464,11 @@ def sync_repo(repo, webhook_url=None):
     actions = []
 
     identity = repo.get("identity") or {}
-    if identity and not _ensure_identity(path, identity, name, webhook_url):
+    if identity and not _ensure_identity(path, identity, name):
         return False
 
     if auto_stage:
-        acted, stage_ok = _stage_local_changes(path, branch, name, webhook_url)
+        acted, stage_ok = _stage_local_changes(path, branch, name)
         if not stage_ok:
             return False
         if acted:
@@ -497,7 +484,7 @@ def sync_repo(repo, webhook_url=None):
 
     fetch = True
     if bundle_file is not None:
-        state = bundle_state(bundle_file, name, webhook_url)
+        state = bundle_state(bundle_file, name)
         if state in (CONFLICT, ERROR):
             return False
         if state == MISSING:
@@ -523,7 +510,6 @@ def sync_repo(repo, webhook_url=None):
                 local.stdout.strip(),
                 known.stdout.strip() if known.returncode == 0 else None,
                 name,
-                webhook_url,
                 missing=True,
             )
             if pub_ok:
@@ -543,7 +529,7 @@ def sync_repo(repo, webhook_url=None):
         # moved since the last fetch.
         tip = bundle_tip(bundle_file, branch)
         if tip is None:
-            alert(webhook_url, f"`{name}`: bundle unreadable or missing {branch}")
+            alert(f"`{name}`: bundle unreadable or missing {branch}")
             return False
         known = run_git(
             "rev-parse", "--verify", f"{remote}/{branch}", cwd=path, check=False
@@ -554,7 +540,7 @@ def sync_repo(repo, webhook_url=None):
     fetch_args = ["fetch"] + (["--prune"] if prune else []) + [remote]
     result = run_git(*fetch_args, cwd=path, check=False) if fetch else None
     if result is not None and result.returncode != 0:
-        alert(webhook_url, f"`{name}`: fetch failed — {result.stderr.strip()}")
+        alert(f"`{name}`: fetch failed — {result.stderr.strip()}")
         return False
 
     # Check if remote branch exists
@@ -632,7 +618,6 @@ def sync_repo(repo, webhook_url=None):
                 ]
                 detail = "; ".join(reason[:8]) if reason else "not fast-forward"
                 alert(
-                    webhook_url,
                     f"`{name}`: pull failed — {detail} — resolve manually",
                 )
                 ok = False
@@ -654,7 +639,6 @@ def sync_repo(repo, webhook_url=None):
                 )
                 if is_ancestor.returncode != 0:
                     alert(
-                        webhook_url,
                         f"`{name}`: merge --ff-only returned OK but {branch}@{local_after[:8]} is not descended from target {target_sha[:8]} — investigate",
                     )
                     ok = False
@@ -686,7 +670,6 @@ def sync_repo(repo, webhook_url=None):
                     local_sha,
                     remote_sha,
                     name,
-                    webhook_url,
                 )
                 if not pub_ok:
                     ok = False
@@ -698,11 +681,10 @@ def sync_repo(repo, webhook_url=None):
             stderr = result.stderr.strip()
             if "non-fast-forward" in stderr or "rejected" in stderr:
                 alert(
-                    webhook_url,
                     f"`{name}`: push rejected (non-fast-forward) — resolve manually",
                 )
             else:
-                alert(webhook_url, f"`{name}`: push failed — {stderr}")
+                alert(f"`{name}`: push failed — {stderr}")
             ok = False
         elif remote_sha and local_sha != remote_sha:
             n = commit_count(path, remote_sha, local_sha)
@@ -714,7 +696,7 @@ def sync_repo(repo, webhook_url=None):
         # cycle's `needs_init` check and the fetch above). Configure the
         # local branch via the same plumbing init uses — this is not an
         # error condition.
-        if not _configure_local_branch(path, branch, remote, name, webhook_url):
+        if not _configure_local_branch(path, branch, remote, name):
             ok = False
         else:
             actions.append("configured local branch")
@@ -747,7 +729,7 @@ def status_repo(repo):
 
     bundle_file = repo.get("bundleFile")
     if bundle_file is not None:
-        state = bundle_state(bundle_file, name, None, act=False)
+        state = bundle_state(bundle_file, name, act=False)
         if state != READY:
             click.echo(f"{name}: bundle {state}")
             return
@@ -796,7 +778,7 @@ def _in_reflog(path, branch, sha):
     return reflog.returncode == 0 and sha in reflog.stdout.split()
 
 
-def push_repo(repo, webhook_url=None, force=False):
+def push_repo(repo, force=False):
     """Force the remote to the local branch, for when local was rewound or
     rewritten on purpose and sync would otherwise pull the dropped commits
     back. Refuses unless the remote tip is one this host's branch once had,
@@ -833,7 +815,7 @@ def push_repo(repo, webhook_url=None, force=False):
     # this host never had.
     missing = False
     if bundle_file is not None:
-        state = bundle_state(bundle_file, name, webhook_url)
+        state = bundle_state(bundle_file, name)
         if state == MISSING:
             # Check against the tip last fetched, so a bundle that briefly
             # vanished is not replaced by an older one.
@@ -888,7 +870,6 @@ def push_repo(repo, webhook_url=None, force=False):
             local_sha,
             remote_sha,
             name,
-            webhook_url,
             missing=missing,
             force=True,
         )

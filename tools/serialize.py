@@ -1,8 +1,6 @@
 """Serialize plain Python data into the on-disk formats services expect."""
 
-import datetime
 import json
-import math
 import re
 from typing import Any, List, Mapping
 
@@ -11,7 +9,6 @@ from tools.util import sh_quote
 FORMATS = ("yaml", "json", "toml", "ini", "env", "raw")
 
 _ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 
 
 class SerializeError(ValueError):
@@ -110,74 +107,10 @@ def _ini_line(key: Any, value: Any) -> str:
     return f"{key} = {_scalar_text('ini', key, value)}"
 
 
-# --------------------------------------------------------------------------
-# TOML (stdlib only reads it; tomllib round-trips the output in tests)
-# --------------------------------------------------------------------------
-
-
-def _toml_key(key: Any) -> str:
-    if not isinstance(key, str):
-        raise SerializeError(f"toml: keys must be strings, got {key!r}")
-    return key if _TOML_BARE_KEY.fullmatch(key) else json.dumps(key, ensure_ascii=False)
-
-
-def _toml_value(value: Any, where: str) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, float):
-        if math.isnan(value):
-            return "nan"
-        if math.isinf(value):
-            return "inf" if value > 0 else "-inf"
-        return repr(value)
-    if isinstance(value, str):
-        # JSON string escapes are a subset of TOML basic-string escapes.
-        return json.dumps(value, ensure_ascii=False)
-    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
-        return value.isoformat()
-    if isinstance(value, (list, tuple)):
-        return "[" + ", ".join(_toml_value(v, f"{where}[]") for v in value) + "]"
-    if isinstance(value, Mapping):
-        items = ", ".join(f"{_toml_key(k)} = {_toml_value(v, where)}" for k, v in value.items())
-        return "{" + items + "}" if items else "{}"
-    if value is None:
-        raise SerializeError(f"toml: {where} is null; TOML has no null")
-    raise SerializeError(f"toml: unsupported value at {where}: {type(value).__name__}")
-
-
-def _is_table_array(value: Any) -> bool:
-    return (
-        isinstance(value, (list, tuple))
-        and bool(value)
-        and all(isinstance(v, Mapping) for v in value)
-    )
-
-
 def to_toml(data: Any) -> str:
-    lines: List[str] = []
-    _toml_table(_require_mapping("toml", data), [], lines)
-    return "".join(f"{line}\n" for line in lines).lstrip("\n")
+    import tomli_w
 
-
-def _toml_table(table: Mapping, path: List[str], lines: List[str]) -> None:
-    where = ".".join(path) or "<root>"
-    subtables = []
-    for key, value in table.items():
-        if isinstance(value, Mapping) or _is_table_array(value):
-            subtables.append((key, value))
-        else:
-            lines.append(f"{_toml_key(key)} = {_toml_value(value, f'{where}.{key}')}")
-    for key, value in subtables:
-        sub_path = path + [_toml_key(key)]
-        header = ".".join(sub_path)
-        if isinstance(value, Mapping):
-            lines.append("")
-            lines.append(f"[{header}]")
-            _toml_table(value, sub_path, lines)
-        else:
-            for item in value:
-                lines.append("")
-                lines.append(f"[[{header}]]")
-                _toml_table(item, sub_path, lines)
+    try:
+        return tomli_w.dumps(_require_mapping("toml", data))
+    except (TypeError, ValueError) as e:
+        raise SerializeError(f"toml: {e}") from None

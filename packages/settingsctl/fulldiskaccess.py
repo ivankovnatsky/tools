@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from pathlib import Path
 
 import click
 
-from common import _get_state_dir, is_macos, state_disabled
+from common import (
+    is_macos,
+    list_state,
+    list_state_matches,
+    state_disabled,
+    write_list_state,
+)
 from privacy_pane import (
     enable_apps,
     ensure_disabled,
@@ -34,40 +39,7 @@ def fda_open() -> None:
     subprocess.run(["open", FDA_URL], check=True)
 
 
-def fda_state_file() -> Path:
-    return _get_state_dir() / "fda-enabled"
-
-
-def fda_state_matches(enable_apps: list[str]) -> bool:
-    if state_disabled():
-        return False
-    state = fda_state_file()
-    if not state.exists():
-        return False
-    return state.read_text().strip() == ",".join(sorted(enable_apps))
-
-
-def fda_write_state(enable_apps: list[str]) -> None:
-    state = fda_state_file()
-    state.write_text(",".join(sorted(enable_apps)))
-
-
-def fda_previous_state() -> list[str]:
-    if state_disabled():
-        return []
-    state = fda_state_file()
-    if not state.exists():
-        return []
-    return [a.strip() for a in state.read_text().split(",") if a.strip()]
-
-
-def _record(names: list[str]) -> None:
-    if state_disabled():
-        return
-    try:
-        fda_write_state(names)
-    except Exception as e:
-        print(f"Warning: could not write state: {e}", file=sys.stderr)
+STATE = "fda-enabled"
 
 
 def fda_enable(apps: dict[str, str | None], add_missing: bool = False) -> bool:
@@ -76,12 +48,12 @@ def fda_enable(apps: dict[str, str | None], add_missing: bool = False) -> bool:
     Returns False when the pane could not be read or an app is not enabled.
     """
     names = list(apps)
-    if not add_missing and fda_state_matches(names):
+    if not add_missing and list_state_matches(STATE, names):
         print("Skipping Full Disk Access enable (already configured)")
         return True
     if not ensure_enabled(FDA_URL, "Full Disk Access", apps, add_missing):
         return False
-    _record(names)
+    write_list_state(STATE, names)
     return True
 
 
@@ -94,18 +66,18 @@ def fda_set(apps: dict[str, str | None], add_missing: bool = False) -> bool:
     out the ones that failed, so the next run retries.
     """
     names = list(apps)
-    if not add_missing and fda_state_matches(names):
+    if not add_missing and list_state_matches(STATE, names):
         print("Skipping Full Disk Access set (already configured)")
         return True
-    previous = fda_previous_state()
+    previous = list_state(STATE)
     dropped = sorted(set(previous) - set(names))
     off_ok, off = ensure_disabled(FDA_URL, "Full Disk Access", dropped)
     on_ok, on = enable_apps(FDA_URL, "Full Disk Access", apps, add_missing)
     ok = off_ok and on_ok
     if ok:
-        _record(names)
+        write_list_state(STATE, names)
     elif (kept := partial_state(previous, off, on)) != sorted(previous):
-        _record(kept)
+        write_list_state(STATE, kept)
     return ok
 
 
@@ -113,10 +85,10 @@ def fda_revoke(names: list[str]) -> bool:
     """Turn these apps off and drop them from the state file; apps not listed are off."""
     ok, off = ensure_disabled(FDA_URL, "Full Disk Access", names)
     if not state_disabled():
-        previous = fda_previous_state()
+        previous = list_state(STATE)
         kept = [a for a in previous if not off.get(a)]
         if kept != previous:
-            _record(kept)
+            write_list_state(STATE, kept)
     return ok
 
 

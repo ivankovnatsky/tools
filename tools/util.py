@@ -269,6 +269,11 @@ def pkg_state_entry(pkg_info: Dict) -> Dict:
     return entry
 
 
+def binary_missing(pkg_info: Dict, bin_dir: str) -> bool:
+    binary = pkg_info.get("binary")
+    return bool(binary) and not os.path.exists(os.path.join(os.path.expanduser(bin_dir), binary))
+
+
 def version_changed(pkg: str, pkg_info, state: Dict, manager: str) -> bool:
     """Check if declared version, source, or commit differs from state."""
     pkg_state = state.get(manager, {}).get("packages", {}).get(pkg, {})

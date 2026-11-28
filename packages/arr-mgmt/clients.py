@@ -118,60 +118,11 @@ class ArrClient:
         return self._api_call("PUT", f"/api/v{self.api_version}/config/host", data=data)
 
 
-class ProwlarrClient:
+class ProwlarrClient(ArrClient):
     """Client for Prowlarr v1 API."""
 
     def __init__(self, base_url: str, api_key: str, timeout: int = 120):
-        self.base_url = base_url.rstrip("/")
-        self.timeout = timeout
-        self.headers = {
-            "User-Agent": USER_AGENT,
-            "X-Api-Key": api_key,
-        }
-
-    def _api_call(self, method: str, endpoint: str, data=None):
-        """Make API request with error handling."""
-        url = f"{self.base_url}{endpoint}"
-        try:
-            response = requests.request(
-                method, url, json=data, headers=self.headers, timeout=self.timeout
-            )
-
-            if response.status_code == 429:
-                raise Exception("API rate limit exceeded. Please wait before retrying.")
-
-            if response.status_code == 204:
-                return None
-
-            if response.status_code not in (200, 201, 202):
-                try:
-                    error_data = response.json()
-                    click.echo(f"DEBUG: Error response: {error_data}", err=True)
-                    # Handle both dict and list error responses
-                    if isinstance(error_data, list) and len(error_data) > 0:
-                        message = error_data[0].get("errorMessage", "Unknown error")
-                    elif isinstance(error_data, dict):
-                        message = error_data.get("error", "Unknown error")
-                    else:
-                        message = "Unknown error"
-                    raise Exception(
-                        f"API error: {message} (Status: {response.status_code})"
-                    )
-                except (ValueError, requests.exceptions.JSONDecodeError):
-                    click.echo(f"DEBUG: Response text: {response.text}", err=True)
-                    raise Exception(
-                        f"API request failed with status {response.status_code}"
-                    )
-
-            try:
-                return response.json()
-            except (ValueError, requests.exceptions.JSONDecodeError) as e:
-                click.echo(f"DEBUG: Failed to parse JSON response from {url}", err=True)
-                click.echo(f"DEBUG: Response status: {response.status_code}", err=True)
-                click.echo(f"DEBUG: Response text: {response.text[:200]}", err=True)
-                raise Exception(f"Invalid JSON response: {e}")
-        except requests.exceptions.RequestException as e:
-            raise Exception(f"Network error: {e}")
+        super().__init__(base_url, api_key, timeout, api_version=1)
 
     def list_applications(self):
         """List all applications."""
@@ -208,11 +159,3 @@ class ProwlarrClient:
     def delete_indexer(self, indexer_id: int):
         """Delete an indexer."""
         return self._api_call("DELETE", f"/api/v1/indexer/{indexer_id}")
-
-    def get_host_config(self):
-        """Get current host configuration."""
-        return self._api_call("GET", "/api/v1/config/host")
-
-    def update_host_config(self, data):
-        """Update host configuration (includes bind address)."""
-        return self._api_call("PUT", "/api/v1/config/host", data=data)

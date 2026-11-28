@@ -3,51 +3,19 @@
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 
 from accessibility_ui import ACCESSIBILITY_URL, accessibility_remove
-from common import _get_state_dir, quit_app, state_disabled
+from common import (
+    list_state,
+    list_state_matches,
+    quit_app,
+    state_disabled,
+    write_list_state,
+)
 from privacy_pane import enable_apps, ensure_enabled, list_apps, partial_state
 
 
-def accessibility_state_file() -> Path:
-    return _get_state_dir() / "accessibility-enabled"
-
-
-def accessibility_state_matches(enable_apps: list[str]) -> bool:
-    """Check if state file matches the requested app list."""
-    if state_disabled():
-        return False
-    state = accessibility_state_file()
-    if not state.exists():
-        return False
-    return state.read_text().strip() == ",".join(sorted(enable_apps))
-
-
-def accessibility_write_state(enable_apps: list[str]) -> None:
-    state = accessibility_state_file()
-    state.write_text(",".join(sorted(enable_apps)))
-
-
-def accessibility_previous_state() -> list[str]:
-    if state_disabled():
-        return []
-    state = accessibility_state_file()
-    if not state.exists():
-        return []
-    raw = state.read_text().strip()
-    if not raw:
-        return []
-    return [a.strip() for a in raw.split(",") if a.strip()]
-
-
-def _record(names: list[str]) -> None:
-    if state_disabled():
-        return
-    try:
-        accessibility_write_state(names)
-    except Exception as e:
-        print(f"Warning: could not write state: {e}", file=sys.stderr)
+STATE = "accessibility-enabled"
 
 
 def _remove_confirmed(apps: list[str]) -> dict[str, bool]:
@@ -77,12 +45,12 @@ def accessibility_enable(
     Returns False when the pane could not be read or an app is not enabled.
     """
     names = list(apps)
-    if not add_missing and accessibility_state_matches(names):
+    if not add_missing and list_state_matches(STATE, names):
         print("Skipping accessibility enable (already configured)")
         return True
     if not ensure_enabled(ACCESSIBILITY_URL, "accessibility", apps, add_missing):
         return False
-    _record(names)
+    write_list_state(STATE, names)
     return True
 
 
@@ -95,12 +63,12 @@ def accessibility_set(apps: dict[str, str | None], add_missing: bool = False) ->
     out the ones that failed, so the next run retries.
     """
     target_apps = list(apps)
-    if not add_missing and accessibility_state_matches(target_apps):
+    if not add_missing and list_state_matches(STATE, target_apps):
         print("Skipping accessibility set (already configured)")
         return True
 
     ok = True
-    previous = accessibility_previous_state()
+    previous = list_state(STATE)
     to_remove = set(previous) - set(target_apps)
     gone: dict[str, bool] = {}
     if to_remove:
@@ -118,9 +86,9 @@ def accessibility_set(apps: dict[str, str | None], add_missing: bool = False) ->
     on_ok, on = enable_apps(ACCESSIBILITY_URL, "accessibility", apps, add_missing)
     ok = on_ok and ok
     if ok:
-        _record(target_apps)
+        write_list_state(STATE, target_apps)
     elif (kept := partial_state(previous, gone, on)) != sorted(previous):
-        _record(kept)
+        write_list_state(STATE, kept)
     return ok
 
 
@@ -136,8 +104,8 @@ def accessibility_revoke(names: list[str]) -> bool:
     done |= {app for app, gone in removed.items() if gone}
     ok = all(removed.values())
     if not state_disabled():
-        previous = accessibility_previous_state()
+        previous = list_state(STATE)
         kept = [a for a in previous if a not in done]
         if kept != previous:
-            _record(kept)
+            write_list_state(STATE, kept)
     return ok

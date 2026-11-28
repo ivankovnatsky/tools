@@ -8,26 +8,10 @@ from pathlib import Path
 
 import click
 
-from common import _get_state_dir, is_macos, quit_app, state_disabled
+from common import is_macos, list_state_matches, quit_app, write_list_state
 
 
-def login_state_file() -> Path:
-    return _get_state_dir() / "login-items"
-
-
-def login_state_matches(app_list: list[str]) -> bool:
-    if state_disabled():
-        return False
-    state = login_state_file()
-    if not state.exists():
-        return False
-    return state.read_text().strip() == ",".join(sorted(app_list))
-
-
-def login_write_state(app_list: list[str]) -> None:
-    if state_disabled():
-        return
-    login_state_file().write_text(",".join(sorted(app_list)))
+STATE = "login-items"
 
 
 def login_list_status() -> tuple[bool, list[str]]:
@@ -116,10 +100,7 @@ def login_set(target_apps: list[str]) -> bool:
             print(f"Added login item: {_app_name(app)}")
         else:
             ok = False
-    try:
-        login_write_state(target_apps)
-    except Exception as e:
-        print(f"Warning: could not write state: {e}", file=sys.stderr)
+    write_list_state(STATE, target_apps)
     return ok
 
 
@@ -157,7 +138,7 @@ def register(cli):
             if not app_list:
                 print("Error: specify app name(s) to add", file=sys.stderr)
                 sys.exit(1)
-            if login_state_matches(app_list):
+            if list_state_matches(STATE, app_list):
                 print("Skipping login add (already configured)")
                 return
             ok = True
@@ -175,10 +156,7 @@ def register(cli):
                     ok = False
             if not ok:
                 sys.exit(1)
-            try:
-                login_write_state(app_list)
-            except Exception as e:
-                print(f"Warning: could not write state: {e}", file=sys.stderr)
+            write_list_state(STATE, app_list)
             return
 
         if action == "remove":

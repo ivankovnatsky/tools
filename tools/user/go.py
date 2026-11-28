@@ -11,6 +11,7 @@ from tools.util import (
     get_pkg_commit,
     get_pkg_source,
     get_pkg_version,
+    pkg_state_entry,
     pkg_unpinned,
     run_command,
     version_changed,
@@ -81,16 +82,9 @@ def _go_binary(pkg: str, pkg_info: Dict) -> str:
 
 
 def _go_entry(pkg_info: Dict, path: Optional[str]) -> Dict:
-    entry = {
-        "installed": True,
-        "version": get_pkg_version(pkg_info),
-        "source": get_pkg_source(pkg_info),
-    }
+    entry = pkg_state_entry(pkg_info)
     if path:
         entry["path"] = path
-    commit = get_pkg_commit(pkg_info)
-    if commit:
-        entry["commit"] = commit
     return entry
 
 

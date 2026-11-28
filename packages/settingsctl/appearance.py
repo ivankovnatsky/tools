@@ -161,15 +161,6 @@ def appearance_write_state() -> None:
     appearance_get_state_file().write_text(date.today().isoformat())
 
 
-def appearance_remove_state() -> None:
-    if state_disabled():
-        return
-    try:
-        appearance_get_state_file().unlink()
-    except FileNotFoundError:
-        pass
-
-
 def appearance_set_dark_mode(dark: bool) -> None:
     if is_macos():
         appearance_set_dark_mode_macos(dark)

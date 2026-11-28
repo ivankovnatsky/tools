@@ -43,14 +43,3 @@ def load_config(config_file):
         if repo.get("gitDir"):
             register_git_dir(repo["path"], repo["gitDir"])
     return config
-
-
-def get_discord_webhook(config):
-    webhook_file = config.get("discordWebhookFile")
-    if webhook_file:
-        try:
-            with open(webhook_file) as f:
-                return f.read().strip()
-        except FileNotFoundError:
-            pass
-    return None

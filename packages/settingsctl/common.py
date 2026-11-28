@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import click
@@ -145,6 +146,33 @@ def _get_state_dir() -> Path:
     d = _user_home() / ".local" / "state" / "settings"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def list_state(name: str) -> list[str]:
+    """Names in the comma-separated state file `name`; [] when absent or under --no-state."""
+    if state_disabled():
+        return []
+    path = _get_state_dir() / name
+    if not path.exists():
+        return []
+    return [a.strip() for a in path.read_text().split(",") if a.strip()]
+
+
+def list_state_matches(name: str, items: list[str]) -> bool:
+    if state_disabled():
+        return False
+    path = _get_state_dir() / name
+    return path.exists() and path.read_text().strip() == ",".join(sorted(items))
+
+
+def write_list_state(name: str, items: list[str]) -> None:
+    """Record items sorted in state file `name`; a failed write only warns."""
+    if state_disabled():
+        return
+    try:
+        (_get_state_dir() / name).write_text(",".join(sorted(items)))
+    except Exception as e:
+        print(f"Warning: could not write state: {e}", file=sys.stderr)
 
 
 def run_cmd(cmd: list[str]) -> tuple[int, str, str]:

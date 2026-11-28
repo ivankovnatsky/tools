@@ -569,7 +569,6 @@ SUBCOMMANDS = (
     ["plan"],
     ["status"],
     ["watch", "--config", "."],
-    ["reconcile"],
 )
 
 
@@ -759,12 +758,10 @@ class RootRefusalTest(RootInvocation, unittest.TestCase):
                     seen, [("/Users/me/bin:/usr/bin", "/usr/bin:/bin:/usr/sbin:/sbin")]
                 )
 
-    def test_watch_and_reconcile_refuse_even_through_sudo(self):
-        for args in (["watch", "--config", "."], ["reconcile"]):
-            with self.subTest(cmd=args[0]):
-                result = self.invoke(args, {"SUDO_USER": "me", "SUDO_UID": "501"})
-                self.assertEqual(result.exit_code, 1, result.output)
-                self.assertIn(f"{args[0]} does not run as root", result.output)
+    def test_watch_refuses_even_through_sudo(self):
+        result = self.invoke(["watch", "--config", "."], {"SUDO_USER": "me", "SUDO_UID": "501"})
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("watch does not run as root", result.output)
 
 
 class FakeOps:

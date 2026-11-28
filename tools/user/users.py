@@ -35,6 +35,7 @@ import pwd
 import stat
 import sys
 import time
+from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from tools import privilege
@@ -170,13 +171,7 @@ def _shell_error(path: str, pw) -> Optional[str]:
 
 
 def _ancestors(path: str) -> List[str]:
-    out = []
-    while True:
-        parent = os.path.dirname(path)
-        if parent == path:
-            return out
-        out.append(parent)
-        path = parent
+    return [str(p) for p in Path(path).parents]
 
 
 def local_uid(name: str, run: Optional[Callable] = None) -> Optional[int]:

@@ -1445,13 +1445,5 @@ def watch(config, scope, only, approve, debounce, poll, tmux):
         wlog("Received interrupt, stopping...")
 
 
-@main.command()
-def reconcile():
-    """Continuously watch and apply config changes."""
-    _refuse_root("reconcile")
-    log("reconcile is not implemented yet", Color.YELLOW)
-    sys.exit(1)
-
-
 if __name__ == "__main__":
     main()

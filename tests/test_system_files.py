@@ -969,11 +969,11 @@ class DecisionDirTest(unittest.TestCase):
                 self.assertFalse(got[True][2])
 
 
-class UserCanWriteTest(unittest.TestCase):
+class UserModeWriteBitTest(unittest.TestCase):
     def check(self, uid, gid, mode):
         inv = privilege.Invoker(True, os.getuid(), "/home/u", None)
         st = os.stat_result((mode, 0, 0, 1, uid, gid, 0, 0, 0, 0))
-        return privilege.user_can_write("/d", inv, lambda _p: st)
+        return bool(privilege.user_mode(st, inv) & 2)
 
     def test_mode_bits_for_the_invoking_user(self):
         me, my_gid = os.getuid(), os.getgid()
@@ -989,7 +989,7 @@ class UserCanWriteTest(unittest.TestCase):
         with mock.patch.object(privilege.pwd, "getpwuid", side_effect=KeyError):
             for gid, mode, want in ((4242, 0o40775, True), (1, 0o40775, False)):
                 st = os.stat_result((mode, 0, 0, 1, 0, gid, 0, 0, 0, 0))
-                self.assertEqual(privilege.user_can_write("/d", inv, lambda _p: st), want)
+                self.assertEqual(bool(privilege.user_mode(st, inv) & 2), want)
 
 
 class RootSectionsTest(SystemFilesBase):

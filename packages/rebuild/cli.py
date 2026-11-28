@@ -14,12 +14,7 @@ from pathlib import Path
 import click
 import pywatchman
 
-from lock import (
-    check_existing_instance,
-    cleanup_instance_file,
-    cleanup_stale_lock,
-    write_instance_file,
-)
+from lock import LockError, check_existing_instance, cleanup_instance_file
 from machines import current_hostname, resolve_config_path
 from runner import (
     detect_rebuild_command,
@@ -77,11 +72,12 @@ def cmd_watch(config_path, command, no_watch, interval):
 
     reset_terminal()
 
-    if check_existing_instance():
-        sys.exit(0)
-
-    write_instance_file()
-    cleanup_stale_lock()
+    try:
+        if check_existing_instance():
+            sys.exit(0)
+    except LockError as e:
+        logging.error(str(e))
+        sys.exit(1)
 
     if platform.system() == "Darwin":
         if not config_path_obj.exists():

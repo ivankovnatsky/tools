@@ -15,11 +15,7 @@ dependencies = [
 forgejo-mgmt = "forgejo_mgmt:cli"
 
 [tool.hatch.build.targets.wheel]
-only-include = [
-    "auth.py",
-    "client.py",
-    "utils.py",
-]
+bypass-selection = true
 
 [tool.hatch.build.targets.wheel.force-include]
 "forgejo-mgmt.py" = "forgejo_mgmt.py"

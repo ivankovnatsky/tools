@@ -35,7 +35,7 @@ jobs:
         run: |
           pacman-key --init
           pacman-key --populate archlinux
-          pacman -Syu --noconfirm --needed git python python-click python-yaml
+          pacman -Syu --noconfirm --needed git python python-click python-yaml python-tomli-w
       - uses: actions/checkout@v7
       - name: Run unit tests
         # As root every permission check passes and tools refuses to run.

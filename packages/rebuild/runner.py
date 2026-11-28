@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from lock import acquire_lock, release_lock
+from lock import LockError, acquire_lock, release_lock
 from notify import (
     clear_failure_notification,
     extract_error_context,
@@ -70,7 +70,12 @@ def run_rebuild(config_path, command, quiet=False):
     When quiet=True, stream output to a temp file instead of the terminal.
     On failure, send context around the last error marker so the user can debug.
     """
-    if not acquire_lock():
+    try:
+        acquired = acquire_lock()
+    except LockError as e:
+        logging.error(str(e))
+        return (1, False)
+    if not acquired:
         logging.info("Skipping rebuild - another rebuild is in progress")
         return (0, False)
 

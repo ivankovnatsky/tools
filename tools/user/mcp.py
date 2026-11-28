@@ -137,11 +137,6 @@ def foreign_records(servers: Dict, state: Dict, current: Set[str]) -> Dict[str, 
     return kept
 
 
-def foreign_servers(servers: Dict, state: Dict, current: Set[str]) -> Dict[str, str]:
-    """`foreign_records` as name -> configured scope."""
-    return {n: r["scope"] for n, r in foreign_records(servers, state, current).items()}
-
-
 def not_in_scope(name: str, output: str) -> bool:
     """`claude mcp remove -s SCOPE NAME` failed because NAME is not registered there:
     `No MCP server named "NAME" in user scope` (`in .mcp.json` for project)."""

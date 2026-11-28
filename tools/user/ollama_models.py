@@ -83,42 +83,54 @@ def _tracked_for_context(config: Dict, state: Dict) -> List[str]:
     return [_canonical(m) for m in section.get("installed", [])]
 
 
-def diff_ollama_models(config: Dict, state: Dict, update: bool = False) -> List[str]:
-    """Return human-readable changes the reconciler would apply."""
-    desired_models = [_canonical(m) for m in (config.get("models", []) or [])]
-    tracked = _tracked_for_context(config, state)
-    if not desired_models and not tracked:
-        return []
+def plan(config: Dict, state: Dict, update: bool = False) -> Dict:
+    """What deploy does with models; the preview renders the same plan.
+
+    ``skip`` is set (to why, or "" when nothing is declared or tracked) when
+    there is nothing to act on.
+    """
+    desired = {_canonical(m) for m in (config.get("models", []) or [])}
+    tracked = set(_tracked_for_context(config, state))
+    if not desired and not tracked:
+        return {"skip": ""}
 
     ollama = _find_ollama()
     if not ollama:
-        return ["  ? ollama CLI not found"]
+        return {"skip": "ollama CLI not found"}
 
     env = _build_env(config)
     installed = _list_installed(ollama, env)
     if installed is None:
-        return ["  ? ollama daemon not reachable"]
+        return {"skip": "ollama daemon not reachable"}
 
-    changes: List[str] = []
-    desired = set(desired_models)
-    managed = set(tracked)
-    for model in sorted(desired - installed):
-        changes.append(f"  + pull {model}")
-    if update:
-        for model in sorted(desired & managed & installed):
-            changes.append(f"  ~ pull {model} (--update)")
+    return {
+        "skip": None,
+        "ollama": ollama,
+        "env": env,
+        "installed": installed,
+        "tracked": tracked,
+        "pull": sorted(desired - installed),
+        "refresh": sorted(desired & tracked & installed) if update else [],
+        "remove": sorted((tracked & installed) - desired),
+        # Tracked models that vanished out-of-band produce no pull/remove work,
+        # so without their own diff line deploy short-circuits and state keeps
+        # claiming them — a later manual pull would then be mistaken for ours
+        # and deleted.
+        "forget": sorted(tracked - installed - desired),
+    }
 
-    for model in sorted((managed & installed) - desired):
-        changes.append(f"  - remove {model}")
 
-    # Tracked models that vanished out-of-band produce no pull/remove work,
-    # so without their own diff line deploy short-circuits and state keeps
-    # claiming them — a later manual pull would then be mistaken for ours
-    # and deleted.
-    for model in sorted(managed - installed - desired):
-        changes.append(f"  ~ forget {model}")
-
-    return changes
+def diff_ollama_models(config: Dict, state: Dict, update: bool = False) -> List[str]:
+    """Return human-readable changes the reconciler would apply."""
+    p = plan(config, state, update)
+    if p["skip"] is not None:
+        return [f"  ? {p['skip']}"] if p["skip"] else []
+    return (
+        [f"  + pull {m}" for m in p["pull"]]
+        + [f"  ~ pull {m} (--update)" for m in p["refresh"]]
+        + [f"  - remove {m}" for m in p["remove"]]
+        + [f"  ~ forget {m}" for m in p["forget"]]
+    )
 
 
 def install_ollama_models(config: Dict, state: Dict, update: bool = False) -> bool:
@@ -127,28 +139,17 @@ def install_ollama_models(config: Dict, state: Dict, update: bool = False) -> bo
     With ``update``, tracked desired models are pulled again, which moves a
     tag to its newest upstream digest.
     """
-    desired_models = [_canonical(m) for m in (config.get("models", []) or [])]
-    tracked = set(_tracked_for_context(config, state))
-    if not desired_models and not tracked:
+    p = plan(config, state, update)
+    if p["skip"] is not None:
+        if p["skip"]:
+            log(f"{p['skip']}, skipping model management", Color.YELLOW)
         return True
-
-    ollama = _find_ollama()
-    if not ollama:
-        log("ollama CLI not found, skipping model management", Color.YELLOW)
-        return True
-
-    env = _build_env(config)
-    installed = _list_installed(ollama, env)
-    if installed is None:
-        log("ollama daemon not reachable, skipping model downloads", Color.YELLOW)
-        return True
+    ollama, env, installed, tracked = p["ollama"], p["env"], p["installed"], p["tracked"]
 
     success = True
-    desired = set(desired_models)
     newly_pulled: Set[str] = set()
 
-    refresh = desired & tracked & installed if update else set()
-    for model in sorted((desired - installed) | refresh):
+    for model in sorted(set(p["pull"]) | set(p["refresh"])):
         log(f"Pulling {model} ...", Color.GREEN)
         rc, _, stderr = run_command([ollama, "pull", model], env=env)
         if rc != 0:
@@ -158,7 +159,7 @@ def install_ollama_models(config: Dict, state: Dict, update: bool = False) -> bo
         tracked.add(model)
         newly_pulled.add(model)
 
-    for model in sorted((tracked & installed) - desired):
+    for model in p["remove"]:
         log(f"Removing {model} ...", Color.GREEN)
         rc, _, stderr = run_command([ollama, "rm", model], env=env)
         if rc != 0:

@@ -10,7 +10,7 @@ from pathlib import Path
 import click
 
 from alerting import clear_alerts_for_repo, configure_alerts
-from config import default_config_path, get_discord_webhook, load_config
+from config import default_config_path, load_config
 from git_ops import run_git
 from repo import init_repo, needs_init, push_repo, status_repo, sync_repo
 
@@ -40,10 +40,9 @@ def main():
 def init(config_file):
     config = load_config(config_file)
     configure_alerts(webhook_file=config.get("discordWebhookFile"))
-    webhook_url = get_discord_webhook(config)
     all_ok = True
     for repo in config.get("repositories", []):
-        if not init_repo(repo, webhook_url):
+        if not init_repo(repo):
             all_ok = False
         else:
             clear_alerts_for_repo(get_repo_full_name(repo))
@@ -98,7 +97,6 @@ def debounce_after_boot():
 def sync(config_file):
     config = load_config(config_file)
     configure_alerts(webhook_file=config.get("discordWebhookFile"))
-    webhook_url = get_discord_webhook(config)
 
     debounce_after_boot()
 
@@ -106,7 +104,7 @@ def sync(config_file):
     failed_paths = set()
     for repo in config.get("repositories", []):
         if needs_init(repo):
-            if not init_repo(repo, webhook_url):
+            if not init_repo(repo):
                 failed_paths.add(repo["path"])
 
     # Then sync (skip repos whose init failed)
@@ -114,7 +112,7 @@ def sync(config_file):
     for repo in config.get("repositories", []):
         if repo["path"] in failed_paths:
             continue
-        if not sync_repo(repo, webhook_url):
+        if not sync_repo(repo):
             all_ok = False
         else:
             clear_alerts_for_repo(get_repo_full_name(repo))
@@ -164,7 +162,6 @@ def push(config_file, force, path):
     """
     config = load_config(config_file)
     configure_alerts(webhook_file=config.get("discordWebhookFile"))
-    webhook_url = get_discord_webhook(config)
     repos = config.get("repositories", [])
     repo = _gitdir_repo_at(path, repos)
     if repo is None:
@@ -175,7 +172,7 @@ def push(config_file, force, path):
         repo = next((r for r in repos if os.path.realpath(r["path"]) == target), None)
         if repo is None:
             raise click.ClickException(f"{target} is not a reposync repo")
-    if not push_repo(repo, webhook_url, force=force):
+    if not push_repo(repo, force=force):
         sys.exit(1)
     clear_alerts_for_repo(get_repo_full_name(repo))
     sys.exit(0)

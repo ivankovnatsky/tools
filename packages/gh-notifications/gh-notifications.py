@@ -82,6 +82,29 @@ def fetch_notifications() -> List[Notification]:
     return notifications
 
 
+def _failed_or_first_url(json_lines: str) -> List[str]:
+    """html_urls of failed entries in `gh --jq` JSON lines, else the first url."""
+    failed_urls: List[str] = []
+    first_url = ""
+    for line in json_lines.splitlines():
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        url = entry.get("html_url", "")
+        if not url:
+            continue
+        if entry.get("conclusion") == "failure":
+            failed_urls.append(url)
+        if not first_url:
+            first_url = url
+    if failed_urls:
+        return failed_urls
+    return [first_url] if first_url else []
+
+
 def _resolve_failed_job_urls(repo_full_name: str, run_id: str) -> List[str]:
     """Query the jobs endpoint for a workflow run and return all failed job URLs."""
     try:
@@ -94,28 +117,7 @@ def _resolve_failed_job_urls(repo_full_name: str, run_id: str) -> List[str]:
             ]
         )
 
-        failed_urls: List[str] = []
-        first_url = ""
-        for line in jobs_json.splitlines():
-            if not line.strip():
-                continue
-            try:
-                job = json.loads(line)
-                url = job.get("html_url", "")
-                if not url:
-                    continue
-                if job.get("conclusion") == "failure":
-                    failed_urls.append(url)
-                if not first_url:
-                    first_url = url
-            except json.JSONDecodeError:
-                continue
-
-        if failed_urls:
-            return failed_urls
-        if first_url:
-            return [first_url]
-        return []
+        return _failed_or_first_url(jobs_json)
     except Exception:
         return []
 
@@ -193,28 +195,7 @@ def _resolve_check_suite_via_check_runs(api: str) -> List[str]:
             ]
         )
 
-        failed_urls: List[str] = []
-        first_url = ""
-        for line in runs_json.splitlines():
-            if not line.strip():
-                continue
-            try:
-                run_data = json.loads(line)
-                url = run_data.get("html_url", "")
-                if not url:
-                    continue
-                if run_data.get("conclusion") == "failure":
-                    failed_urls.append(url)
-                if not first_url:
-                    first_url = url
-            except json.JSONDecodeError:
-                continue
-
-        if failed_urls:
-            return failed_urls
-        if first_url:
-            return [first_url]
-        return []
+        return _failed_or_first_url(runs_json)
     except Exception:
         return []
 

@@ -226,12 +226,6 @@ def user_mode(st: os.stat_result, inv: Invoker) -> int:
     return st.st_mode & 7
 
 
-def user_can_write(path: str, inv: Optional[Invoker] = None, stat_fn: StatFn = os.stat) -> bool:
-    """The invoking user may write path, by its mode bits (see `user_mode`)."""
-    inv = invoker() if inv is None else inv
-    return bool(user_mode(stat_fn(path), inv) & 2)
-
-
 def root_dir_error(
     path: str, stat_fn: StatFn = os.stat, lstat_fn: StatFn = os.lstat, sticky_ok: bool = False
 ) -> Optional[str]:

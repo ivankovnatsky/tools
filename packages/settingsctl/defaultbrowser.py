@@ -15,7 +15,7 @@ import click
 
 from common import is_macos, is_root, run_cmd
 
-SEARCH_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
+SEARCH_DIRS = ("/opt/homebrew/bin",)
 
 
 def defaultbrowser_cli() -> str | None:
