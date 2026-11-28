@@ -885,9 +885,7 @@ def show_diff(
             sections.append(("env", changes))
 
     if "skills" in active and skills_has_work(config.get("skills") or {}, state):
-        changes = diff_skills(
-            config.get("skills") or {}, config_dir, state, update, config.get("links")
-        )
+        changes = diff_skills(config.get("skills") or {}, config_dir, state, update)
         if changes:
             sections.append(("skills", changes))
 

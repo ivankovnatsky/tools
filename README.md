@@ -480,8 +480,8 @@ templates:
 ## Ownership (files, sops, templates)
 
 - A path declared by two of `files`/`sops`/`templates`/`fetch`/`env` is refused by all of them. Moving a path between `files`, `sops`, `templates` and `fetch` moves its state record first (`~ move <path> (files -> templates)`), so the new section takes the file over in the same deploy; a file edited since tools wrote it keeps its old record and stays refused.
-- Refused as well: symlinks managed by `links` or still recorded by the removed
-  skills `linkTargets`, paths through them or inside their targets, skill copy dirs and the skills cache.
+- Refused as well: symlinks managed by `links`, paths through them or inside
+  their targets, skill copy dirs and the skills cache.
 - Symlinked parents and case (on case-insensitive volumes) are normalized before comparing, so aliases match.
 - A managed path may not be inside another one (for example, a secret named `rendered`).
 - An unmanaged symlink at a target is never followed; it is moved aside like a file.
@@ -555,10 +555,8 @@ skills:
   never overwritten, a copy modified since tools wrote it is neither updated
   nor removed, and removals only run when every source fetched and every
   entry resolved.
-- The `linkTargets` option was removed and is now a config error. Symlinks it
-  recorded in state are forgotten on the next fully resolved deploy (`~ forget`
-  in diff) and left in place on disk; manage them with `links:` or delete them
-  by hand.
+- The `linkTargets` option was removed and is now a config error; manage
+  skill symlinks with `links:`.
 
 ## Links
 

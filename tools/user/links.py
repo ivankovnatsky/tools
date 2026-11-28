@@ -182,7 +182,7 @@ def install_links(entries, state: Dict) -> bool:
     fsutil.respell(installed, resolve(entries)[0])
     success = True
 
-    p = plan(entries, {"links": {"installed": installed}, "skills": state.get("skills", {})})
+    p = plan(entries, {"links": {"installed": installed}})
     for err in p["errors"]:
         log(f"links: {err}", Color.RED)
         success = False
