@@ -18,6 +18,11 @@ Root only (`sudo tools deploy`); as the user, `deploy` and `diff` print a note.
   -Qu` lists upgrades not marked `[ignored]`: the databases are newer than the
   system, so installing would be a partial upgrade.
 - `deploy --update --scope pacman` runs `pacman -Syu`, then installs.
+- A repository in /etc/pacman.conf without a sync database (a new `[multilib]`)
+  can only be fetched by a full upgrade. Deploy warns and asks before running
+  `pacman -Syu`; `--update` pre-confirms, `--approve` does not. Declined, or
+  without a terminal, it installs nothing and the section fails: while a
+  database is missing, `-Qu` and `-S` fail.
 - A listed package installed as a dependency is marked explicit (`-D
   --asexplicit`); a listed package already explicit is left as is and never
   recorded, so tools never removes it.
@@ -46,11 +51,14 @@ import re
 import sys
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
+import click
+
 from tools import privilege
 from tools.log import Color, debug, log
 from tools.util import run_command
 
 PACMAN = "/usr/bin/pacman"
+PACMAN_CONF = "/usr/bin/pacman-conf"
 KEYS = ("packages", "protected")
 ROOT_HINT = "run sudo tools deploy --scope pacman"
 UPDATE_HINT = "run sudo tools deploy --update --scope pacman"
@@ -140,6 +148,28 @@ class _Pacman:
             raise RuntimeError(f"pacman {' '.join(args)} failed: {why}")
         return [line.strip() for line in out.splitlines() if line.strip()]
 
+    def conf(self, *args: str) -> List[str]:
+        rc, out, err = self.run([PACMAN_CONF, *args], env=self.env)
+        if rc != 0:
+            why = (err or out).strip() or f"exit {rc}"
+            raise RuntimeError(f"pacman-conf {' '.join(args)} failed: {why}")
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
+    def new_repos(self) -> List[str]:
+        """Repositories in pacman.conf that sync (Usage unset, All or Sync) and have no
+        sync database yet."""
+        repos = self.conf("--repo-list")
+        if not repos:
+            return []
+        dbpath = (self.conf("DBPath") or ["/var/lib/pacman/"])[0]
+        sync = os.path.join(dbpath, "sync")
+        missing = [r for r in repos if not os.path.isfile(os.path.join(sync, f"{r}.db"))]
+        return [r for r in missing if self._syncs(r)]
+
+    def _syncs(self, repo: str) -> bool:
+        usage = self.conf("--repo", repo, "Usage")
+        return not usage or "All" in usage or "Sync" in usage
+
     def pending_upgrades(self) -> List[str]:
         """Installed packages older than the sync databases, minus ignored ones."""
         return [line.split()[0] for line in self.lines("-Qu") if not line.endswith("[ignored]")]
@@ -185,8 +215,14 @@ class _Plan:
         self.forget: List[str] = []
         self.unsafe: List[str] = []
 
-    def rows(self, update: bool = False) -> List[str]:
+    def rows(self, update: bool = False, new_repos: Optional[List[str]] = None) -> List[str]:
         rows = ["  ~ upgrade every package (pacman -Syu)"] if update else []
+        if new_repos:
+            rows = [
+                f"  ~ upgrade every package (pacman -Syu): new repository"
+                f" {', '.join(new_repos)} has no sync database; deploy asks first"
+                " (--update pre-confirms)"
+            ]
         rows += [f"  ! {e}" for e in self.errors + self.unsafe]
         if self.blocked:
             rows.append(f"  ! {self.blocked}")
@@ -303,13 +339,32 @@ def _host() -> str:
     return "arch" if os.path.exists(PACMAN) else "missing"
 
 
+def _rows(
+    spec: List[str],
+    state: Optional[Dict],
+    pm: _Pacman,
+    update: bool,
+    guard: Tuple[str, ...],
+    listed: bool = True,
+) -> List[str]:
+    """The diff; a new repository shows the full upgrade deploy will ask for, unless the
+    section left config (``listed`` False) and only removes."""
+    repos = pm.new_repos() if listed and not update else []
+    return _plan(spec, state, pm, update or bool(repos), guard=guard).rows(update, repos)
+
+
 def _note_as_user(
-    spec: List[str], state: Optional[Dict], pm: _Pacman, update: bool, guard: Tuple[str, ...]
+    spec: List[str],
+    state: Optional[Dict],
+    pm: _Pacman,
+    update: bool,
+    guard: Tuple[str, ...],
+    listed: bool = True,
 ) -> None:
     if privilege.UNDER_SUDO:
         return
     try:
-        rows = _plan(spec, state, pm, update, guard=guard).rows(update)
+        rows = _rows(spec, state, pm, update, guard, listed)
     except RuntimeError as e:
         log(f"pacman: {e}", Color.YELLOW)
         return
@@ -339,12 +394,42 @@ def diff_pacman(
     pm = _Pacman(run or run_command)
     root = _is_root() if root is None else root
     if not root:
-        _note_as_user(spec, state, pm, update, guard)
+        _note_as_user(spec, state, pm, update, guard, raw is not None)
         return []
     try:
-        return _plan(spec, state, pm, update, guard=guard).rows(update)
+        return _rows(spec, state, pm, update, guard, raw is not None)
     except RuntimeError as e:
         return [f"  ! {e}"]
+
+
+def _confirm_upgrade(repos: List[str]) -> bool:
+    """Ask before the full upgrade a new repository needs; False without a terminal."""
+    names = ", ".join(repos)
+    if not sys.stdin.isatty():
+        _skip_installs(names)
+        return False
+    log(
+        f"pacman: new repository {names} in /etc/pacman.conf has no sync database.\n"
+        "  Fetching it takes a full system upgrade (pacman -Syu): every installed package\n"
+        "  is upgraded now, kernel included. Arch has no refresh-only way (-Sy alone is a\n"
+        "  partial upgrade and can break the system).\n"
+        "  Answer anything but 'yes' to skip it, and with it every pacman install\n"
+        "  this run: pacman installs nothing while a database is missing.",
+        Color.YELLOW,
+    )
+    answer = click.prompt("Type 'yes' to run a full system upgrade", default="no")
+    if answer != "yes":
+        _skip_installs(names)
+        return False
+    return True
+
+
+def _skip_installs(names: str) -> None:
+    log(
+        f"pacman: new repository {names} needs a full upgrade first; not installing; run"
+        f" sudo tools deploy again in a terminal and answer yes, or {UPDATE_HINT}",
+        Color.RED,
+    )
 
 
 def _ok(pm: _Pacman, what: str, *args: str) -> bool:
@@ -408,10 +493,16 @@ def install_pacman(
     pm = _Pacman(run or run_command)
     root = _is_root() if root is None else root
     if not root or state is None:
-        _note_as_user(spec, state, pm, update, guard)
+        _note_as_user(spec, state, pm, update, guard, raw is not None)
         return True
     installed, marked = _records(state)
     try:
+        if phase != REMOVE and not update and raw is not None:
+            repos = pm.new_repos()
+            if repos:
+                if not _confirm_upgrade(repos):
+                    return False
+                update = True
         if phase != REMOVE and not _install(spec, state, pm, update, installed, marked):
             return False
         if phase != INSTALL:

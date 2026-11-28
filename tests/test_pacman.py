@@ -1,4 +1,6 @@
 import json
+import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -10,16 +12,34 @@ class FakePacman:
     """Stand-in for the pacman CLI: a local db {name: {reason, depends, optional}} and
     sync db {name: depends}. Records every command."""
 
-    def __init__(self, local=None, sync=None, upgrades=(), fail=()):
+    def __init__(
+        self, local=None, sync=None, upgrades=(), fail=(), repos=(), dbpath=None, usage=None
+    ):
         self.local = {
             n: {"depends": set(), "optional": set(), **v} for n, v in (local or {}).items()
         }
         self.sync = {n: set(d) for n, d in (sync or {}).items()}
         self.upgrades = list(upgrades)
         self.fail = set(fail)
+        self.repos = list(repos)
+        self.dbpath = dbpath
+        self.usage = dict(usage or {})
         self.syu_out = ""
         self.rs_out = ""
         self.commands = []
+
+    def db(self, repo):
+        return os.path.join(self.dbpath, "sync", f"{repo}.db")
+
+    def missing_dbs(self):
+        """Syncing repositories without a database, as libalpm sees them."""
+        if self.dbpath is None:
+            return []
+        return [
+            r
+            for r in self.repos
+            if not os.path.isfile(self.db(r)) and {"All", "Sync"} & set(self.usage.get(r, ["All"]))
+        ]
 
     def required_by(self, name):
         return {n for n, p in self.local.items() if name in p["depends"]}
@@ -35,6 +55,18 @@ class FakePacman:
             self._install(dep, "dep")
 
     def run(self, cmd, env=None, cwd=None):
+        if cmd[0] == pacman.PACMAN_CONF:
+            assert env and env.get("LC_ALL") == "C"
+            self.commands.append(cmd)
+            if "pacman-conf" in self.fail:
+                return 1, "", "error: config file /etc/pacman.conf could not be read"
+            if cmd[1:] == ["--repo-list"]:
+                return 0, "".join(f"{r}\n" for r in self.repos), ""
+            if cmd[1:] == ["DBPath"]:
+                return 0, f"{self.dbpath}\n", ""
+            if cmd[1] == "--repo" and cmd[3:] == ["Usage"]:
+                return 0, "".join(f"{u}\n" for u in self.usage.get(cmd[2], ["All"])), ""
+            raise AssertionError(f"unexpected pacman-conf command: {cmd}")
         assert cmd[:3] == [pacman.PACMAN, "--color", "never"], cmd
         assert env and env.get("LC_ALL") == "C"
         args = cmd[3:]
@@ -47,6 +79,12 @@ class FakePacman:
             return self._out(sorted(self.local))
         if op == "-Qqe":
             return self._out(sorted(n for n, p in self.local.items() if p["reason"] == "explicit"))
+        missing = self.missing_dbs()
+        if missing and op == "-Qu":
+            name = missing[0]
+            return 1, "", f"warning: database file for '{name}' does not exist (use '-Sy')\n"
+        if missing and op == "-S":
+            return 1, "", f"error: could not find database {missing[0]}"
         if op == "-Slq":
             return self._out(sorted(self.sync))
         if op == "-Qu":
@@ -66,6 +104,8 @@ class FakePacman:
                 self.local[n]["reason"] = "explicit"
             return 0, "", ""
         if op == "-Syu":
+            for repo in missing:
+                open(self.db(repo), "w").close()
             return 0, self.syu_out, ""
         if op == "-Rsp":
             return 0, "\n".join(sorted(self._cascade(names))) + "\n", ""
@@ -113,7 +153,7 @@ class FakePacman:
 
     def ops(self):
         reads = ("-Qq", "-Qqe", "-Slq", "-Qu", "-Qi", "-Rsp")
-        return [c for c in self.commands if c[0] not in reads]
+        return [c for c in self.commands if c[0] not in reads and c[0] != pacman.PACMAN_CONF]
 
 
 class PacmanTest(unittest.TestCase):
@@ -208,6 +248,118 @@ class PacmanTest(unittest.TestCase):
         self.run_section({"packages": []}, {}, fake, update=True)
         for cmd in fake.commands:
             self.assertFalse(cmd[0].startswith("-Sy") and cmd[0] != "-Syu", cmd)
+
+    def new_repo_fake(self, **kwargs):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        os.makedirs(os.path.join(tmp.name, "sync"))
+        for repo in ("core", "extra"):
+            open(os.path.join(tmp.name, "sync", f"{repo}.db"), "w").close()
+        return FakePacman(repos=["core", "extra", "multilib"], dbpath=tmp.name + "/", **kwargs)
+
+    def tty(self, answer=None):
+        tty = answer is not None
+        stdin = mock.patch.object(pacman.sys, "stdin", **{"isatty.return_value": tty})
+        prompt = mock.patch.object(pacman.click, "prompt", return_value=answer)
+        return stdin, prompt
+
+    def test_new_repository_diff_shows_the_full_upgrade(self):
+        fake = self.new_repo_fake(sync={"steam": set()}, upgrades=["glibc 2.41-1 -> 2.42-1"])
+        rows = self.diff({"packages": ["steam"]}, {}, fake)
+        self.assertEqual(len(rows), 2)
+        self.assertIn("pacman -Syu", rows[0])
+        self.assertIn("new repository multilib", rows[0])
+        self.assertIn("--update", rows[0])
+        self.assertEqual(rows[1], "  + install steam")
+
+    def test_new_repository_upgrades_once_confirmed(self):
+        fake = self.new_repo_fake(sync={"steam": set()})
+        stdin, prompt = self.tty("yes")
+        with stdin, prompt as asked, mock.patch.object(pacman, "log") as log:
+            self.assertTrue(self.run_section({"packages": ["steam"]}, {}, fake))
+        asked.assert_called_once()
+        warning = log.call_args_list[0].args[0]
+        self.assertIn("multilib", warning)
+        self.assertIn("full system upgrade (pacman -Syu)", warning)
+        self.assertIn("anything but 'yes'", warning)
+        self.assertEqual(fake.ops()[0], ["-Syu", "--noconfirm"])
+        self.assertEqual(fake.ops()[1], ["-S", "--needed", "--noconfirm", "steam"])
+
+    def test_new_repository_declined_installs_nothing_and_fails(self):
+        fake = self.new_repo_fake(sync={"vim": set()})
+        stdin, prompt = self.tty("no")
+        with stdin, prompt, mock.patch.object(pacman, "log") as log:
+            self.assertFalse(self.run_section({"packages": ["vim"]}, {}, fake))
+        self.assertEqual(fake.ops(), [])
+        self.assertNotIn(["-Qu"], fake.commands)
+        message = log.call_args.args[0]
+        self.assertIn("multilib needs a full upgrade first", message)
+        self.assertIn("answer yes", message)
+        self.assertIn(pacman.UPDATE_HINT, message)
+
+    def test_repository_that_does_not_sync_never_asks(self):
+        fake = self.new_repo_fake(sync={"vim": set()}, usage={"multilib": ["Search", "Install"]})
+        self.assertEqual(self.diff({"packages": ["vim"]}, {}, fake), ["  + install vim"])
+        stdin, prompt = self.tty()
+        with stdin, prompt as asked:
+            self.assertTrue(self.run_section({"packages": ["vim"]}, {}, fake))
+        asked.assert_not_called()
+        self.assertEqual(fake.ops(), [["-S", "--needed", "--noconfirm", "vim"]])
+
+    def test_repository_with_sync_usage_asks(self):
+        fake = self.new_repo_fake(sync={"vim": set()}, usage={"multilib": ["Sync", "Search"]})
+        self.assertIn("new repository multilib", self.diff({"packages": ["vim"]}, {}, fake)[0])
+
+    def test_new_repository_without_a_terminal_fails_without_upgrading(self):
+        fake = self.new_repo_fake(sync={"vim": set()})
+        stdin, prompt = self.tty()
+        with stdin, prompt as asked, mock.patch.object(pacman, "log") as log:
+            self.assertFalse(self.run_section({"packages": ["vim"]}, {}, fake))
+        asked.assert_not_called()
+        self.assertEqual(fake.ops(), [])
+        message = log.call_args.args[0]
+        self.assertIn("multilib", message)
+        self.assertIn("in a terminal", message)
+        self.assertIn(pacman.UPDATE_HINT, message)
+
+    def test_new_repository_with_update_does_not_ask(self):
+        fake = self.new_repo_fake(sync={"vim": set()})
+        self.assertEqual(
+            self.diff({"packages": ["vim"]}, {}, fake, update=True),
+            ["  ~ upgrade every package (pacman -Syu)", "  + install vim"],
+        )
+        stdin, prompt = self.tty()
+        with stdin, prompt as asked:
+            self.assertTrue(self.run_section({"packages": ["vim"]}, {}, fake, update=True))
+        asked.assert_not_called()
+        self.assertEqual(fake.ops()[0], ["-Syu", "--noconfirm"])
+
+    def test_new_repository_never_upgrades_a_dropped_section_or_removal_phase(self):
+        fake = self.new_repo_fake(sync={"vim": set()})
+        state = {"pacman": {"installed": ["vim"], "marked": []}}
+        fake.local["vim"] = {"reason": "explicit", "depends": set(), "optional": set()}
+        stdin, prompt = self.tty()
+        self.assertEqual(
+            self.diff(None, state, fake),
+            ["  - remove vim (and dependencies nothing else requires)"],
+        )
+        with stdin, prompt as asked:
+            self.assertTrue(self.run_section(None, state, fake))
+            with mock.patch.object(pacman, "_host", return_value="arch"):
+                self.assertTrue(
+                    pacman.install_pacman(
+                        {"packages": []}, {}, run=fake.run, root=True, phase=pacman.REMOVE
+                    )
+                )
+        asked.assert_not_called()
+        self.assertNotIn(["-Syu", "--noconfirm"], fake.commands)
+
+    def test_unreadable_pacman_conf_fails_the_section(self):
+        fake = FakePacman(sync={"vim": set()}, fail={"pacman-conf"})
+        rows = self.diff({"packages": ["vim"]}, {}, fake)
+        self.assertIn("pacman-conf --repo-list failed", rows[0])
+        self.assertFalse(self.run_section({"packages": ["vim"]}, {}, fake))
+        self.assertEqual(fake.ops(), [])
 
     def test_unknown_name_is_an_error_and_installs_nothing_else(self):
         fake = FakePacman(sync={"vim": set()})
@@ -518,7 +670,7 @@ class PacmanTest(unittest.TestCase):
         fake = FakePacman(sync={"vim": set()})
 
         def run(cmd, env=None, cwd=None):
-            if cmd[3] == "-S":
+            if cmd[3:4] == ["-S"]:
                 fake.commands.append(cmd[3:])
                 return 1, "", "error: vim: signature from X is invalid"
             return fake.run(cmd, env, cwd)

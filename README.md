@@ -1296,6 +1296,16 @@ pacman:
   `pacman -Qu` lists upgrades not marked `[ignored]`, installs are refused:
   run `sudo tools deploy --update --scope pacman` (`pacman -Syu`, then the
   installs).
+- A repository in `/etc/pacman.conf` without a sync database yet (a newly
+  added `[multilib]`) can only be fetched by a full upgrade: `-Sy` alone is a
+  partial upgrade. The diff shows the pending `pacman -Syu`, and deploy warns
+  and asks `Type 'yes' to run a full system upgrade` before running it;
+  `--update` pre-confirms, `--approve` does not. Any other answer, or no
+  terminal, installs nothing and fails the section: while a database is
+  missing pacman refuses `-Qu` and `-S`. Only repositories whose `Usage`
+  includes `Sync` (the default) count. pacman runs before
+  `files`, so a repository added to `pacman.conf` is picked up on the next
+  deploy after the one that writes it.
 - Names must be package names (`pacman -Slq`): groups and provided names are
   refused. A listed package already installed from anywhere, AUR included,
   counts as present.
