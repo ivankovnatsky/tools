@@ -159,6 +159,13 @@ def sync_prowlarr(config, dry_run=False):
         click.echo("Syncing applications...", err=True)
         _sync_applications(client, config["applications"], dry_run)
 
+        # Prowlarr's own sync skips app indexers whose only change is
+        # Prowlarr's API key, leaving them failing with 401 after a key change.
+        click.echo("", err=True)
+        click.echo("Forcing app indexer sync...", err=True)
+        if not dry_run:
+            client.sync_app_indexers()
+
     click.echo("", err=True)
     click.echo("Prowlarr sync complete!", err=True)
 

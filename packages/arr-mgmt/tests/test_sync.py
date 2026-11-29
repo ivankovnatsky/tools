@@ -146,5 +146,32 @@ class SyncMaskedSecretTest(unittest.TestCase):
         self.assertEqual(fields["apiKey"], "real")
 
 
+class SyncProwlarrAppIndexersTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(sync, "CHANGES", [])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_sync(self, config, dry_run):
+        client = mock.Mock()
+        client.list_applications.return_value = []
+        with mock.patch.object(sync, "ProwlarrClient", return_value=client):
+            with mock.patch("click.echo"):
+                sync.sync_prowlarr(config, dry_run=dry_run)
+        return client
+
+    def test_forces_app_indexer_sync_after_applications(self):
+        client = self.run_sync({"baseUrl": "u", "apiKey": "k", "applications": []}, False)
+        client.sync_app_indexers.assert_called_once_with()
+
+    def test_dry_run_skips_app_indexer_sync(self):
+        client = self.run_sync({"baseUrl": "u", "apiKey": "k", "applications": []}, True)
+        client.sync_app_indexers.assert_not_called()
+
+    def test_no_applications_skips_app_indexer_sync(self):
+        client = self.run_sync({"baseUrl": "u", "apiKey": "k"}, False)
+        client.sync_app_indexers.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

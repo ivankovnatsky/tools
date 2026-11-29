@@ -159,3 +159,11 @@ class ProwlarrClient(ArrClient):
     def delete_indexer(self, indexer_id: int):
         """Delete an indexer."""
         return self._api_call("DELETE", f"/api/v1/indexer/{indexer_id}")
+
+    def sync_app_indexers(self):
+        """Force-push all indexers to apps (the UI's "Sync App Indexers")."""
+        return self._api_call(
+            "POST",
+            "/api/v1/command",
+            data={"name": "ApplicationIndexerSync", "forceSync": True},
+        )
