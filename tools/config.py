@@ -32,6 +32,7 @@ SECTIONS = (
     "users",
     "plist",
     "launchd",
+    "systemd",
     "defaults",
     "dock",
     "mgmt",
@@ -88,6 +89,7 @@ _MANAGED_KEYS: Dict[str, Dict[tuple, str]] = {
     "users": {(): _MAP},
     "plist": {(): _MAP},
     "launchd": {(): _MAP, ("agents",): _MAP, ("daemons",): _MAP},
+    "systemd": {(): _MAP, ("system",): _MAP, ("user",): _MAP},
     "defaults": {(): _MAP, ("user",): _MAP, ("currentHost",): _MAP, ("system",): _MAP},
     "dock": {(): _MAP, ("apps",): _LIST, ("others",): _LIST},
     # A null service forgets its state.

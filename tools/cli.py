@@ -41,6 +41,7 @@ from tools.user import brew as brew_section
 from tools.user import pacman as pacman_section
 from tools.user import secrets_flow
 from tools.user import sops as sops_section
+from tools.user import systemd as systemd_section
 from tools.user import templates as templates_section
 from tools.user.brew import install_brew_packages
 from tools.user.bun import install_bun_packages
@@ -296,6 +297,11 @@ def _sudo_diff(
     return changes or rc == USER_CHANGES
 
 
+# User services run after root's writes, which their restartOn may name; also after a
+# failed phase, as in a plain deploy.
+SERVICE_SECTIONS = ("launchd", "systemd")
+
+
 def _sudo_deploy(
     inv: privilege.Invoker,
     config_paths: list[str],
@@ -325,7 +331,7 @@ def _sudo_deploy(
         late = tuple(
             s
             for s in (scope or ALL_SECTIONS)
-            if s == "launchd"
+            if s in SERVICE_SECTIONS
             or (s == "mgmt" and mgmt_has_work(_load_merged_config(config_paths).get("mgmt")))
         )
         if late:
@@ -361,7 +367,9 @@ def _sudo_deploy(
             if _user_phase(inv, config_paths, user, update, only, restarts, daemons) != 0:
                 failed = True
                 skipped = [
-                    s for s in (("system sections",) if system else ()) + late if s != "launchd"
+                    s
+                    for s in (("system sections",) if system else ()) + late
+                    if s not in SERVICE_SECTIONS
                 ]
                 if skipped:
                     log(
@@ -388,7 +396,7 @@ def _sudo_deploy(
                 failed = True
                 if "mgmt" in late:
                     log("System sections failed; not running mgmt", Color.RED)
-        phase = tuple(s for s in late if s == "launchd" or not failed)
+        phase = tuple(s for s in late if s in SERVICE_SECTIONS or not failed)
         if phase and _user_phase(inv, config_paths, phase, update, only, restarts, daemons) != 0:
             failed = True
         if failed or packages_failed:
@@ -680,6 +688,22 @@ def _run_root_sections(
     success = not held
     restarts: list = []
     hooks: list = []
+    # Owed by user sections (the user's records) and by system files (root's).
+    owers = [s for s in (owed, state) if s is not None]
+
+    def pending(prefix: str) -> dict:
+        if owed is not None:
+            # User units restart in the user phase, from the user's records.
+            secrets_flow.move_restarts(state, owed, secrets_flow.SYSTEMD_USER_UNIT)
+        units: dict = {}
+        for records in owers:
+            for name, sources in secrets_flow.pending_restarts(records, prefix).items():
+                units.setdefault(name, []).extend(sources)
+        return units
+
+    def settle(done: set, prefix: str) -> None:
+        for records in owers:
+            secrets_flow.settle_restarts(records, done, prefix)
 
     def launchd() -> bool:
         # A daemon created, updated or retried here starts fresh: no second restart later.
@@ -688,11 +712,23 @@ def _run_root_sections(
             config.get("launchd"),
             state,
             **sops_section.secrets_dir_kwargs(config.get("sops")),
-            units=secrets_flow.pending_restarts(owed) if owed is not None else {},
+            units=pending(secrets_flow.LAUNCHD_UNIT),
             done=done,
         )
-        if owed is not None:
-            secrets_flow.settle_restarts(owed, done)
+        settle(done, secrets_flow.LAUNCHD_UNIT)
+        return ok
+
+    def systemd_has_work() -> bool:
+        return systemd_section.has_work(config.get("systemd"), state) or bool(
+            pending(secrets_flow.SYSTEMD_UNIT)
+        )
+
+    def systemd() -> bool:
+        done: set = set()
+        ok = systemd_section.install_systemd(
+            config.get("systemd"), state, owed=pending(secrets_flow.SYSTEMD_UNIT), done=done
+        )
+        settle(done, secrets_flow.SYSTEMD_UNIT)
         return ok
 
     # (has work, run) per section; privilege.ROOT_SECTIONS holds the order.
@@ -724,6 +760,7 @@ def _run_root_sections(
             ),
         ),
         "launchd": (lambda: launchd_has_work(config.get("launchd"), state), launchd),
+        "systemd": (systemd_has_work, systemd),
         "defaults": (
             lambda: defaults_has_work(config.get("defaults"), state),
             lambda: install_defaults(
@@ -1042,6 +1079,21 @@ def _run_sections(
                 **sops_section.secrets_dir_kwargs(config.get("sops")),
             )
         secrets_flow.settle_restarts(state, done)
+
+    # After files, sops and templates: restartOn and restartUnits see this run's writes.
+    user_units = secrets_flow.pending_restarts(state, secrets_flow.SYSTEMD_USER_UNIT)
+    system_units = secrets_flow.pending_restarts(state, secrets_flow.SYSTEMD_UNIT)
+    if "systemd" in active and (
+        systemd_section.has_work(config.get("systemd"), state) or user_units or system_units
+    ):
+        done = set()
+        success &= systemd_section.install_systemd(
+            config.get("systemd"), state, owed=user_units, done=done
+        )
+        secrets_flow.settle_restarts(state, done, secrets_flow.SYSTEMD_USER_UNIT)
+        if not view:
+            stale = systemd_section.drop_stale_system_units(config.get("systemd"), system_units)
+            secrets_flow.settle_restarts(state, stale, secrets_flow.SYSTEMD_UNIT)
 
     # Talks to service APIs; gated so an absent section makes no network calls.
     if "mgmt" in active and mgmt_has_work(config.get("mgmt")):

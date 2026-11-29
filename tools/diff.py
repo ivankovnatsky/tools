@@ -19,6 +19,7 @@ from tools.user import npm as npm_section
 from tools.user import pi as pi_section
 from tools.user import secrets_flow
 from tools.user import sops as sops_section
+from tools.user import systemd as systemd_section
 from tools.user import templates as templates_section
 from tools.user import uv as uv_section
 from tools.user.brew import diff_brew
@@ -633,6 +634,7 @@ def show_diff(
     With ``update``, also what `deploy --update` upgrades, pulls, refetches and reruns.
     """
     from tools.state import (
+        ROOT_KEY,
         load_json,
         migrate_state_schema,
         root_records,
@@ -939,6 +941,30 @@ def show_diff(
         if changes:
             sections.append(("launchd", changes))
 
+    user_units = secrets_flow.pending_restarts(state, secrets_flow.SYSTEMD_USER_UNIT)
+    # Left in root's records by an interrupted root phase; sudo tools deploy moves them here.
+    root_state = state.get(ROOT_KEY)
+    held = {}
+    if isinstance(root_state, dict):
+        held = secrets_flow.pending_restarts(root_state, secrets_flow.SYSTEMD_USER_UNIT)
+    if privilege.UNDER_SUDO:
+        for name, sources in held.items():
+            user_units[name] = list(dict.fromkeys(user_units.get(name, []) + sources))
+        held = {}
+    system_units = secrets_flow.pending_restarts(state, secrets_flow.SYSTEMD_UNIT)
+    if "systemd" in active and (
+        systemd_section.has_work(config.get("systemd"), state) or user_units or system_units or held
+    ):
+        changes = systemd_section.diff_systemd(
+            config.get("systemd"),
+            state,
+            owed=user_units,
+            system_owed=system_units,
+            held_owed=held,
+        )
+        if changes:
+            sections.append(("systemd", changes))
+
     restarts: List[str] = []
     if "defaults" in active and defaults_has_work(config.get("defaults"), state):
         changes = diff_defaults(config.get("defaults"), state, restarts=restarts)
@@ -984,6 +1010,9 @@ def _root_sections(
     active = set(scope) if scope else set(privilege.ROOT_SECTIONS)
     sections = []
     active -= _held_sections(config, active & set(privilege.ROOT_SECTIONS), sections)
+    # Restarts system files owe, kept in root's records.
+    daemons = secrets_flow.pending_restarts(state, secrets_flow.LAUNCHD_UNIT)
+    units = secrets_flow.pending_restarts(state, secrets_flow.SYSTEMD_UNIT)
     restarts: List[str] = []
     # (has work, diff) per section; privilege.ROOT_SECTIONS holds the order.
     steps = {
@@ -1012,8 +1041,15 @@ def _root_sections(
         "launchd": (
             lambda: launchd_has_work(config.get("launchd"), state),
             lambda: diff_launchd(
-                config.get("launchd"), state, **sops_section.secrets_dir_kwargs(config.get("sops"))
+                config.get("launchd"),
+                state,
+                **sops_section.secrets_dir_kwargs(config.get("sops")),
+                units=daemons,
             ),
+        ),
+        "systemd": (
+            lambda: systemd_section.has_work(config.get("systemd"), state) or bool(units),
+            lambda: systemd_section.diff_systemd(config.get("systemd"), state, owed=units),
         ),
         "defaults": (
             lambda: defaults_has_work(config.get("defaults"), state),

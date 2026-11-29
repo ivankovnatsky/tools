@@ -9,6 +9,7 @@ import trash_fake
 
 from tools import cli, diff, fsutil, privilege
 from tools.user import fetch, files, secrets_flow, templates
+from tools.user import systemd as systemd_section
 
 setUpModule = trash_fake.start
 tearDownModule = trash_fake.stop
@@ -521,7 +522,7 @@ class RootOrderTest(unittest.TestCase):
             "launchd": "install_launchd",
             "defaults": "install_defaults",
         }
-        self.assertEqual(set(names), set(privilege.ROOT_SECTIONS))
+        self.assertEqual(set(names) | {"systemd"}, set(privilege.ROOT_SECTIONS))
         seen = []
         with contextlib.ExitStack() as stack:
             for has in (
@@ -540,6 +541,14 @@ class RootOrderTest(unittest.TestCase):
                         cli, fn, side_effect=lambda *a, _s=section, **k: seen.append(_s) or True
                     )
                 )
+            stack.enter_context(mock.patch.object(systemd_section, "has_work", return_value=True))
+            stack.enter_context(
+                mock.patch.object(
+                    systemd_section,
+                    "install_systemd",
+                    side_effect=lambda *a, **k: seen.append("systemd") or True,
+                )
+            )
             ok = cli._run_root_sections({}, "/tmp", {}, set(privilege.ROOT_SECTIONS))
         self.assertTrue(ok)
         self.assertEqual(seen, list(privilege.ROOT_SECTIONS))
@@ -578,6 +587,14 @@ class RootOrderTest(unittest.TestCase):
                         cli, fn, side_effect=lambda *a, _s=section, **k: seen.append(_s) or True
                     )
                 )
+            stack.enter_context(mock.patch.object(systemd_section, "has_work", return_value=True))
+            stack.enter_context(
+                mock.patch.object(
+                    systemd_section,
+                    "install_systemd",
+                    side_effect=lambda *a, **k: seen.append("systemd") or True,
+                )
+            )
             ok = cli._run_root_sections({}, "/tmp", {}, set(privilege.ROOT_SECTIONS))
         self.assertTrue(ok)
         self.assertEqual(
@@ -590,6 +607,7 @@ class RootOrderTest(unittest.TestCase):
                 "settingsctl",
                 "hooks",
                 "launchd",
+                "systemd",
                 "defaults",
             ],
         )
@@ -637,6 +655,10 @@ class RootOrderTest(unittest.TestCase):
                 stack.enter_context(mock.patch.object(diff, has, return_value=True))
             for section, fn in names.items():
                 stack.enter_context(mock.patch.object(diff, fn, return_value=[f"  ~ {section}"]))
+            stack.enter_context(mock.patch.object(systemd_section, "has_work", return_value=True))
+            stack.enter_context(
+                mock.patch.object(systemd_section, "diff_systemd", return_value=["  ~ systemd"])
+            )
             sections = diff._root_sections({}, "/tmp", privilege.ROOT_SECTIONS, {})
         self.assertEqual([name for name, _ in sections], list(privilege.ROOT_SECTIONS))
 

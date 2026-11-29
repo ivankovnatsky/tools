@@ -112,7 +112,7 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
 - Then, as root, in this order (`ROOT_SECTIONS` in `tools/privilege.py`):
   `nixDarwin`, `files` entries the user cannot write, `users` login shells,
   `settingsctl` host settings, then those files' `onChange` hooks, then
-  `launchd` daemons and `defaults` `system:` keys. Their records go under `root` in the user's state file, saved by a
+  `launchd` daemons, `systemd` system units and `defaults` `system:` keys. Their records go under `root` in the user's state file, saved by a
   child dropped to the user, so the file stays the user's. Root writes nothing else under the user's home:
   a daemon whose plist, log dir, log files or
   `workingDirectory` falls under it is an error (other daemons still deploy).
@@ -131,7 +131,7 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
   dropped child) and one prompt covers both. A failed phase stops the root
   phase and `mgmt` after it; agents still run, as in a plain deploy. A failure
   in any exits non-zero.
-- `--scope` restricts both phases; a scope without `files`, `launchd`,
+- `--scope` restricts both phases; a scope without `files`, `launchd`, `systemd`,
   `defaults`, `settingsctl`, `users` or `pacman` skips the root phase. `sudo tools diff` shows both diffs the same way.
   `watch` refuses root.
 - Without sudo, `deploy` runs only the user part and prints one note per
@@ -443,7 +443,7 @@ sops:
 - One secret's path may not contain another's (`a` vs `a/b`).
 - A whole-file secret (`key: ""`) is decrypted with input and output type set to its `format`, as sops-nix does.
 - An `sshKeyPaths` key that can't be read or converted is skipped with a warning, as in sops-nix. Conversion is done in Python with the same result as `ssh-to-age -private-key` (no external binary); only unencrypted OpenSSH ed25519 keys convert. The converted key is never written to disk.
-- `restartUnits: [launchd:<label>]` restarts that launchd job when the secret's content is rewritten (create, update or replace; a chmod alone does not). See "restartUnits" under launchd. Other unit kinds only print `notify <unit> (changed: ...)`.
+- `restartUnits: [launchd:<label>]` restarts that launchd job when the secret's content is rewritten (create, update or replace; a chmod alone does not). See "restartUnits" under launchd. `systemd:<unit>` / `systemd-user:<unit>` restart a system / user unit (see [systemd](#systemd)); other unit kinds only print `notify <unit> (changed: ...)`.
 
 ## Templates
 
@@ -475,7 +475,7 @@ templates:
 - `backup: false` overwrites such a file instead of moving it aside, and an earlier backup does not block it, as on `files:` entries. Use it for files an app rewrites when the config should always win (what the app wrote there is lost).
 - With an invalid `sops:` section, templates without `path` are errors; there's no fallback to the default directory.
 - Content is masked in diff/deploy output when it uses `${sops:}`, has `secrets: true`, was secret before, or looks like a key.
-- `restartUnits` works as in sops: a rewritten file restarts each `launchd:<label>` job.
+- `restartUnits` works as in sops: a rewritten file restarts each `launchd:<label>` job and `systemd:` / `systemd-user:` unit.
 
 ## Ownership (files, sops, templates)
 
@@ -511,7 +511,7 @@ templates:
 | `path` | symlink into the secrets dir | regular file written at `path` | no generation dirs to link into |
 | `sops.placeholder.NAME` | Nix placeholder string | `${sops:NAME}` | no Nix evaluation |
 | Template `content` | text only | text, or YAML data via `format` | services get their native format |
-| `restartUnits` | restarts systemd units | `launchd:<label>` restarts that launchd job; other kinds print a notice | launchd instead of systemd |
+| `restartUnits` | restarts systemd units | `launchd:<label>` restarts that launchd job, `systemd:<unit>` / `systemd-user:<unit>` a system / user unit (see [systemd](#systemd)); other kinds print a notice | one config for macOS and Linux |
 | `age.sshKeyPaths` | converted in-process | first readable key passed to `sops` (`SOPS_AGE_SSH_PRIVATE_KEY_FILE`, for `ssh-ed25519` recipients); every unencrypted ed25519 key also converted in-process (as `ssh-to-age`) into `SOPS_AGE_KEY` | `sops` only reads one SSH key, and only for `ssh-ed25519` recipients |
 | Removal | old generations pruned | only tracked, unmodified files | never delete what tools didn't write |
 | Ownership | none | one owner per path; no writes through symlinks | safety |
@@ -953,6 +953,61 @@ uv:
 | `~` in wrapper paths | literal (not expanded inside quotes) | your home (agents), job's `$HOME` (daemons) | |
 | `extraDirs` mode/owner/group | not supported | root daemons only | non-root `chown` fails under `set -e` |
 | disabled override | not managed | compared with live `print-disabled` | outside changes corrected |
+
+## systemd
+
+System units (`system`, `/etc/systemd/system`, managed by `sudo tools deploy`) and user units (`user`, `~/.config/systemd/user` or `$XDG_CONFIG_HOME/systemd/user`, managed by `tools deploy`). Linux hosts booted with systemd only (`/run/systemd/system`); elsewhere the section is skipped.
+
+```yaml
+systemd:
+  system:
+    caddy.service: # a packaged unit, changed by a drop-in
+      dropIn: { Service: { LogsDirectory: caddy, Restart: on-failure } }
+      enable: true
+      restartOn: [/etc/caddy/Caddyfile]
+      reload: true
+    backup.service:
+      unit: { Service: { Type: oneshot, ExecStart: /usr/local/bin/backup } }
+    backup.timer:
+      unit: { Timer: { OnCalendar: daily }, Install: { WantedBy: timers.target } }
+      enable: true
+    sleep.target: { mask: true }
+  user:
+    sync.service:
+      unit: |
+        [Service]
+        ExecStart=%h/.local/bin/sync --watch
+```
+
+| Option | Default | Notes |
+| --- | --- | --- |
+| `unit` | — | the whole unit file at `<dir>/<name>`: a mapping of section -> key -> value, or unit-file text |
+| `dropIn` | — | `<dir>/<name>.d/tools.conf`, same forms; for units a package ships |
+| `enable` | false | `systemctl enable --now`; false (or the entry dropped) runs `disable --now`, only when tools enabled it |
+| `mask` | false | `systemctl mask`; unmasked when dropped, only when tools masked it; no other keys |
+| `restartOn` | — | files hashed into state; a change restarts the running unit (`.service`, `.socket`, `.timer` only) |
+| `reload` | false | restartOn and restartUnits changes use `try-reload-or-restart` instead of `try-restart` |
+
+Behaviour:
+
+- Values: a list repeats the key (`ExecStart: ["", /bin/x]` resets, then sets), booleans become `true`/`false`. YAML reads `0077` as a number, so an integer `UMask` or `*Mode` value is a config error: quote it.
+- Order per scope: verify, stop removed units (and running ones whose own unit file goes), `disable --now`, unmask, write and trash files, one `daemon-reload` (also when systemd reports `NeedDaemonReload`), mask, `reenable`, `enable --now` and restarts (sockets first), socket groups, `reset-failed` for trashed units.
+- Sockets: the service a socket starts is systemd's (`systemctl show -p Triggers`), unless the deploy changes `Service=` or `Accept=` in the files systemd loads (the unit file, its template's, and all their drop-ins): then the value those files set afterwards, with `%i`/`%n`/`%N`/`%p`/`%j` expanded (`<name>.service` when none does). The files are read in systemd's search order, from `*.control`, transient and `generator.early` down to `generator.late`, with the template's, dash-prefix (`foo-.socket.d`) and `socket.d` drop-ins; a drop-in linked to `/dev/null` hides lower ones of its name. When `Service=` changes, tools stops the old service, which may still hold the listener, before restarting or enabling the socket, and starts it again afterwards only when the config enables it. When a socket or its running service changes, tools stops the service, restarts its running sockets, then starts the service (systemd refuses to start a socket while its service runs); a socket newly enabled while its service runs is started the same way. If the service does not start again, the next deploy repeats the group, even when the service is not configured. `Accept=yes` sockets restart alone.
+- Template units (`foo@.service`) take only `unit` and `dropIn`; enable or restart their instances by name.
+- A written, changed or removed unit file or drop-in restarts the unit with `try-restart` (running units only); a unit enabled and started in the same run is not restarted again. `enable: true` on a unit `enable` can't change (static, indirect, generated, alias) does nothing.
+- A file tools did not write is never replaced (an identical one is adopted; a file tools wrote that already holds the new content stays tools') and never removed. A removed file is trashed only while it still matches what tools wrote; an edited one is left and forgotten. Vendor units are never touched: use `dropIn`.
+- Removal: `disable --now` (tools enabled it) or `stop` (tools wrote its unit file and no other file of that name sits below it), then trash, then `reset-failed`. When only tools' override or drop-in goes and a packaged unit remains (`/usr/lib/systemd`, `/run/systemd`, ...), the running unit is restarted onto it instead of stopped. An enabled unit whose package is gone is just forgotten.
+- A unit already enabled or masked before tools is never disabled or unmasked by tools.
+- A failed step marks the unit `pending`; the next deploy retries `enable --now` (also when it linked the unit but the start failed) or the restart (`restart` when the unit is now failed). A template's unit file change restarts only instances without a unit file of their own; its drop-in restarts all of them.
+- A changed `[Install]` section of a unit tools enabled runs `systemctl reenable`, so its links follow.
+- A symlinked `<name>.d` directory is refused.
+- A config error anywhere in the section holds every change, removals included.
+- Validated before writing: each unit whose file or drop-in changes is checked with `systemd-analyze verify`, its new files in a temp dir searched first (`SYSTEMD_UNIT_PATH`). A failure holds every change in that scope and keeps the old files; without `systemd-analyze` nothing is written. Template units (`foo@.service`) are not verified.
+- Protected units (sshd, getty/autovt, resolved, NetworkManager, wpa_supplicant, tailscaled, dbus, logind, journald, udevd, user-sessions, sddm and the core targets) are never masked, stopped or disabled, even when tools wrote their unit file: dropping them only forgets them, with a warning. Their files are still updated, removed and restarted onto. A protected socket, or a socket whose running service is protected (e.g. `dbus.socket`), is not restarted, and when newly enabled it is only linked (no `--now`): its change takes effect after reboot, with a notice.
+- An identical file found in place is adopted and, on removal, left where it was (forgotten, not trashed).
+- As the user, `systemctl --user` gets `XDG_RUNTIME_DIR=/run/user/<uid>` when unset; without that directory (no session and no linger) user units fail with a hint. State records the unit directory; if it changes (`XDG_CONFIG_HOME`), user units are held until it is set back or the state is fixed. User timers that must run without a login need `loginctl enable-linger`.
+- restartUnits: `systemd-user:<unit>` is restarted by the user run (also when a system `files:` entry owes it); `systemd:<unit>` (from user sections or system `files:`) by the root phase of `sudo tools deploy` (a plain `tools deploy` keeps it owed and says so). Units not running are settled without a restart; a name no configured unit has is dropped.
+- `tools diff` lists each create, update (with the diff), adopt, stop, removal, (un)mask, enable, disable and restart.
 
 ## Defaults
 

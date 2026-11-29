@@ -50,6 +50,7 @@ _LINUX = {
     "userdel": "/usr/sbin/userdel",
     "groupadd": "/usr/sbin/groupadd",
     "stat": "/usr/bin/stat",
+    "systemd-analyze": "/usr/bin/systemd-analyze",
 }
 
 # NixOS variant of Linux: stable system-profile paths, no per-build
@@ -60,6 +61,8 @@ _NIXOS = {
     "bash": "/run/current-system/sw/bin/bash",
     "perl": "/run/current-system/sw/bin/perl",
     "stat": "/run/current-system/sw/bin/stat",
+    "systemctl": "/run/current-system/sw/bin/systemctl",
+    "systemd-analyze": "/run/current-system/sw/bin/systemd-analyze",
 }
 
 

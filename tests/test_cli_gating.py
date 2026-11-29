@@ -983,6 +983,19 @@ class SudoDeployTest(RootInvocation, unittest.TestCase):
         self.assertTrue(os.path.exists(self.user_state))
         self.assertEqual({e[2] for e in self.events if e[0] == "load"}, {"/Users/me"})
 
+    def test_user_systemd_units_after_system_sections(self):
+        self.config["systemd"] = {"system": {}, "user": {}}
+        seen = []
+
+        def install(_raw, _state, owed=None, done=None):
+            seen.append(os.geteuid())
+            return True
+
+        with mock.patch.object(cli.systemd_section, "install_systemd", side_effect=install):
+            result = self.run_cli(["deploy", "--approve"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(seen, [0, 501])
+
     def test_user_sections_never_run_as_root(self):
         for args in (["deploy", "--approve"], ["deploy", "--approve", "--scope", "brew"]):
             with self.subTest(args=args):

@@ -686,14 +686,19 @@ def mark_rendered(sops_raw) -> bool:
 
 
 LAUNCHD_UNIT = "launchd:"
+SYSTEMD_UNIT = "systemd:"
+SYSTEMD_USER_UNIT = "systemd-user:"
+# restartUnits kinds a section restarts; others only get a notice.
+HANDLED_UNITS = (LAUNCHD_UNIT, SYSTEMD_UNIT, SYSTEMD_USER_UNIT)
 RESTARTS_KEY = "restartUnits"
 
 
 def add_pending_restarts(state: Dict, notify: List[Tuple[str, str]]) -> None:
-    """Record `launchd:` restartUnits targets as owed until the launchd section restarts them.
-    Each record bumps the target's `seq`, so a settle for an older request leaves it owed."""
+    """Record restartUnits targets (`launchd:`, `systemd:`, `systemd-user:`) as owed until
+    their section restarts them. Each record bumps the target's `seq`, so a settle for an
+    older request leaves it owed."""
     for target, source in notify:
-        if not target.startswith(LAUNCHD_UNIT):
+        if not target.startswith(HANDLED_UNITS):
             continue
         pending = state.get(RESTARTS_KEY)
         if not isinstance(pending, dict):
@@ -706,11 +711,24 @@ def add_pending_restarts(state: Dict, notify: List[Tuple[str, str]]) -> None:
         entry["seq"] += 1
 
 
+def move_restarts(src: Dict, dst: Dict, prefix: str) -> None:
+    """Hand `src`'s owed restarts of one kind to `dst`, whose run restarts them."""
+    pending = src.get(RESTARTS_KEY)
+    if not isinstance(pending, dict):
+        return
+    for target in [t for t in pending if t.startswith(prefix)]:
+        entry = pending.pop(target)
+        if _valid_entry(entry):
+            add_pending_restarts(dst, [(target, s) for s in entry["sources"]])
+    if not pending:
+        src.pop(RESTARTS_KEY, None)
+
+
 def owe_restarts(state: Dict, units, source: str) -> None:
-    """Record `launchd:` restartUnits as owed for `source`; other kinds only get a notice."""
+    """Record handled restartUnits as owed for `source`; other kinds only get a notice."""
     add_pending_restarts(state, [(u, source) for u in units])
     for unit in units:
-        if not unit.startswith(LAUNCHD_UNIT):
+        if not unit.startswith(HANDLED_UNITS):
             log(f"notify {unit} (changed: {source}); no handler yet", Color.YELLOW)
 
 
@@ -744,42 +762,42 @@ def _valid_entry(entry) -> bool:
     )
 
 
-def _pending_entries(state: Dict) -> Dict[str, Dict]:
+def _pending_entries(state: Dict, prefix: str = LAUNCHD_UNIT) -> Dict[str, Dict]:
     pending = state.get(RESTARTS_KEY)
     if not isinstance(pending, dict):
         return {}
     return {
-        target[len(LAUNCHD_UNIT) :]: entry
+        target[len(prefix) :]: entry
         for target, entry in pending.items()
-        if isinstance(target, str) and target.startswith(LAUNCHD_UNIT) and _valid_entry(entry)
+        if isinstance(target, str) and target.startswith(prefix) and _valid_entry(entry)
     }
 
 
-def pending_restarts(state: Dict) -> Dict[str, List[str]]:
-    """Owed launchd restarts: label -> sources whose change triggered them."""
+def pending_restarts(state: Dict, prefix: str = LAUNCHD_UNIT) -> Dict[str, List[str]]:
+    """Owed restarts of one kind (`prefix`): label -> sources whose change triggered them."""
     return {
         label: [s for s in entry["sources"] if isinstance(s, str)]
-        for label, entry in _pending_entries(state).items()
+        for label, entry in _pending_entries(state, prefix).items()
     }
 
 
-def pending_seqs(state: Dict) -> Dict[str, int]:
+def pending_seqs(state: Dict, prefix: str = LAUNCHD_UNIT) -> Dict[str, int]:
     """label -> seq of its owed restart, to settle exactly that request later."""
-    return {label: entry["seq"] for label, entry in _pending_entries(state).items()}
+    return {label: entry["seq"] for label, entry in _pending_entries(state, prefix).items()}
 
 
-def settle_restarts(state: Dict, done) -> None:
+def settle_restarts(state: Dict, done, prefix: str = LAUNCHD_UNIT) -> None:
     """Drop restarts carried out (or with nothing to restart). `done` is a set of labels,
     or a mapping label -> seq that drops a label only while its seq is unchanged."""
     pending = state.get(RESTARTS_KEY)
     if not isinstance(pending, dict):
         state.pop(RESTARTS_KEY, None)
         return
-    seqs = pending_seqs(state)
+    seqs = pending_seqs(state, prefix)
     for label in done:
         if isinstance(done, dict) and seqs.get(label) != done[label]:
             continue
-        pending.pop(LAUNCHD_UNIT + label, None)
+        pending.pop(prefix + label, None)
     if not pending:
         state.pop(RESTARTS_KEY, None)
 
@@ -788,5 +806,5 @@ def format_notify(report: RunReport) -> List[str]:
     return [
         f"notify {target} (changed: {source}); no handler yet"
         for target, source in report.notify
-        if not target.startswith(LAUNCHD_UNIT)
+        if not target.startswith(HANDLED_UNITS)
     ]
