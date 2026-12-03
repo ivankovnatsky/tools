@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -982,6 +983,104 @@ class SudoDeployTest(RootInvocation, unittest.TestCase):
         self.assertIn("root", cli.load_json(self.user_state))
         self.assertTrue(os.path.exists(self.user_state))
         self.assertEqual({e[2] for e in self.events if e[0] == "load"}, {"/Users/me"})
+
+    def test_user_secrets_run_again_after_root_when_they_wait_on_it(self):
+        scopes = []
+        real = cli._user_phase
+
+        def user_phase(inv, paths, scope, *a):
+            scopes.append(tuple(scope))
+            return real(inv, paths, scope, *a)
+
+        for again, tail in (
+            (("sops", "templates"), [("sops", "templates"), "mark", ("launchd", "systemd")]),
+            ((), [("launchd", "systemd")]),
+        ):
+            with self.subTest(again=again):
+                scopes.clear()
+                with (
+                    mock.patch.object(cli, "_user_phase", side_effect=user_phase),
+                    mock.patch.object(
+                        cli.secrets_flow, "late_user_pass", return_value=again
+                    ) as late,
+                    mock.patch.object(
+                        cli.secrets_flow,
+                        "mark_after_late_pass",
+                        side_effect=lambda *a: scopes.append("mark") or True,
+                    ),
+                ):
+                    result = self.run_cli(["deploy", "--approve"])
+                self.assertEqual(result.exit_code, 0, result.output)
+                late.assert_called_once()
+                # Its own pass and the marker before services: they wait on both.
+                self.assertEqual(scopes[-len(tail) :], tail)
+
+    def test_late_secrets_mark_even_when_services_fail(self):
+        self.results[("install_launchd", 501)] = False
+        marked = []
+        with (
+            mock.patch.object(
+                cli.secrets_flow, "late_user_pass", return_value=("sops", "templates")
+            ),
+            mock.patch.object(
+                cli.secrets_flow,
+                "mark_after_late_pass",
+                side_effect=lambda *a: marked.append(True) or True,
+            ),
+        ):
+            result = self.run_cli(["deploy", "--approve"])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertEqual(marked, [True])
+
+    def test_root_systemd_runs_again_after_the_late_pass(self):
+        # No restartUnits owed: a unit's restartOn may still watch what the pass rendered.
+        self.config["systemd"] = {"system": {}, "user": {}}
+        seen = []
+
+        def install(_raw, _state, owed=None, done=None):
+            seen.append(os.geteuid())
+            return True
+
+        with (
+            mock.patch.object(cli.systemd_section, "install_systemd", side_effect=install),
+            mock.patch.object(
+                cli.secrets_flow, "late_user_pass", return_value=("sops", "templates")
+            ),
+            mock.patch.object(cli.secrets_flow, "mark_after_late_pass", return_value=True),
+        ):
+            result = self.run_cli(["deploy", "--approve"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(seen, [0, 0, 501])
+
+    def test_system_units_the_late_pass_owes_restart_this_deploy(self):
+        self.config["systemd"] = {"system": {}, "user": {}}
+        with open(self.user_state, "w") as f:
+            json.dump(
+                {
+                    "restartUnits": {
+                        "systemd:caddy.service": {"sources": ["templates/mine"], "seq": 1}
+                    }
+                },
+                f,
+            )
+        seen = []
+
+        def install(_raw, _state, owed=None, done=None):
+            seen.append((os.geteuid(), sorted(owed or {})))
+            return True
+
+        with (
+            mock.patch.object(cli.systemd_section, "install_systemd", side_effect=install),
+            mock.patch.object(
+                cli.secrets_flow, "late_user_pass", return_value=("sops", "templates")
+            ),
+            mock.patch.object(cli.secrets_flow, "mark_after_late_pass", return_value=True),
+        ):
+            result = self.run_cli(["deploy", "--approve"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        # Root's systemd phase, again after the late pass (still owed), then the user's.
+        self.assertEqual([uid for uid, _ in seen], [0, 0, 501], seen)
+        self.assertEqual(seen[1], (0, ["caddy.service"]))
 
     def test_user_systemd_units_after_system_sections(self):
         self.config["systemd"] = {"system": {}, "user": {}}

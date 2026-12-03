@@ -522,9 +522,22 @@ class RootOrderTest(unittest.TestCase):
             "launchd": "install_launchd",
             "defaults": "install_defaults",
         }
-        self.assertEqual(set(names) | {"systemd"}, set(privilege.ROOT_SECTIONS))
+        self.assertEqual(
+            set(names) | {"systemd", "sops", "templates"}, set(privilege.ROOT_SECTIONS)
+        )
         seen = []
         with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(secrets_flow, "has_system_work", return_value=True)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    secrets_flow,
+                    "deploy_system",
+                    # One run covers both sections.
+                    side_effect=lambda *a, **k: seen.extend(["sops", "templates"]) or True,
+                )
+            )
             for has in (
                 "nix_darwin_has_work",
                 "pacman_has_work",
@@ -658,6 +671,16 @@ class RootOrderTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(systemd_section, "has_work", return_value=True))
             stack.enter_context(
                 mock.patch.object(systemd_section, "diff_systemd", return_value=["  ~ systemd"])
+            )
+            stack.enter_context(
+                mock.patch.object(secrets_flow, "has_system_work", return_value=True)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    secrets_flow,
+                    "diff_system",
+                    return_value=[("sops", ["  ~ sops"]), ("templates", ["  ~ templates"])],
+                )
             )
             sections = diff._root_sections({}, "/tmp", privilege.ROOT_SECTIONS, {})
         self.assertEqual([name for name, _ in sections], list(privilege.ROOT_SECTIONS))

@@ -111,7 +111,8 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
   from the user's account, no `TMPDIR` or `SUDO_*` variables.
 - Then, as root, in this order (`ROOT_SECTIONS` in `tools/privilege.py`):
   `nixDarwin`, `files` entries the user cannot write, `users` login shells,
-  `settingsctl` host settings, then those files' `onChange` hooks, then
+  `sops` secrets and `templates` the user cannot write, `settingsctl` host
+  settings, then those files' and templates' `onChange` hooks, then
   `launchd` daemons, `systemd` system units and `defaults` `system:` keys. Their records go under `root` in the user's state file, saved by a
   child dropped to the user, so the file stays the user's. Root writes nothing else under the user's home:
   a daemon whose plist, log dir, log files or
@@ -132,7 +133,7 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
   phase and `mgmt` after it; agents still run, as in a plain deploy. A failure
   in any exits non-zero.
 - `--scope` restricts both phases; a scope without `files`, `launchd`, `systemd`,
-  `defaults`, `settingsctl`, `users` or `pacman` skips the root phase. `sudo tools diff` shows both diffs the same way.
+  `defaults`, `settingsctl`, `users`, `pacman`, `sops` or `templates` skips the root phase. `sudo tools diff` shows both diffs the same way.
   `watch` refuses root.
 - Without sudo, `deploy` runs only the user part and prints one note per
   section pointing at `sudo tools deploy --scope ...` for the system part.
@@ -446,6 +447,31 @@ sops:
 - One secret's path may not contain another's (`a` vs `a/b`).
 - A whole-file secret (`key: ""`) is decrypted with input and output type set to its `format`, as sops-nix does.
 - An `sshKeyPaths` key that can't be read or converted is skipped with a warning, as in sops-nix. Conversion is done in Python with the same result as `ssh-to-age -private-key` (no external binary); only unencrypted OpenSSH ed25519 keys convert. The converted key is never written to disk.
+- A secret or template whose `path` the user cannot write (nearest existing
+  directory, as for `files` system entries), e.g. `/etc/credstore/token`, is a
+  system path: `sudo tools deploy` writes it as root with its `owner`, `group`
+  (default root) and `mode`, and removes it when dropped; the user run skips it
+  and says when one is missing. Missing parent dirs are made with root's umask
+  (systemd already ships `/etc/credstore` as `0700`). Root decrypts with the
+  configured `age.keyFile` and `sshKeyPaths` (it can read the user's key;
+  `/etc/ssh/ssh_host_ed25519_key` works too) with `HOME` set to root's, finds
+  `sops` only in `/usr/bin:/bin:/usr/sbin:/sbin` (a `binary` must be root-only),
+  and refuses paths under the user's home or in a directory a non-root user can
+  change. A system template's `onChange` runs as root with root `files` hooks
+  (see the root phase order). Root replaces an existing file another uid owns, or
+  that a group or others may write beyond what is declared (new inode, same
+  value for a generated secret), instead of chowning or chmodding it. A sops
+  `binary` that is not root-only fails only the secrets root would decrypt. A user
+  template reading a generated system secret root has not written yet is a
+  note, not a failure: `sudo tools deploy` renders it in a user pass after
+  root's phase and before agents, `systemd` and `mgmt`, then writes
+  `.tools-rendered` and restarts the system units it now owes. Once root's
+  records hold the secret, a user who can't read it is a failure. Units read a credential with
+  `LoadCredential=<name>` and `%d/<name>`.
+  Default paths live in `secretsDir`, so system ones need an explicit `path`, or a
+  `secretsDir` the user cannot write (root then writes its `.tools-rendered`).
+  Files are persistent, not on a RAM disk: tools has no boot hook to re-render
+  an emptied `/run`.
 - `restartUnits: [launchd:<label>]` restarts that launchd job when the secret's content is rewritten (create, update or replace; a chmod alone does not). See "restartUnits" under launchd. `systemd:<unit>` / `systemd-user:<unit>` restart a system / user unit (see [systemd](#systemd)); other unit kinds only print `notify <unit> (changed: ...)`.
 
 ## Templates
@@ -479,6 +505,12 @@ templates:
 - With an invalid `sops:` section, templates without `path` are errors; there's no fallback to the default directory.
 - Content is masked in diff/deploy output when it uses `${sops:}`, has `secrets: true`, was secret before, or looks like a key.
 - `restartUnits` works as in sops: a rewritten file restarts each `launchd:<label>` job and `systemd:` / `systemd-user:` unit.
+- `check: "<command with %s>"` validates the new content before it replaces the
+  file: `%s` is the rendered temp file (same dir, final mode and owner), e.g.
+  `caddy validate --adapter caddyfile --config %s` or `sshd -t -f %s`. A failing
+  check keeps the old file and fails the deploy (output hidden for secret
+  content); `restartUnits` and `onChange` do not fire. Runs as root for system
+  templates; diff lists it and never runs it.
 
 ## Ownership (files, sops, templates)
 
@@ -520,7 +552,7 @@ templates:
 | Ownership | none | one owner per path; no writes through symlinks | safety |
 | Diff | n/a | path + action, content masked | no secrets in logs |
 | `generate` | n/a | create-once random secrets | first-run app secrets |
-| `owner` default | `root` (system module) | the user running tools | user-level tool |
+| `owner` default | `root` (system module) | the user running tools; root for system paths | user-level tool |
 | Untracked or changed file at `path`/template path | overwritten | moved aside to `<path>.tools`, then written | never lose hand-written files |
 
 ## Skills

@@ -22,6 +22,7 @@ from typing import Callable, Mapping, Optional
 # - nixDarwin first: its /etc links and daemons go before files and daemons replace them.
 # - files before users (/etc/shells) and services, so a service starts or
 #   restarts once with what it reads in place.
+# - sops and templates after users, who may own them, and before services.
 # - pacman before files: pacman refuses to install over a file it does not own, and
 #   files' onChange hooks run packaged binaries such as mkinitcpio or udevadm.
 ROOT_SECTIONS = (
@@ -29,13 +30,15 @@ ROOT_SECTIONS = (
     "pacman",
     "files",
     "users",
+    "sops",
+    "templates",
     "settingsctl",
     "launchd",
     "systemd",
     "defaults",
 )
-# Root files' onChange hooks run once everything before the first of these is written
-# (as NixOS runs triggers after activation, before units), else at the end.
+# Root files' and templates' onChange hooks run once everything before the first of
+# these is written (as NixOS runs triggers after activation, before units), else at the end.
 ROOT_SERVICES = ("launchd", "systemd")
 
 SUDO_USER_ERROR = (

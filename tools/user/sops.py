@@ -397,8 +397,11 @@ class Decryptor:
         runner: Runner = default_runner,
         which: Callable[[str], Optional[str]] = shutil.which,
         env: Optional[Mapping[str, str]] = None,
+        refused: Optional[str] = None,
     ):
         self._settings = settings
+        # Why sops must not run here: each secret it would decrypt fails with it.
+        self._refused = refused
         self._runner = runner
         self._which = which
         self._env = dict(os.environ if env is None else env)
@@ -407,6 +410,8 @@ class Decryptor:
         self._usable: Dict[str, bool] = {}
 
     def _binary(self) -> str:
+        if self._refused:
+            raise DecryptError(self._refused)
         binary = self._settings.binary or self._which("sops")
         if not binary:
             raise DecryptError("sops binary not found on PATH (set sops.binary)")
@@ -541,12 +546,15 @@ def plan(
     conflicts: Optional[Mapping[str, str]] = None,
     select: Optional[Callable[[str], bool]] = None,
     tail: bool = True,
+    replace_foreign: bool = False,
+    ignore: Optional[Callable[[str], bool]] = None,
 ) -> Plan:
     """``conflicts`` maps refused paths to a reason (see ``secrets_flow.Ownership``).
 
     State keys are matched to declared paths by file identity, not spelling.
     ``select`` limits the changes to some paths; ``tail`` adds the section's
-    config errors and removals (judged against every declared secret).
+    config errors and removals (judged against every declared secret). ``ignore``
+    (paths of the other run) adds nothing ``select`` does not already skip.
     """
     conflicts = {} if conflicts is None else conflicts
     installed = fsutil.respell(dict(installed), [s.path for s in parsed.secrets])
@@ -564,6 +572,11 @@ def plan(
             continue
         current = fsutil.read_current(s.path)
         tracked = fsutil.same_identity(s.path, installed.get(s.path))
+        foreign = (
+            replace_foreign
+            and not current.error
+            and fsutil.foreign_owner(current, uid, gid, s.mode)
+        ) or None
 
         if s.generate is not None:
             # The value is never rewritten; only mode/owner are reconciled.
@@ -576,6 +589,9 @@ def plan(
                 changes.append(
                     Change(s, "error", error=f"{s.name}: cannot read {s.path} ({current.error})")
                 )
+            elif foreign:
+                # A new inode holding the same value: it is never regenerated.
+                changes.append(Change(s, "replace", current.content, aside=foreign))
             elif not fsutil.attrs_match(current, s.mode, uid, gid):
                 changes.append(Change(s, "chmod"))
             else:
@@ -600,6 +616,8 @@ def plan(
             )
         elif not current.exists:
             changes.append(Change(s, "create", desired))
+        elif foreign:
+            changes.append(Change(s, "replace", desired, aside=foreign))
         elif current.content != desired and not tracked:
             changes.append(
                 Change(
@@ -843,12 +861,30 @@ class SecretUnavailable(Exception):
     """A declared secret has no value yet (pending, failed or unreadable)."""
 
 
+def _gone(path: str) -> bool:
+    """Missing for sure; a path this user can't reach (EACCES) is not."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+class SecretAwaitsRoot(SecretUnavailable):
+    """A system-path secret read from disk that root's phase has not written yet."""
+
+    awaits_root = True
+
+
 def make_lookup(
     parsed: Parsed,
     *,
     decryptor: Optional[Decryptor] = None,
     failed: Tuple[str, ...] = (),
     installed: Optional[Mapping[str, Dict]] = None,
+    awaits_root: Optional[Callable[[str], bool]] = None,
 ) -> Callable[[str], str]:
     """name -> secret text.
 
@@ -856,6 +892,7 @@ def make_lookup(
     both pass one, so they render the same value. Generated secrets (and
     every secret without a decryptor) are read from their file; with
     ``installed`` (sops state), only if it is still the file tools wrote.
+    Such a file missing at a path ``awaits_root`` names raises `SecretAwaitsRoot`.
     """
     by_name = {s.name: s for s in parsed.secrets}
     if installed is not None:
@@ -876,6 +913,19 @@ def make_lookup(
                 data = decryptor.value(s)
             else:
                 current = fsutil.read_current(s.path)
+                recorded = installed is not None and s.path in installed
+                system = awaits_root is not None and awaits_root(s.path)
+                if system and (not recorded or (s.generate is not None and _gone(s.path))):
+                    # Root's phase writes it, or regenerates one that went missing.
+                    raise SecretAwaitsRoot(
+                        f"sops secret {name!r} is written by root's phase "
+                        "(sudo tools deploy); rendered after it"
+                    )
+                if not current.exists and recorded:
+                    # lexists is False in a directory this user can't search (0700).
+                    raise SecretUnavailable(
+                        f"sops secret {name!r}: {s.path} is missing or unreadable as this user"
+                    )
                 if not current.exists:
                     raise SecretUnavailable(f"sops secret {name!r} is not on disk yet")
                 if current.error:

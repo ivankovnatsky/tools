@@ -11,6 +11,7 @@ Input is plain, already-resolved data keyed by template name::
         "secrets": False,                    # force secret handling
         "restartUnits": ["launchd:org.example.app"],
         "onChange": "shell command",         # run once after a write
+        "check": "caddy validate --config %s",  # must pass before the file is replaced
         "skip": False,                       # keep declared, but do not write
         "backup": True,                      # false: overwrite instead of moving aside
       },
@@ -27,6 +28,8 @@ content in diff or deploy output.
 """
 
 import os
+import shlex
+import subprocess
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -47,6 +50,7 @@ _KEYS = {
     "restartUnits",
     "quote",
     "onChange",
+    "check",
     "skip",
     "backup",
 }
@@ -70,6 +74,7 @@ class Template:
     on_change: Optional[str] = None
     skip: bool = False
     backup: bool = True
+    check: Optional[str] = None
 
 
 def parse_templates(
@@ -137,6 +142,9 @@ def parse_templates(
             if not isinstance(quote, bool) or ("quote" in spec and fmt != "env"):
                 raise ValueError(f"{name}: quote must be a bool and only applies to format env")
             on_change = parse_on_change(spec.get("onChange"), name)
+            check = parse_on_change(spec.get("check"), name, "check")
+            if check is not None and "%s" not in check:
+                raise ValueError(f"{name}: check must contain %s (the new file's path)")
             skip = spec.get("skip", False)
             if not isinstance(skip, bool):
                 raise ValueError(f"{name}: skip must be a bool")
@@ -165,6 +173,7 @@ def parse_templates(
                 on_change=on_change,
                 skip=skip,
                 backup=backup,
+                check=check,
             )
         )
     return result, errors
@@ -210,6 +219,43 @@ def secret_refs(t: Template) -> set:
     return names
 
 
+def check_command(command: str, path: str) -> List[str]:
+    """argv running ``check`` on ``path``: each %s is the path, shell-quoted."""
+    return ["/bin/sh", "-c", command.replace("%s", shlex.quote(path))]
+
+
+def _checker(t: Template, secret: bool) -> Optional[Callable[[str], None]]:
+    """``t.check`` run on the rendered temp file before it replaces ``t.target``;
+    a failure raises OSError, so the old file stays. Output of a check on secret
+    content is never shown."""
+    if t.check is None:
+        return None
+
+    def run(path: str) -> None:
+        env = dict(os.environ)
+        if os.geteuid() == 0:
+            import pwd
+
+            root = pwd.getpwuid(0)
+            env.update(HOME=root.pw_dir, USER=root.pw_name, LOGNAME=root.pw_name)
+        try:
+            result = subprocess.run(
+                check_command(t.check, path),
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                env=env,
+            )
+        except OSError as e:
+            raise OSError(e.errno, f"check could not run: {e.strerror or e}") from None
+        if result.returncode != 0:
+            out = (result.stderr or result.stdout).strip().splitlines()[-1:] or ["no output"]
+            why = "output hidden: secret content" if secret else out[0][:200]
+            raise OSError(f"check failed (exit {result.returncode}): {why}; old file kept")
+
+    return run
+
+
 # --------------------------------------------------------------------------
 # Plan
 # --------------------------------------------------------------------------
@@ -227,6 +273,7 @@ class Change:
     aside: Optional[str] = None  # replace: why the existing file is moved aside first
     diff: Optional[str] = None
     error: Optional[str] = None
+    awaits_root: bool = False  # pending on a secret root's phase writes: not a failure
 
 
 @dataclass
@@ -249,6 +296,8 @@ def plan(
     pending_errors: Tuple[type, ...] = (),
     select: Optional[Callable[[str], bool]] = None,
     tail: bool = True,
+    replace_foreign: bool = False,
+    ignore: Optional[Callable[[str], bool]] = None,
 ) -> Plan:
     """``conflicts`` maps refused paths to a reason (see ``secrets_flow.Ownership``).
 
@@ -262,6 +311,8 @@ def plan(
     changes: List[Change] = []
     held = False
     for t in templates:
+        if ignore is not None and ignore(t.target):
+            continue
         unmounted = fsutil.unmounted_volume(t.target)
         if t.skip or unmounted:
             if select is not None and not select(t.target):
@@ -294,7 +345,9 @@ def plan(
         try:
             desired, secret = render(t, secret_lookup)
         except pending_errors as e:
-            changes.append(Change(t, "pending", error=str(e)))
+            changes.append(
+                Change(t, "pending", error=str(e), awaits_root=getattr(e, "awaits_root", False))
+            )
             continue
         except (PlaceholderError, SerializeError) as e:
             # An invalid entry, like a parse error, holds every removal.
@@ -314,6 +367,8 @@ def plan(
             ch.action, ch.error = "error", f"{t.name}: cannot read {t.target} ({current.error})"
         elif not current.exists:
             ch.action = "create"
+        elif replace_foreign and fsutil.foreign_owner(current, uid, gid, mode):
+            ch.action, ch.aside = "replace", fsutil.foreign_owner(current, uid, gid, mode)
         elif current.content != desired and not tracked:
             ch.action, ch.aside = "replace", fsutil.untracked_reason(t.target, record)
         elif current.content != desired and not fsutil.matches_fingerprint(t.target, record):
@@ -377,6 +432,7 @@ class Result:
     success: bool
     changed: List[Template] = field(default_factory=list)
     rewritten: List[Template] = field(default_factory=list)  # content written, not chmod
+    awaiting_root: List[str] = field(default_factory=list)  # names, pending on root's phase
 
 
 def _record(ch: Change) -> Dict:
@@ -414,6 +470,10 @@ def apply(
         log(f"templates: {err}", Color.RED)
     for ch in p.changes:
         t = ch.template
+        if ch.awaits_root:
+            log(f"templates: {t.name}: {ch.error}", Color.YELLOW)
+            res.awaiting_root.append(t.name)
+            continue
         if ch.action in ("error", "pending"):
             log(f"templates: {ch.error}", Color.RED)
             res.success = False
@@ -436,6 +496,10 @@ def apply(
                 fsutil.apply_attrs(t.target, ch.mode, uid, gid)
             else:
                 fsutil.makedirs_secret(os.path.dirname(t.target), private_root, created_dirs)
+                was_secret = bool((installed.get(t.target) or {}).get("secret"))
+                checker = _checker(
+                    t, ch.secret or ch.masked or was_secret or looks_like_secret(ch.desired)
+                )
                 if ch.action != "create":
                     moved = fsutil.atomic_write(
                         t.target,
@@ -444,10 +508,17 @@ def apply(
                         uid,
                         gid,
                         backup=ch.action == "replace" and t.backup,
+                        check=checker,
                     )
                 else:
                     moved, ch.aside = fsutil.create_or_replace(
-                        t.target, ch.desired, ch.mode, uid, gid, backup=t.backup
+                        t.target,
+                        ch.desired,
+                        ch.mode,
+                        uid,
+                        gid,
+                        backup=t.backup,
+                        check=checker,
                     )
                 if moved:
                     log(f"Moved aside ({ch.aside}): {t.target} -> {moved}", Color.YELLOW)
@@ -532,6 +603,8 @@ def describe(p: Plan) -> List[str]:
             continue
         if ch.action != "chmod":
             rows += [f"    notify: {n}" for n in t.notify]
+        if t.check and ch.action not in ("pending", "chmod"):
+            rows.append(f"    check: {t.check}")
         if t.on_change and ch.action != "pending":
             rows.append(f"    run onChange: {t.on_change}")
     rows += [f"  ~ keep {target} (is {reason}; not removed)" for target, reason in p.keep]

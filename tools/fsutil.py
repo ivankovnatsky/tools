@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 _NO_LINK_ERRNOS = {
     errno.EPERM,
@@ -120,6 +120,21 @@ def read_current(path: str) -> Current:
     except OSError as e:
         return Current(exists=True, error=e.strerror or str(e))
     return Current(True, content, stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid)
+
+
+def foreign_owner(current: Current, uid: int, gid: int = -1, mode: int = 0) -> Optional[str]:
+    """Why root must replace an existing file rather than chown or chmod it in place:
+    someone the desired ``uid``/``gid``/``mode`` does not trust could write it, keep an
+    fd open or swap the content after any check."""
+    if not current.exists or current.uid is None or current.mode is None:
+        return None
+    if uid != -1 and current.uid != uid:
+        return f"not owned by uid {uid}"
+    if current.mode & 0o002 and not mode & 0o002:
+        return "writable by others"
+    if current.mode & 0o020 and (gid == -1 or current.gid != gid or not mode & 0o020):
+        return "writable by its group"
+    return None
 
 
 def attrs_match(current: Current, mode: int, uid: int, gid: int) -> bool:
@@ -549,8 +564,12 @@ def atomic_write(
     *,
     exclusive: bool = False,
     backup: bool = False,
+    check: Optional[Callable[[str], None]] = None,
 ) -> Optional[str]:
     """Write via a temp file in the same dir. Mode/owner land before content.
+
+    ``check`` gets the finished temp file's path before anything is replaced; an
+    OSError it raises aborts the write and leaves the existing path as it was.
 
     ``exclusive`` refuses to replace an existing path (hard-link publish;
     check-then-rename where hard links are unsupported), so a value that
@@ -570,6 +589,8 @@ def atomic_write(
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        if check is not None:
+            check(tmp)
         moved = move_aside(path) if backup else None
         if exclusive:
             _publish_exclusive(tmp, path)
@@ -585,7 +606,13 @@ def atomic_write(
 
 
 def create_or_replace(
-    path: str, data: bytes, mode: int, uid: int = -1, gid: int = -1, backup: bool = True
+    path: str,
+    data: bytes,
+    mode: int,
+    uid: int = -1,
+    gid: int = -1,
+    backup: bool = True,
+    check: Optional[Callable[[str], None]] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     """Create ``path`` only while it is missing. One that appeared since
     planning is judged like an untracked file: the same bytes are rewritten,
@@ -595,7 +622,7 @@ def create_or_replace(
     Returns (backup path, why it was moved aside), both None for a plain create.
     """
     try:
-        atomic_write(path, data, mode, uid, gid, exclusive=True)
+        atomic_write(path, data, mode, uid, gid, exclusive=True, check=check)
         return None, None
     except FileExistsError:
         pass
@@ -608,7 +635,9 @@ def create_or_replace(
         refused = aside_refused(path)
         if refused:
             raise OSError(errno.EEXIST, refused)
-    moved = atomic_write(path, data, mode, uid, gid, backup=backup and reason is not None)
+    moved = atomic_write(
+        path, data, mode, uid, gid, backup=backup and reason is not None, check=check
+    )
     return moved, reason
 
 

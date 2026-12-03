@@ -5,6 +5,7 @@ this module is the only place that knows their state keys and how the
 two sections feed each other.
 """
 
+import copy
 import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Mapping, Optional, Set, Tuple
@@ -21,6 +22,8 @@ class RunReport:
     changed: Dict[str, List[str]] = field(default_factory=dict)  # section -> names
     failed_secrets: Tuple[str, ...] = ()
     notify: List[Tuple[str, str]] = field(default_factory=list)  # (target, "section/name")
+    # User templates pending on a secret root's phase writes: not rendered yet.
+    awaiting_root: List[str] = field(default_factory=list)
 
 
 def _installed(state: Dict, section: str) -> Dict[str, Dict]:
@@ -65,9 +68,21 @@ class Ownership(dict):
         self.release_dirs: Set[str] = set()
         # Every file-writing section's declared or tracked paths (canonical key -> sections).
         self.claims: Dict[str, Set[str]] = {}
+        # Root's run: also refuse paths root must not write or remove (`root_target_error`).
+        self.root = False
 
     def __bool__(self) -> bool:
-        return bool(len(self) or self.links or self.trees or self.repos)
+        return bool(len(self) or self.links or self.trees or self.repos or self.root)
+
+    def for_files(self) -> "Ownership":
+        """The same claims without the root-safety refusal: system `files` refuses
+        unsafe paths itself, as errors."""
+        other = copy.copy(self)
+        other.root = False
+        return other
+
+    def refuse(self, path: str, reason: str) -> None:
+        self._exact.setdefault(_link_key(_norm(path)), reason)
 
     def reason(self, path: str) -> Optional[str]:
         n = _norm(path)
@@ -116,6 +131,12 @@ class Ownership(dict):
         Removals check only this: a state-only claim must still free itself.
         """
         n = _norm(path)
+        if self.root:
+            from tools.user.files import root_target_error
+
+            unsafe = root_target_error(n)
+            if unsafe:
+                return f"unsafe for root to write or remove ({unsafe})"
         if not self.links and not self.trees:
             return None
         current = n
@@ -210,12 +231,12 @@ def _movable():
     }
 
 
-def _declared(files_entries, sops_raw, templates_raw, config_dir, fetch_raw=None):
+def _declared(files_entries, sops_raw, templates_raw, config_dir, fetch_raw=None, system=False):
     """section -> [(path, name)] declared now, or None on any config error."""
     from tools.user import fetch
     from tools.user.files import _resolve_entries
 
-    entries, files_errors = _resolve_entries(files_entries or [], config_dir)
+    entries, files_errors = _resolve_entries(files_entries or [], config_dir, system)
     parsed_sops = sops.parse_sops(sops_raw)
     tmpls, tmpl_errors = templates.parse_templates(templates_raw, *parsed_sops.secrets_dir())
     fetched, fetch_errors = fetch.parse(fetch_raw)
@@ -237,6 +258,7 @@ def move_between_sections(
     templates_raw=None,
     config_dir: str = ".",
     fetch_raw=None,
+    system: bool = False,
 ) -> List[str]:
     """Move state records of paths whose owner changed in config.
 
@@ -247,7 +269,8 @@ def move_between_sections(
     stays refused. Skipped while any of them has config errors. Mutates
     ``state`` and returns ``"<path> (<from> -> <to>)"`` per move.
     """
-    declared_by = _declared(files_entries, sops_raw, templates_raw, config_dir, fetch_raw)
+    # ``system``: root's records, against system `files` entries.
+    declared_by = _declared(files_entries, sops_raw, templates_raw, config_dir, fetch_raw, system)
     if declared_by is None:
         return []
     declared: Dict[str, Tuple[str, str, str]] = {}  # key -> (section, path, name)
@@ -295,6 +318,7 @@ def ownership_conflicts(
     clone_pending: bool = False,
     env_raw=None,
     fetch_raw=None,
+    system: bool = False,
 ) -> Ownership:
     """Paths every file-writing section (files, sops, templates, env, fetch) refuses.
 
@@ -305,6 +329,8 @@ def ownership_conflicts(
     `skills` manage are refused too, including writes through them, as
     are paths inside a ``gitRepos`` destination that is not a checkout
     (``clone_pending``: the clone happens before the write).
+
+    ``system``: `files` claims come from its system entries (root's run).
     """
     state = state or {}
     claims: Dict[str, Set[str]] = {}
@@ -323,7 +349,7 @@ def ownership_conflicts(
     private_mode: Dict[str, str] = {}
     directories: Set[str] = set()
     tracked_dirs: Set[str] = set()
-    for entry in _resolve_entries(files_entries or [], config_dir)[0]:
+    for entry in _resolve_entries(files_entries or [], config_dir, system)[0]:
         claim(entry.target, "files")
         if not entry.directory:
             continue
@@ -408,8 +434,12 @@ def _mapping(raw) -> Mapping:
     return raw if isinstance(raw, Mapping) else {}
 
 
-def _private_dirs(state: Dict) -> list:
-    """Directories tools created inside secretsDir; their mode is re-asserted each run."""
+def _private_dirs(state: Dict, system: bool = False) -> list:
+    """Directories tools created inside secretsDir; their mode is re-asserted each run.
+
+    Not as root (``system``): the records live in the user-writable state file."""
+    if system:
+        return []
     dirs = state.setdefault("sops", {}).setdefault("createdDirs", [])
     dirs[:] = [d for d in dirs if isinstance(d, str) and os.path.isdir(d)]
     fsutil.fix_private_dirs(dirs)
@@ -444,14 +474,47 @@ def paths_in_repos(git_repos_raw, sops_raw, templates_raw) -> Set[str]:
     return inside
 
 
-def _split(phase: Optional[str], inside) -> dict:
+def _lookup_records(state: Dict, system: bool, user_state: Optional[Dict]) -> Dict:
+    """sops records that vouch for a generated secret a template reads from disk: this
+    run's, plus the other run's (root's live under `root` in the user's state)."""
+    if system:
+        other = user_state or {}
+    else:
+        other = state.get("root") if isinstance(state.get("root"), dict) else {}
+    return {**_installed(other, "sops"), **_installed(state, "sops")}
+
+
+def is_system_path(path: str) -> bool:
+    """A secret or template path the invoking user cannot write (the `files` rule):
+    root writes it under `sudo tools deploy`, the user run leaves it alone."""
+    from tools.user.files import is_system_entry
+
+    return is_system_entry({"target": path})
+
+
+def _split(phase: Optional[str], inside, system: bool = False) -> dict:
     """plan() arguments: EARLY runs before gitRepos (paths outside every
-    destination), LATE after it (paths inside, plus errors and removals)."""
+    destination), LATE after it (paths inside, plus errors and removals).
+
+    Only paths of one kind are selected: system ones as root (``system``), the rest
+    as the user. Removals are still judged against every declared path, so neither
+    run removes what the other deploys."""
+    kinds: Dict[str, bool] = {}
+
+    def kind(p: str) -> bool:
+        if p not in kinds:
+            kinds[p] = is_system_path(p) == system
+        return kinds[p]
+
+    # Root replaces a file another uid owns, as system `files` does.
+    extra = {"replace_foreign": True} if system else {}
+    # The other run's templates are neither rendered nor judged here.
+    extra["ignore"] = lambda p: not kind(p)
     if phase is None:
-        return {}
+        return {"select": kind, "tail": True, **extra}
     if phase == EARLY:
-        return {"select": lambda p: p not in inside, "tail": False}
-    return {"select": lambda p: p in inside, "tail": True}
+        return {"select": lambda p: p not in inside and kind(p), "tail": False, **extra}
+    return {"select": lambda p: p in inside and kind(p), "tail": True, **extra}
 
 
 def _merge(report: RunReport, section: str, names: List[str], phase) -> None:
@@ -470,7 +533,11 @@ def deploy_sops(
     *,
     phase: Optional[str] = None,
     inside=frozenset(),
+    system: bool = False,
+    restarts_state: Optional[Dict] = None,
 ):
+    """``system``: root's run of the system paths (see `deploy_system`); restartUnits
+    owed go to ``restarts_state`` (default ``state``)."""
     parsed = sops.parse_sops(raw)
     installed = _installed(state, "sops")
     p = sops.plan(
@@ -478,16 +545,18 @@ def deploy_sops(
         installed,
         decryptor or sops.Decryptor(parsed.settings),
         conflicts=conflicts,
-        **_split(phase, inside),
+        **_split(phase, inside, system),
     )
-    res = sops.apply(p, parsed.settings, installed, _private_dirs(state))
+    if not system and phase != EARLY:
+        _note_system("sops", [s.path for s in parsed.secrets])
+    res = sops.apply(p, parsed.settings, installed, _private_dirs(state, system))
     state.setdefault("sops", {})["installed"] = installed
     _merge(report, "sops", [s.name for s in res.changed], phase)
     failed = tuple(res.failed)
     report.failed_secrets = report.failed_secrets + failed if phase == LATE else failed
     notify = [(n, f"sops/{s.name}") for s in res.rewritten for n in s.notify]
     report.notify += notify
-    add_pending_restarts(state, notify)
+    add_pending_restarts(state if restarts_state is None else restarts_state, notify)
     return res.success
 
 
@@ -501,6 +570,8 @@ def deploy_templates(
     *,
     phase: Optional[str] = None,
     inside=frozenset(),
+    system: bool = False,
+    restarts_state: Optional[Dict] = None,
 ) -> bool:
     parsed_sops = sops.parse_sops(sops_raw)
     tmpls, errors = templates.parse_templates(raw, *parsed_sops.secrets_dir())
@@ -509,7 +580,8 @@ def deploy_templates(
         parsed_sops,
         decryptor=decryptor or sops.Decryptor(parsed_sops.settings),
         failed=report.failed_secrets,
-        installed=_installed(state, "sops"),
+        installed=_lookup_records(state, system, restarts_state),
+        awaits_root=None if system else is_system_path,
     )
     p = templates.plan(
         tmpls,
@@ -518,15 +590,19 @@ def deploy_templates(
         lookup,
         conflicts=conflicts,
         pending_errors=(sops.SecretUnavailable,),
-        **_split(phase, inside),
+        **_split(phase, inside, system),
     )
-    res = templates.apply(p, installed, parsed_sops.secrets_dir()[0], _private_dirs(state))
+    if not system and phase != EARLY:
+        _note_system("templates", [t.target for t in tmpls if not t.skip])
+    res = templates.apply(p, installed, parsed_sops.secrets_dir()[0], _private_dirs(state, system))
     state.setdefault("templates", {})["installed"] = installed
     _merge(report, "templates", [t.name for t in res.changed], phase)
+    report.awaiting_root += res.awaiting_root
+    _record_awaiting(state, {ch.template.name for ch in p.changes}, res.awaiting_root)
     notify = [(n, f"templates/{t.name}") for t in res.rewritten for n in t.notify]
     report.notify += notify
     # In state at once, so a later failure or an interrupt still restarts them next run.
-    add_pending_restarts(state, notify)
+    add_pending_restarts(state if restarts_state is None else restarts_state, notify)
     # In state at once, so a later phase failing or an interrupt still retries them.
     util.add_pending_hooks(
         state, "templates", {t.on_change: [t.target] for t in res.changed if t.on_change}
@@ -534,21 +610,38 @@ def deploy_templates(
     return res.success
 
 
-def template_hooks(raw, skipped: bool = False) -> set:
+def template_hooks(raw, skipped: bool = False, system: Optional[bool] = None, sops_raw=None) -> set:
     """Every onChange in the raw templates config, parseable or not.
 
     Templates with ``skip: true`` or a path on an unmounted volume count only with
-    ``skipped`` (and then only they do).
+    ``skipped`` (and then only they do). With ``system``, only one run's templates count:
+    root's (system paths) or the user's, so neither retries the other's commands; a
+    template without ``path`` is judged by its default in ``sops_raw``'s secretsDir.
     """
     if not isinstance(raw, Mapping):
         return set()
+    secrets_dir = sops.parse_sops(sops_raw).secrets_dir()[0] if system is not None else None
     return {
         s["onChange"]
-        for s in raw.values()
+        for name, s in raw.items()
         if isinstance(s, Mapping)
         and isinstance(s.get("onChange"), str)
         and _template_skipped(s) == skipped
+        and (system is None or _template_owned(name, s, system, secrets_dir))
     }
+
+
+def _template_owned(name, spec: Mapping, system: bool, secrets_dir: Optional[str]) -> bool:
+    """Whether root's run (``system``) or the user's owns this template. A path on an
+    unmounted volume can't be classified: both keep it, so its pending hook stays held."""
+    path = spec.get("path")
+    if path is None and secrets_dir and isinstance(name, str):
+        path = os.path.join(secrets_dir, "rendered", name)
+    if not isinstance(path, str) or not path:
+        return not system
+    if fsutil.unmounted_volume(path):
+        return True
+    return is_system_path(path) == system
 
 
 def _template_skipped(spec: Mapping) -> bool:
@@ -558,11 +651,21 @@ def _template_skipped(spec: Mapping) -> bool:
     return isinstance(path, str) and bool(path and fsutil.unmounted_volume(path))
 
 
-def run_template_hooks(raw, state: Dict) -> bool:
-    """Templates' onChange commands, once after every phase has written."""
-    return util.settle_hooks(
-        state, "templates", {}, template_hooks(raw), template_hooks(raw, skipped=True)
+def run_template_hooks(raw, state: Dict, system: bool = False, sops_raw=None) -> bool:
+    """Templates' onChange commands, once after every phase has written: the user's, or
+    root's (``system``, against root's records)."""
+    return settle_template_hooks(state, *_own_template_hooks(raw, system, sops_raw))
+
+
+def _own_template_hooks(raw, system: bool, sops_raw=None) -> Tuple[set, set]:
+    return (
+        template_hooks(raw, system=system, sops_raw=sops_raw),
+        template_hooks(raw, skipped=True, system=system, sops_raw=sops_raw),
     )
+
+
+def settle_template_hooks(state: Dict, declared: set, held: set) -> bool:
+    return util.settle_hooks(state, "templates", {}, declared, held)
 
 
 def plan_sops(
@@ -573,6 +676,7 @@ def plan_sops(
     *,
     phase: Optional[str] = None,
     inside=frozenset(),
+    system: bool = False,
 ) -> sops.Plan:
     parsed = sops.parse_sops(raw)
     return sops.plan(
@@ -580,7 +684,7 @@ def plan_sops(
         _installed(state, "sops"),
         decryptor or sops.Decryptor(parsed.settings),
         conflicts=conflicts,
-        **_split(phase, inside),
+        **_split(phase, inside, system),
     )
 
 
@@ -608,15 +712,19 @@ def diff_templates(
     *,
     phase: Optional[str] = None,
     inside=frozenset(),
+    system: bool = False,
+    user_state: Optional[Dict] = None,
 ) -> List[str]:
-    """``failed``: the sops plan's failed secrets when sops runs too, as in deploy."""
+    """``failed``: the sops plan's failed secrets when sops runs too, as in deploy.
+    ``user_state``: the user's whole state, for root's run (``system``)."""
     parsed_sops = sops.parse_sops(sops_raw)
     tmpls, errors = templates.parse_templates(raw, *parsed_sops.secrets_dir())
     lookup = sops.make_lookup(
         parsed_sops,
         decryptor=decryptor or sops.Decryptor(parsed_sops.settings),
         failed=failed,
-        installed=_installed(state, "sops"),
+        installed=_lookup_records(state, system, user_state),
+        awaits_root=None if system else is_system_path,
     )
     p = templates.plan(
         tmpls,
@@ -625,11 +733,11 @@ def diff_templates(
         lookup,
         conflicts=conflicts,
         pending_errors=(sops.SecretUnavailable,),
-        **_split(phase, inside),
+        **_split(phase, inside, system),
     )
     rows = templates.describe(p)
     if phase != EARLY:
-        declared = template_hooks(raw)
+        declared = template_hooks(raw, system=system, sops_raw=sops_raw)
         listed = {
             ch.template.on_change for ch in p.changes if ch.action in ("create", "update", "chmod")
         }
@@ -641,6 +749,232 @@ def diff_templates(
     return rows
 
 
+SYSTEM_HINT = "run sudo tools deploy --scope sops --scope templates"
+
+
+def _note_system(section: str, paths) -> None:
+    """As the user without sudo: one note for missing system paths left to root."""
+    from tools import privilege
+
+    if privilege.UNDER_SUDO:
+        return
+    missing = []
+    for path in paths:
+        if not is_system_path(path):
+            continue
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            missing.append(path)
+        except OSError:
+            pass  # root-only directory: the user cannot tell
+    if missing:
+        log(
+            f"{section}: {len(missing)} system path(s) missing ({', '.join(missing)}); "
+            f"{SYSTEM_HINT}",
+            Color.YELLOW,
+        )
+
+
+def _system_declared(sops_raw, templates_raw) -> List[str]:
+    parsed = sops.parse_sops(sops_raw)
+    tmpls, _errors = templates.parse_templates(templates_raw, *parsed.secrets_dir())
+    return [s.path for s in parsed.secrets] + [t.target for t in tmpls]
+
+
+def has_system_work(sops_raw, templates_raw, state: Dict) -> bool:
+    """Root's sops/templates run: a declared path is a system path, or root tracks one."""
+    if _installed(state, "sops") or _installed(state, "templates"):
+        return True
+    return any(is_system_path(p) for p in _system_declared(sops_raw, templates_raw))
+
+
+def root_conflicts(config: Mapping, config_dir: str, state: Dict) -> Ownership:
+    """Paths root's `files`, `sops` and `templates` refuse: claimed twice (system `files`
+    entries, every secret and template, root's records), unsafe for root
+    (`root_target_error`)."""
+    sops_raw, templates_raw = config.get("sops"), config.get("templates")
+    own = ownership_conflicts(
+        files_entries=config.get("files"),
+        sops_raw=sops_raw,
+        templates_raw=templates_raw,
+        state=state,
+        config_dir=config_dir,
+        system=True,
+    )
+    own.root = True
+    return own
+
+
+def _root_defaults(sops_raw, templates_raw):
+    """Copies of both sections where system secrets and templates without ``owner`` or
+    ``group`` get root (0), so root reconciles ownership as sops-nix's root:root default."""
+
+    def fill(raw, key, names):
+        if not isinstance(raw, Mapping):
+            return raw
+        entries = raw if key is None else raw.get(key)
+        if not isinstance(entries, Mapping):
+            return raw
+        entries = dict(entries)
+        for name in names:
+            spec = entries.get(name)
+            spec = {} if spec is None else spec
+            if isinstance(spec, Mapping):
+                entries[name] = {"owner": 0, "group": 0, **spec}
+                for k in ("owner", "group"):
+                    if entries[name][k] is None:
+                        entries[name][k] = 0
+        return entries if key is None else {**raw, key: entries}
+
+    parsed = sops.parse_sops(sops_raw)
+    tmpls, _errors = templates.parse_templates(templates_raw, *parsed.secrets_dir())
+    sops_raw = fill(sops_raw, "secrets", [s.name for s in parsed.secrets if is_system_path(s.path)])
+    templates_raw = fill(templates_raw, None, [t.name for t in tmpls if is_system_path(t.target)])
+    return sops_raw, templates_raw
+
+
+def _root_decryptor(sops_raw) -> sops.Decryptor:
+    """The decryptor root uses. A configured ``binary`` must be root-only, or every
+    secret root would decrypt fails (others still deploy). As root, HOME is root's, so
+    sops (and gpg) never write in the user's home; keys come from ``age.keyFile`` and
+    ``age.sshKeyPaths``."""
+    import pwd
+
+    from tools import privilege
+
+    settings = sops.parse_sops(sops_raw).settings
+    refused = None
+    if settings.binary and not privilege.root_only(settings.binary):
+        refused = (
+            f"sops.binary {settings.binary} is not root-only (root-owned, not "
+            f"group/world-writable); root will not run it"
+        )
+    env = dict(os.environ)
+    if os.geteuid() == 0:
+        env["HOME"] = pwd.getpwuid(0).pw_dir
+    return sops.Decryptor(settings, env=env, refused=refused)
+
+
+def move_root_records(config: Mapping, config_dir: str, state: Dict) -> List[str]:
+    """`move_between_sections` on root's records (system `files`, sops, templates), only
+    while sops or templates have system work; leaves no empty stores behind."""
+    if not has_system_work(config.get("sops"), config.get("templates"), state):
+        return []
+    before = set(state)
+    moves = move_between_sections(
+        state,
+        files_entries=config.get("files"),
+        sops_raw=config.get("sops"),
+        templates_raw=config.get("templates"),
+        config_dir=config_dir,
+        system=True,
+    )
+    for key in set(state) - before:
+        value = state[key]
+        if isinstance(value, dict) and not any(value.values()):
+            del state[key]
+    return moves
+
+
+def deploy_system(
+    config: Mapping,
+    config_dir: str,
+    state: Dict,
+    active,
+    restarts_state: Optional[Dict] = None,
+    conflicts: Optional[Ownership] = None,
+    mark: bool = True,
+    defer: Optional[list] = None,
+) -> bool:
+    """As root: write the system secrets and templates with their owner, group and mode,
+    and remove those dropped, against root's records ``state``. Decrypts with the same
+    `sops.age` keys as the user run. restartUnits owed are recorded in
+    ``restarts_state`` (the user's state, where the restart sections read them).
+    ``mark``: a full run (no --only) that may write a system secretsDir's marker.
+    System templates' onChange hooks run after the templates are written, or with
+    ``defer``, a callable that runs them (returning success) is appended there."""
+    conflicts = root_conflicts(config, config_dir, state) if conflicts is None else conflicts
+    # Classified before writing, as root's `files` does.
+    hooks = _own_template_hooks(config.get("templates"), True, config.get("sops"))
+    sops_raw, templates_raw = _root_defaults(config.get("sops"), config.get("templates"))
+    decryptor = _root_decryptor(sops_raw)
+    report = RunReport()
+    ok = True
+    if "sops" in active:
+        ok &= deploy_sops(
+            sops_raw,
+            state,
+            report,
+            decryptor,
+            conflicts,
+            system=True,
+            restarts_state=restarts_state,
+        )
+    if "templates" in active:
+        ok &= deploy_templates(
+            templates_raw,
+            sops_raw,
+            state,
+            report,
+            conflicts,
+            decryptor,
+            system=True,
+            restarts_state=restarts_state,
+        )
+    if (
+        ok
+        and mark
+        and "sops" in active
+        and ("templates" in active or not templates_raw)
+        and (restarts_state is None or rendered_in_state(sops_raw, templates_raw, restarts_state))
+    ):
+        ok &= mark_rendered(sops_raw, system=True)
+    for line in format_notify(report):
+        log(line, Color.YELLOW)
+    if "templates" in active:
+        settle = lambda: settle_template_hooks(state, *hooks)  # noqa: E731
+        if defer is None:
+            ok &= settle()
+        else:
+            defer.append(settle)
+    return ok
+
+
+def diff_system(
+    config: Mapping,
+    config_dir: str,
+    state: Dict,
+    active,
+    conflicts: Optional[Ownership] = None,
+    user_state: Optional[Dict] = None,
+) -> List[Tuple[str, List[str]]]:
+    """As root: `deploy_system`'s diff rows per section (``user_state``: the user's whole
+    state)."""
+    conflicts = root_conflicts(config, config_dir, state) if conflicts is None else conflicts
+    sops_raw, templates_raw = _root_defaults(config.get("sops"), config.get("templates"))
+    decryptor = _root_decryptor(sops_raw)
+    sections: List[Tuple[str, List[str]]] = []
+    failed: Tuple[str, ...] = ()
+    if "sops" in active:
+        p = plan_sops(sops_raw, state, decryptor, conflicts, system=True)
+        failed = failed_secrets(p)
+        sections.append(("sops", sops.describe(p)))
+    if "templates" in active:
+        rows = diff_templates(
+            templates_raw,
+            sops_raw,
+            state,
+            decryptor,
+            conflicts,
+            failed,
+            system=True,
+            user_state=user_state,
+        )
+        sections.append(("templates", rows))
+    return [(name, rows) for name, rows in sections if rows]
+
+
 def files_targets(entries, config_dir: str) -> List[str]:
     """Targets the current `files:` config declares (valid entries only)."""
     from tools.user.files import _resolve_entries
@@ -650,29 +984,114 @@ def files_targets(entries, config_dir: str) -> List[str]:
 
 
 def rendered_in_state(sops_raw, templates_raw, state: Dict) -> bool:
-    """Every configured secret and template is recorded as written and still exists."""
+    """Every configured secret and template is recorded as written and still exists;
+    system paths are judged by root's records (under `root` in the user's state), as
+    the user may not be able to see them."""
     parsed = sops.parse_sops(sops_raw)
     tmpls, errors = templates.parse_templates(templates_raw or {}, *parsed.secrets_dir())
     if parsed.errors or errors:
         return False
+    root = state.get("root") if isinstance(state.get("root"), dict) else {}
     for section, paths in (
         ("sops", [s.path for s in parsed.secrets]),
-        ("templates", [t.target for t in tmpls]),
+        ("templates", [t.target for t in tmpls if not t.skip]),
     ):
-        installed = _installed(state, section)
-        if not all(p in installed and os.path.exists(p) for p in paths):
-            return False
+        for p in paths:
+            if is_system_path(p):
+                if p not in _installed(root, section):
+                    return False
+            elif not (p in _installed(state, section) and os.path.exists(p)):
+                return False
     return True
 
 
-def mark_rendered(sops_raw) -> bool:
+def system_rendered(sops_raw, templates_raw, state: Dict) -> bool:
+    """Root's records (in the user's ``state``) hold every declared system path."""
+    parsed = sops.parse_sops(sops_raw)
+    tmpls, _errors = templates.parse_templates(templates_raw or {}, *parsed.secrets_dir())
+    root = state.get("root") if isinstance(state.get("root"), dict) else {}
+    return all(
+        p in _installed(root, section)
+        for section, paths in (
+            ("sops", [s.path for s in parsed.secrets]),
+            ("templates", [t.target for t in tmpls if not t.skip]),
+        )
+        for p in paths
+        if is_system_path(p)
+    )
+
+
+AWAITING_KEY = "awaitingRoot"
+
+
+def _record_awaiting(state: Dict, planned: Set[str], awaiting: List[str]) -> None:
+    """Templates this run left to root's phase, kept in the user's state for
+    `late_user_pass`; templates this run did not plan keep their entry."""
+    store = state.setdefault("templates", {})
+    old = store.get(AWAITING_KEY)
+    names = {n for n in old if isinstance(n, str)} if isinstance(old, list) else set()
+    names = (names - planned) | set(awaiting)
+    if names:
+        store[AWAITING_KEY] = sorted(names)
+    else:
+        store.pop(AWAITING_KEY, None)
+
+
+def late_user_pass(config: Mapping, state: Dict) -> Tuple[str, ...]:
+    """As root, after root's phase: the sections the user must run again, because the
+    user pass before it could not finish without root's system secrets: a user template
+    reads one (`SecretAwaitsRoot`), or the marker in a user-owned secretsDir waits for
+    them. ``state`` is the user's whole state."""
+    sops_raw, templates_raw = config.get("sops"), config.get("templates")
+    parsed = sops.parse_sops(sops_raw)
+    tmpls, errors = templates.parse_templates(templates_raw or {}, *parsed.secrets_dir())
+    if parsed.errors or errors:
+        return ()
+    system = [s for s in parsed.secrets if is_system_path(s.path)]
+    awaiting = (state.get("templates") or {}).get(AWAITING_KEY)
+    if isinstance(awaiting, list) and {t.name for t in tmpls if not t.skip} & set(awaiting):
+        return ("sops", "templates")
+    if not (system or any(is_system_path(t.target) for t in tmpls if not t.skip)):
+        return ()
+    secrets_dir = sops.secrets_dir_kwargs(sops_raw)["secrets_dir"]
+    if not secrets_dir:
+        return ()
+    marker = os.path.join(secrets_dir, sops.RENDERED_MARKER)
+    if is_system_path(marker) or os.path.exists(marker):
+        return ()
+    return ("sops", "templates")
+
+
+def mark_after_late_pass(config: Mapping, state: Dict) -> bool:
+    """As root, after the user's late pass: mark a system secretsDir that root's phase
+    could not mark while user templates still waited on it (``state``: the user's)."""
+    sops_raw, templates_raw = config.get("sops"), config.get("templates")
+    if not rendered_in_state(sops_raw, templates_raw, state):
+        return True
+    return mark_rendered(sops_raw, system=True)
+
+
+def mark_rendered(sops_raw, system: bool = False) -> bool:
     """Create sops.RENDERED_MARKER in secretsDir (when a secret lives there) after sops and
     templates rendered completely; launchd's waitForSecrets waits on it. The marker
-    persists across reboots like the secrets, so it gates only the first render."""
+    persists across reboots like the secrets, so it gates only the first render.
+    A secretsDir the user cannot write is marked by root (``system``) only."""
     secrets_dir = sops.secrets_dir_kwargs(sops_raw)["secrets_dir"]
     if not secrets_dir:
         return True
     marker = os.path.join(secrets_dir, sops.RENDERED_MARKER)
+    if is_system_path(marker) != system:
+        return True
+    if system:
+        from tools.user.files import root_target_error
+
+        unsafe = root_target_error(marker)
+        if unsafe:
+            log(
+                f"sops: not marking secrets rendered: {marker} is unsafe for root ({unsafe})",
+                Color.RED,
+            )
+            return False
     if not os.path.isdir(secrets_dir):
         log(f"sops: not marking secrets rendered: {secrets_dir} is missing", Color.RED)
         return False

@@ -643,7 +643,8 @@ def show_diff(
 
     view = selection.view(only or {}, config, config_dir)
     if root:
-        state = root_records(migrate_state_schema(load_json(state_file_path(config))))
+        user_state = migrate_state_schema(load_json(state_file_path(config)))
+        state = root_records(user_state)
         if view and not _hide(view, state):
             return False
         return _print_sections(
@@ -654,6 +655,8 @@ def show_diff(
                 state,
                 full_state=view.merged(state) if view else None,
                 update=update,
+                user_state=user_state,
+                full_config=config,
             )
         )
 
@@ -1004,6 +1007,8 @@ def _root_sections(
     state: dict,
     full_state: dict | None = None,
     update: bool = False,
+    user_state: dict | None = None,
+    full_config: dict | None = None,
 ) -> list:
     """Under sudo: system files, launchd daemons, system-scope defaults and settingsctl host
     settings; nothing in user space."""
@@ -1013,6 +1018,31 @@ def _root_sections(
     # Restarts system files owe, kept in root's records.
     daemons = secrets_flow.pending_restarts(state, secrets_flow.LAUNCHD_UNIT)
     units = secrets_flow.pending_restarts(state, secrets_flow.SYSTEMD_UNIT)
+    # In memory only, as deploy moves root's records (not under --only).
+    narrowed = full_config is not None and full_config is not config
+    if not narrowed and not set(null_section_errors(config)) & secrets_flow.MOVE_SECTIONS:
+        moves = secrets_flow.move_root_records(config, config_dir, state)
+        if moves:
+            sections.append(("move", [f"~ move {m}" for m in moves]))
+    owners = secrets_flow.root_conflicts(
+        full_config if full_config is not None else config,
+        config_dir,
+        full_state if full_state is not None else state,
+    )
+    system: dict = {}
+
+    def secrets(name: str) -> list:
+        # One plan for sops and templates, as deploy runs them together.
+        if not system:
+            system.update(
+                secrets_flow.diff_system(config, config_dir, state, active, owners, user_state)
+            )
+            system.setdefault("", [])
+        return system.get(name) or []
+
+    def secrets_has_work() -> bool:
+        return secrets_flow.has_system_work(config.get("sops"), config.get("templates"), state)
+
     restarts: List[str] = []
     # (has work, diff) per section; privilege.ROOT_SECTIONS holds the order.
     steps = {
@@ -1028,12 +1058,16 @@ def _root_sections(
         ),
         "files": (
             lambda: files_has_system_work(config.get("files"), state),
-            lambda: _diff_files(config.get("files") or [], config_dir, state, system=True),
+            lambda: _diff_files(
+                config.get("files") or [], config_dir, state, owners.for_files(), system=True
+            ),
         ),
         "users": (
             lambda: users_has_work(config.get("users"), state),
             lambda: diff_users(config.get("users"), state),
         ),
+        "sops": (secrets_has_work, lambda: secrets("sops")),
+        "templates": (secrets_has_work, lambda: secrets("templates")),
         "settingsctl": (
             lambda: settingsctl_has_root_work(config.get("settingsctl"), state),
             lambda: diff_settingsctl(config.get("settingsctl"), config.get("paths"), state=state),

@@ -396,6 +396,31 @@ def _sudo_deploy(
                 failed = True
                 if "mgmt" in late:
                     log("System sections failed; not running mgmt", Color.RED)
+        again: tuple = ()
+        if rest and not failed and {"sops", "templates"} & set(rest):
+            # What the first user pass left to root's system secrets.
+            again = _late_secrets(config_paths, user or scope)
+        if again:
+            # In a pass of its own, marked, before services and mgmt: their
+            # waitForSecrets waits on what it renders.
+            if _user_phase(inv, config_paths, again, update, only, restarts, daemons) != 0:
+                failed = True
+            elif not only and not _mark_after_late_pass(config_paths):
+                failed = True
+            # Root's systemd phase is over: restart the system units the pass now owes,
+            # by restartUnits or a restartOn path it rendered.
+            if not failed and "systemd" in rest:
+                if not _deploy(
+                    _load_merged_config(config_paths),
+                    _resolve_config_dir(config_paths),
+                    ("systemd",),
+                    update,
+                    True,
+                    restarts,
+                    only,
+                    inv=inv,
+                ):
+                    failed = True
         phase = tuple(s for s in late if s in SERVICE_SECTIONS or not failed)
         if phase and _user_phase(inv, config_paths, phase, update, only, restarts, daemons) != 0:
             failed = True
@@ -405,6 +430,21 @@ def _sudo_deploy(
         run_restarts(list(dict.fromkeys(restarts)))
         if daemons and not _restart_daemons(inv, config_paths, daemons):
             sys.exit(1)
+
+
+def _late_secrets(config_paths: list[str], scope: tuple) -> tuple:
+    """`secrets_flow.late_user_pass`, within ``scope`` (the first user pass's)."""
+    merged = _load_merged_config(config_paths)
+    state = migrate_state_schema(load_json(state_file_path(merged)))
+    return tuple(
+        s for s in secrets_flow.late_user_pass(merged, state) if s in (scope or ALL_SECTIONS)
+    )
+
+
+def _mark_after_late_pass(config_paths: list[str]) -> bool:
+    merged = _load_merged_config(config_paths)
+    state = migrate_state_schema(load_json(state_file_path(merged)))
+    return secrets_flow.mark_after_late_pass(merged, state)
 
 
 def _migrate_state(config_paths: list[str]) -> int:
@@ -598,6 +638,7 @@ def _deploy_locked(
                     full_state=view.merged(state) if view else None,
                     update=update,
                     pacman_phase=pacman_phase,
+                    full_config=config,
                 )
             else:
                 success = _run_sections(
@@ -678,6 +719,7 @@ def _run_root_sections(
     full_state: dict | None = None,
     update: bool = False,
     pacman_phase: str | None = None,
+    full_config: dict | None = None,
 ) -> bool:
     """Under sudo: system files, launchd daemons, system-scope defaults and settingsctl host
     settings; nothing in user space. ``owed`` is the user's state: daemons it owes a
@@ -704,6 +746,38 @@ def _run_root_sections(
     def settle(done: set, prefix: str) -> None:
         for records in owers:
             secrets_flow.settle_restarts(records, done, prefix)
+
+    def registry():
+        # Judged on the whole config and state, as the user run does under --only.
+        return secrets_flow.root_conflicts(
+            full_config if full_config is not None else config,
+            config_dir,
+            full_state if full_state is not None else state,
+        )
+
+    # As in the user run: a narrowed (--only) run leaves moves to a full one.
+    narrowed = full_config is not None and full_config is not config
+    if not narrowed and not set(null_section_errors(config)) & secrets_flow.MOVE_SECTIONS:
+        moves = secrets_flow.move_root_records(config, config_dir, state)
+        for move in moves:
+            log(f"Moved: {move}", Color.GREEN)
+        if moves:
+            persist()
+    owners = registry()
+    secrets_done: list = []
+
+    def secrets() -> bool:
+        # sops and templates run together, once, whichever of them is in scope.
+        if secrets_done:
+            return True
+        secrets_done.append(True)
+        # Taken again: `files` may have just dropped a path that moved to sops or templates.
+        return secrets_flow.deploy_system(
+            config, config_dir, state, active, owed, registry(), mark=not narrowed, defer=hooks
+        )
+
+    def secrets_has_work() -> bool:
+        return secrets_flow.has_system_work(config.get("sops"), config.get("templates"), state)
 
     def launchd() -> bool:
         # A daemon created, updated or retried here starts fresh: no second restart later.
@@ -746,13 +820,20 @@ def _run_root_sections(
         "files": (
             lambda: files_has_system_work(config.get("files"), state),
             lambda: install_files(
-                config.get("files") or [], config_dir, state, system=True, defer=hooks
+                config.get("files") or [],
+                config_dir,
+                state,
+                owners.for_files(),
+                system=True,
+                defer=hooks,
             ),
         ),
         "users": (
             lambda: users_has_work(config.get("users"), state),
             lambda: install_users(config.get("users"), state),
         ),
+        "sops": (secrets_has_work, secrets),
+        "templates": (secrets_has_work, secrets),
         "settingsctl": (
             lambda: settingsctl_has_root_work(config.get("settingsctl"), state),
             lambda: install_settingsctl(
@@ -782,7 +863,7 @@ def _run_root_sections(
 
 
 def _run_deferred(hooks: list) -> bool:
-    """Run (and drain) the root files' onChange runs `install_files` deferred."""
+    """Run (and drain) the onChange runs root's `files` and `templates` deferred."""
     ok = True
     while hooks:
         ok &= hooks.pop(0)()
@@ -913,16 +994,27 @@ def _run_sections(
     full_run = (
         not view and "sops" in active and ("templates" in active or not config.get("templates"))
     )
-    if rendered and (
-        full_run
-        or (
-            "launchd" in active
-            and secrets_flow.rendered_in_state(full.get("sops"), full.get("templates"), state)
+    # System secrets count once root's records hold them (`sudo tools deploy`), and
+    # templates that read them once rendered (the user pass after root's phase).
+    if (
+        rendered
+        and not report.awaiting_root
+        and (
+            (
+                full_run
+                and secrets_flow.system_rendered(full.get("sops"), full.get("templates"), state)
+            )
+            or (
+                "launchd" in active
+                and secrets_flow.rendered_in_state(full.get("sops"), full.get("templates"), state)
+            )
         )
     ):
         success &= secrets_flow.mark_rendered(full.get("sops"))
     if run_templates:
-        success &= secrets_flow.run_template_hooks(config.get("templates"), state)
+        success &= secrets_flow.run_template_hooks(
+            config.get("templates"), state, sops_raw=config.get("sops")
+        )
     for line in secrets_flow.format_notify(report):
         log(line, Color.YELLOW)
 
