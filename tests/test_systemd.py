@@ -1428,7 +1428,9 @@ class SystemScopeTest(Base):
         self.fake.fail.add(("start", "v.service"))
         raw["system"]["v.socket"]["unit"]["Socket"]["ListenStream"] = "2"
         self.assertFalse(self.deploy(raw))
-        self.assertEqual(self.state["systemd"]["units"]["v.socket"]["restartService"], "v.service")
+        self.assertEqual(
+            self.state["systemd"]["units"]["v.socket"]["restartService"], ["v.service"]
+        )
         self.fake.fail.clear()
         self.fake.calls.clear()
         return raw
@@ -1465,7 +1467,9 @@ class SystemScopeTest(Base):
         self.failed_group()
         self.fake.fail.add(("start", "v.service"))
         self.assertFalse(self.deploy({"system": {}}))
-        self.assertEqual(self.state["systemd"]["units"]["v.socket"]["restartService"], "v.service")
+        self.assertEqual(
+            self.state["systemd"]["units"]["v.socket"]["restartService"], ["v.service"]
+        )
         self.fake.fail.clear()
         self.fake.calls.clear()
         self.assertTrue(self.deploy({"system": {}}))
@@ -1660,7 +1664,7 @@ class SystemScopeTest(Base):
             [["daemon-reload"], ["stop", "a.service"], ["try-restart", "foo.socket"]],
         )
 
-    def old_service_change(self, config_old=None):
+    def old_service_change(self, config_old=None, enabled=False):
         """foo.socket moves from a.service to b.service (idle) while a.service runs."""
         raw = self.socket_pair()
         raw["system"]["foo.socket"]["unit"]["Socket"]["Service"] = "a.service"
@@ -1669,11 +1673,117 @@ class SystemScopeTest(Base):
         self.fake.socket_service = {"foo.socket": "a.service"}
         self.assertTrue(self.deploy(raw))
         self.fake.active |= {"foo.socket", "a.service"}
-        self.fake.enabled.add("a.service")
+        if enabled:
+            self.fake.enabled.add("a.service")
         self.fake.reload_socket_service = {"foo.socket": "b.service"}
         self.fake.calls.clear()
         raw["system"]["foo.socket"]["unit"]["Socket"]["Service"] = "b.service"
         return raw
+
+    def test_old_service_enabled_on_its_own_is_started_again(self):
+        raw = self.old_service_change(enabled=True)
+        self.assertIn(
+            "  - stop system/a.service (foo.socket no longer starts it; started again,"
+            " it is enabled)",
+            self.diff(raw),
+        )
+        self.fake.calls.clear()
+        self.assertTrue(self.deploy(raw))
+        self.assertEqual(
+            self.fake.changing(),
+            [["daemon-reload"], ["stop", "a.service"], ["try-restart", "foo.socket"],
+             ["start", "a.service"]],
+        )  # fmt: skip
+        self.assertIn("a.service", self.fake.active)
+        self.fake.calls.clear()
+        self.assertTrue(self.deploy(raw))
+        self.assertEqual(self.fake.changing(), [])
+
+    def test_old_service_enabled_on_its_own_is_retried_when_its_start_fails(self):
+        raw = self.old_service_change(enabled=True)
+        self.fake.fail.add(("start", "a.service"))
+        self.assertFalse(self.deploy(raw))
+        self.assertNotIn("a.service", self.fake.active)
+        self.fake.fail.clear()
+        self.fake.calls.clear()
+        self.assertTrue(self.deploy(raw))
+        self.assertEqual(self.fake.changing(), [["start", "a.service"]])
+        self.assertIn("a.service", self.fake.active)
+        self.fake.calls.clear()
+        self.assertTrue(self.deploy(raw))
+        self.assertEqual(self.fake.changing(), [])
+
+    def test_old_and_new_service_are_both_retried_when_their_starts_fail(self):
+        raw = self.old_service_change(enabled=True)
+        self.fake.active.add("b.service")
+        self.fake.fail |= {("start", "a.service"), ("start", "b.service")}
+        self.assertFalse(self.deploy(raw))
+        rec = self.state["systemd"]["units"]["foo.socket"]
+        self.assertEqual((rec["restartService"], rec["restartOld"]), (["b.service"], ["a.service"]))
+        self.fake.fail.clear()
+        self.fake.calls.clear()
+        self.assertTrue(self.deploy(raw))
+        self.assertIn(["start", "a.service"], self.fake.changing())
+        self.assertIn(["start", "b.service"], self.fake.changing())
+        self.assertTrue({"a.service", "b.service", "foo.socket"} <= self.fake.active)
+        rec = self.state["systemd"]["units"]["foo.socket"]
+        self.assertFalse({"restartService", "restartOld"} & set(rec))
+        self.fake.calls.clear()
+        self.assertTrue(self.deploy(raw))
+        self.assertEqual(self.fake.changing(), [])
+
+    def test_old_service_disabled_before_the_retry_stays_stopped(self):
+        raw = self.old_service_change(enabled=True)
+        self.fake.fail.add(("start", "a.service"))
+        self.assertFalse(self.deploy(raw))
+        self.fake.fail.clear()
+        self.fake.enabled.discard("a.service")
+        self.fake.calls.clear()
+        self.assertTrue(self.deploy(raw))
+        self.assertEqual(self.fake.changing(), [])
+        self.assertNotIn("a.service", self.fake.active)
+        self.assertNotIn("restartOld", self.state["systemd"]["units"]["foo.socket"])
+
+    def test_old_services_of_successive_switches_are_all_retried(self):
+        raw = self.old_service_change(enabled=True)
+        self.fake.fail |= {("start", "a.service"), ("start", "b.service")}
+        self.assertFalse(self.deploy(raw))
+        self.fake.vendor.add("c.service")
+        self.fake.active.add("b.service")
+        self.fake.enabled.add("b.service")
+        self.fake.reload_socket_service = {"foo.socket": "c.service"}
+        raw["system"]["foo.socket"]["unit"]["Socket"]["Service"] = "c.service"
+        self.assertFalse(self.deploy(raw))
+        rec = self.state["systemd"]["units"]["foo.socket"]
+        self.assertEqual(rec["restartOld"], ["a.service", "b.service"])
+        self.fake.fail.clear()
+        self.fake.calls.clear()
+        self.assertTrue(self.deploy(raw))
+        self.assertIn(["start", "a.service"], self.fake.changing())
+        self.assertIn(["start", "b.service"], self.fake.changing())
+        self.assertTrue({"a.service", "b.service"} <= self.fake.active)
+        self.assertNotIn("restartOld", self.state["systemd"]["units"]["foo.socket"])
+
+    def test_marker_in_the_old_string_form_is_read(self):
+        raw = self.old_service_change(enabled=True)
+        self.fake.fail.add(("start", "a.service"))
+        self.assertFalse(self.deploy(raw))
+        self.state["systemd"]["units"]["foo.socket"]["restartOld"] = "a.service"
+        self.fake.fail.clear()
+        self.fake.calls.clear()
+        self.assertTrue(self.deploy(raw))
+        self.assertEqual(self.fake.changing(), [["start", "a.service"]])
+        self.assertNotIn("restartOld", self.state["systemd"]["units"]["foo.socket"])
+
+    def test_old_service_static_stays_stopped(self):
+        raw = self.old_service_change()
+        self.fake.static.add("a.service")
+        self.assertTrue(self.deploy(raw))
+        self.assertEqual(
+            self.fake.changing(),
+            [["daemon-reload"], ["stop", "a.service"], ["try-restart", "foo.socket"]],
+        )
+        self.assertNotIn("a.service", self.fake.active)
 
     def test_old_service_config_enables_is_started_again(self):
         unit = {"unit": {**SERVICE["unit"], "Install": {"WantedBy": "multi-user.target"}}}

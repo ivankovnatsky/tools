@@ -63,6 +63,10 @@ PROTECTED = frozenset(
     )
 )  # fmt: skip
 
+# Socket record keys naming a service tools stopped and could not start again: the
+# socket's service (its group is repeated) and the old one after `Service=` changed.
+_MARKS = ("restartService", "restartOld")
+
 _ENTRY_KEYS = {"unit", "dropIn", "enable", "mask", "restartOn", "reload"}
 _SUFFIXES = ("service", "socket", "device", "mount", "automount", "swap", "target", "path")
 _SUFFIXES += ("timer", "slice")
@@ -511,9 +515,9 @@ class Plan:
     group_enable: set = field(default_factory=set)  # stopped sockets enabled inside a group
     link_only: set = field(default_factory=set)  # enabled without --now: start waits for reboot
     unpaired: Dict[str, str] = field(default_factory=dict)  # socket -> old service to stop
-    restart_old: set = field(default_factory=set)  # old services config enables: start again
-    marked: Dict[str, str] = field(default_factory=dict)  # socket -> its restartService started
-    unmark: set = field(default_factory=set)  # sockets whose restartService is settled
+    restart_old: set = field(default_factory=set)  # old services that are enabled: start again
+    marked: List[Tuple[str, str, str]] = field(default_factory=list)  # socket, mark, started
+    unmark: List[Tuple[str, str, str]] = field(default_factory=list)  # socket, mark, settled
     reset: List[str] = field(default_factory=list)  # unit file trashed: reset-failed
     records: Dict[str, Dict] = field(default_factory=dict)  # state after a clean apply
     forget: List[Tuple[str, str]] = field(default_factory=list)  # name, why
@@ -723,7 +727,7 @@ def plan(units: List[Unit], errors: List[str], state: Dict, env: Env,
                 del p.files[before:]
                 p.errors.append(f"systemd: {u.name}: not applied, verify failed: {bad}")
                 continue
-        keep = ("unit", "dropIn", "enabled", "masked", "adopted", "restartService")
+        keep = ("unit", "dropIn", "enabled", "masked", "adopted", *_MARKS)
         new = {k: rec.get(k) for k in keep}
         for c in changes:
             new[c.kind] = _sha(c.data) if c.data is not None else None
@@ -940,22 +944,26 @@ def _socket_service(name: str, p: "Plan", env: Env) -> Tuple[Optional[str], Opti
 
 def _pair_sockets(p: Plan, mine: List[Unit], tracked: Dict[str, Dict], env: Env) -> None:
     """A service restarted alone keeps its socket's old listener: stop the service,
-    restart its running sockets, start the service. A socket's `restartService`: tools
-    stopped that service and could not start it again."""
+    restart its running sockets, start the service. A socket's `restartService` and
+    `restartOld`: tools stopped that service and could not start it again."""
     planned = {n: (v, w) for n, v, w in p.restart}
     busy = set(p.stop) | set(p.disable) | set(p.mask) | set(p.unmask)
     busy |= {n for n, _why in p.blocked}
-    marks: Dict[str, str] = {}
+    enabled = {u.name for u in mine if u.enable}
+    marks: Dict[str, List[str]] = {}
+    olds: Dict[str, List[str]] = {}
     for n, rec in tracked.items():
-        m = rec.get("restartService")
-        if not isinstance(m, str):
-            continue
-        m_now, _why = live(m, env)
-        stopping = m in p.stop or m in p.disable or m in p.mask
-        if not m_now or m_now.load in ("", "not-found") or m_now.running or stopping:
-            p.unmark.add(n)
-        else:
-            marks[n] = m
+        for key, owed in (("restartService", marks), ("restartOld", olds)):
+            for m in _owed(rec, key):
+                m_now, _why = live(m, env)
+                stopping = m in p.stop or m in p.disable or m in p.mask
+                settled = not m_now or m_now.load in ("", "not-found") or m_now.running
+                # An old service is started again only while it is enabled.
+                off = key == "restartOld" and m not in enabled
+                if settled or stopping or (off and m_now.file_state not in _ENABLED):
+                    p.unmark.append((n, key, m))
+                else:
+                    owed.setdefault(n, []).append(m)
     groups: Dict[str, List[str]] = {}
     for name in dict.fromkeys([u.name for u in mine] + list(planned)):
         if not name.endswith(".socket") or _template(name) or name in busy:
@@ -985,10 +993,12 @@ def _pair_sockets(p: Plan, mine: List[Unit], tracked: Dict[str, Dict], env: Env)
             groups.setdefault(svc, []).append(name)
         if old:
             p.unpaired[name] = old
+            if old_now.file_state in _ENABLED:
+                enabled.add(old)
     for svc, names in groups.items():
         serv = planned.get(svc)
         changed = [n for n in names if n in planned]
-        owed = [n for n in names if marks.get(n) == svc]
+        owed = [n for n in names if svc in marks.get(n, ())]
         lives = {n: Live(active="active") if n in planned else live(n, env)[0] for n in names}
         enabling = [n for n in names if n in p.enable and not (lives[n] and lives[n].running)]
         svc_now, _why = live(svc, env)
@@ -1007,17 +1017,44 @@ def _pair_sockets(p: Plan, mine: List[Unit], tracked: Dict[str, Dict], env: Env)
         p.group_enable |= set(enabling)
         p.sockets.append((svc, running, list(dict.fromkeys(why))))
         for n in owed:
-            marks.pop(n)
+            marks[n].remove(svc)
     restarting = {r[0] for r in p.restart} | {n for _s, socks, _w in p.sockets for n in socks}
     restarting |= set(p.enable) - p.link_only
     p.unpaired = {n: m for n, m in p.unpaired.items() if n in restarting}
-    enabled = {u.name for u in mine if u.enable}
     p.restart_old = {m for m in p.unpaired.values() if m in enabled}
-    for n, m in marks.items():
-        # The socket now starts another service, or is not grouped: start the stopped one.
-        if m not in {r[0] for r in p.restart}:
-            p.restart.append((m, "start", [f"{m} stopped by the last deploy"]))
-        p.marked[n] = m
+    for key, owed in (("restartService", marks), ("restartOld", olds)):
+        for n, ms in owed.items():
+            for m in ms:
+                # The socket now starts another service, or is not grouped: start it alone.
+                if m not in {r[0] for r in p.restart}:
+                    p.restart.append((m, "start", [f"{m} stopped by the last deploy"]))
+                p.marked.append((n, key, m))
+
+
+def _owed(rec: Dict, key: str) -> List[str]:
+    """The services a socket record owes a start under `key` (one name or a list)."""
+    value = rec.get(key)
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return list(dict.fromkeys(v for v in value if isinstance(v, str)))
+    return []
+
+
+def _owe(records: Dict[str, Dict], name: str, key: str, svc: str) -> None:
+    rec = records.setdefault(name, {})
+    rec[key] = list(dict.fromkeys(_owed(rec, key) + [svc]))
+
+
+def _settle(records: Dict[str, Dict], name: str, key: str, svc: str) -> None:
+    rec = records.get(name)
+    if rec is None:
+        return
+    left = [m for m in _owed(rec, key) if m != svc]
+    if left:
+        rec[key] = left
+    else:
+        rec.pop(key, None)
 
 
 def _plan_removal(p: Plan, name: str, rec: Dict, env: Env) -> None:
@@ -1231,13 +1268,13 @@ def apply(p: Plan, state: Dict, env: Env) -> bool:
                 log(f"Restarted {name} ({', '.join(why)} changed)", Color.GREEN)
             else:
                 failed.add(name)
-    for n, m in p.marked.items():
+    for n, key, m in p.marked:
         if m in failed:
-            records.setdefault(n, {})["restartService"] = m
+            _owe(records, n, key, m)
         else:
-            records.get(n, {}).pop("restartService", None)
-    for n in p.unmark:
-        records.get(n, {}).pop("restartService", None)
+            _settle(records, n, key, m)
+    for n, key, m in p.unmark:
+        _settle(records, n, key, m)
     for svc, names, why in p.sockets:
         group = {svc, *names}
         if group & failed or not _ok(env, f"stop {svc}", "stop", svc):
@@ -1252,17 +1289,18 @@ def apply(p: Plan, state: Dict, env: Env) -> bool:
         if not _ok(env, f"start {svc}", "start", svc) or bad:
             failed |= group
             for n in names:
-                records.setdefault(n, {})["restartService"] = svc
+                _owe(records, n, "restartService", svc)
             continue
         for n in names:
-            records.get(n, {}).pop("restartService", None)
+            _settle(records, n, "restartService", svc)
         p.units_done |= group
         log(f"Restarted {', '.join(names + [svc])} ({', '.join(why)} changed)", Color.GREEN)
     # Even when the socket step failed: the next plan no longer sees the old service.
-    for _name, old in p.unpaired.items():
+    for name, old in p.unpaired.items():
         if old in p.restart_old and old not in failed:
             if not _ok(env, f"start {old}", "start", old):
                 failed.add(old)
+                _owe(records, name, "restartOld", old)
     for name in p.reset:
         if name not in failed:
             systemctl(env, "reset-failed", name)
@@ -1278,8 +1316,7 @@ def apply(p: Plan, state: Dict, env: Env) -> bool:
             name not in p.records
             and name not in failed
             and not any(
-                records[name].get(k)
-                for k in ("unit", "dropIn", "enabled", "masked", "restartService")
+                records[name].get(k) for k in ("unit", "dropIn", "enabled", "masked", *_MARKS)
             )
         )
         if gone:
@@ -1433,7 +1470,7 @@ def diff_systemd(
     rows += [f"  ~ disable --now {scope}/{n}" for n in p.disable]
     rows += [f"  ~ enable {'' if n in p.link_only else '--now '}{scope}/{n}" for n in p.enable]
     for n, m in p.unpaired.items():
-        again = "; started again, config enables it" if m in p.restart_old else ""
+        again = "; started again, it is enabled" if m in p.restart_old else ""
         rows.append(f"  - stop {scope}/{m} ({n} no longer starts it{again})")
     rows += [f"  ~ reenable {scope}/{n} (unit file changed)" for n in p.reenable]
     for name, verb, why in p.restart:
