@@ -626,20 +626,29 @@ def template_hooks(raw, skipped: bool = False, system: Optional[bool] = None, so
         for name, s in raw.items()
         if isinstance(s, Mapping)
         and isinstance(s.get("onChange"), str)
-        and _template_skipped(s) == skipped
+        and (
+            _template_skipped(s)
+            or (system is not None and _template_path(name, s, secrets_dir) is None)
+        )
+        == skipped
         and (system is None or _template_owned(name, s, system, secrets_dir))
     }
 
 
-def _template_owned(name, spec: Mapping, system: bool, secrets_dir: Optional[str]) -> bool:
-    """Whether root's run (``system``) or the user's owns this template. A path on an
-    unmounted volume can't be classified: both keep it, so its pending hook stays held."""
+def _template_path(name, spec: Mapping, secrets_dir: Optional[str]) -> Optional[str]:
+    """The template's path, its default in ``secrets_dir`` when it has none, or None."""
     path = spec.get("path")
     if path is None and secrets_dir and isinstance(name, str):
         path = os.path.join(secrets_dir, "rendered", name)
-    if not isinstance(path, str) or not path:
-        return not system
-    if fsutil.unmounted_volume(path):
+    return path if isinstance(path, str) and path else None
+
+
+def _template_owned(name, spec: Mapping, system: bool, secrets_dir: Optional[str]) -> bool:
+    """Whether root's run (``system``) or the user's owns this template. One that can't
+    be classified (no usable path, or on an unmounted volume): both keep it, so its
+    pending hook stays held."""
+    path = _template_path(name, spec, secrets_dir)
+    if path is None or fsutil.unmounted_volume(path):
         return True
     return is_system_path(path) == system
 

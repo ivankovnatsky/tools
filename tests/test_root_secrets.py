@@ -245,6 +245,20 @@ class RootSecretsTest(unittest.TestCase):
         self.assertTrue(ok, out)
         self.assertEqual(self.runs(), 1)
 
+    def test_pending_hook_of_an_unclassifiable_template_is_held(self):
+        ran = os.path.join(self.tmp, "ran")
+        command = f"echo x >> {ran}"
+        raw = {"pathless": {"content": "x\n", "onChange": command}}
+        bad_sops = {"secretsDir": "relative"}
+        for system in (True, False):
+            with self.subTest(system=system):
+                state = {"onChange": {"templates": {command: ["x"]}}}
+                with contextlib.redirect_stdout(io.StringIO()):
+                    secrets_flow.run_template_hooks(raw, state, system=system, sops_raw=bad_sops)
+                # Neither run can tell whose it is: kept for a valid config, not run.
+                self.assertEqual(state["onChange"]["templates"], {command: ["x"]})
+                self.assertFalse(os.path.exists(ran))
+
     def test_deferred_system_template_hook_waits_for_the_caller(self):
         config = self.hook_config()
         state, hooks = {}, []

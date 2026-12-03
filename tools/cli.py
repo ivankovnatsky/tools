@@ -407,13 +407,14 @@ def _sudo_deploy(
                 failed = True
             elif not only and not _mark_after_late_pass(config_paths):
                 failed = True
-            # Root's systemd phase is over: restart the system units the pass now owes,
-            # by restartUnits or a restartOn path it rendered.
-            if not failed and "systemd" in rest:
+            # Root's service sections are over: restart the daemons and system units the
+            # pass now owes, by restartUnits or a restartOn path it rendered.
+            services = tuple(s for s in privilege.ROOT_SERVICES if s in rest)
+            if not failed and services:
                 if not _deploy(
                     _load_merged_config(config_paths),
                     _resolve_config_dir(config_paths),
-                    ("systemd",),
+                    services,
                     update,
                     True,
                     restarts,

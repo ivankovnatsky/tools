@@ -1051,6 +1051,9 @@ class SudoDeployTest(RootInvocation, unittest.TestCase):
             result = self.run_cli(["deploy", "--approve"])
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(seen, [0, 0, 501])
+        # Root's daemons too (restartOn), before the user's agents.
+        launchd = [uid for name, uid in self.steps() if name == "install_launchd"]
+        self.assertEqual(launchd, [0, 0, 501])
 
     def test_system_units_the_late_pass_owes_restart_this_deploy(self):
         self.config["systemd"] = {"system": {}, "user": {}}
