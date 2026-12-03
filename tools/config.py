@@ -5,6 +5,8 @@ import socket
 import sys
 from typing import Any, Dict, List, Optional
 
+from tools.fsutil import resolve_path
+
 SUPPORTED_SUFFIXES = (".json", ".yaml", ".yml", ".toml")
 
 SECTIONS = (
@@ -414,7 +416,7 @@ def load_config(
     base_dir = os.path.dirname(abs_path)
     merged: Dict[str, Any] = {}
     for inc_path in includes:
-        resolved = os.path.normpath(os.path.join(base_dir, inc_path))
+        resolved = os.path.normpath(resolve_path(str(inc_path), base_dir))
         if not os.path.isfile(resolved):
             raise FileNotFoundError(
                 f"include: {inc_path!r} resolved to {resolved} but file does not exist "
@@ -523,8 +525,7 @@ def _load_host_config(
 def _config_relative(path: Any, config_dir: Optional[str]) -> Any:
     if not isinstance(path, str) or not path or not config_dir:
         return path
-    expanded = os.path.expanduser(path)
-    return expanded if os.path.isabs(expanded) else os.path.join(config_dir, expanded)
+    return resolve_path(path, config_dir)
 
 
 def _prepare_sops(raw: Any, config_dir: Optional[str]) -> Any:

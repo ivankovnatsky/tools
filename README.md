@@ -44,8 +44,9 @@ tools watch  --config PATH... [--scope SECTION]... [--only SECTION:NAME]... [--a
   - `pi`, `mcp` and `curlShell` have no upgrade step.
 - `--config` accepts a file or a directory and may be repeated; configs are
   deep-merged in order (scalars replace, dicts recurse, lists replace).
-  **Relative `files:` sources always resolve against the first `--config` path's
-  directory**, so keep file-carrying sections there.
+  **Relative `files:`, sops and templates sources always resolve against the
+  first `--config` path's directory** (see [Config](#config)), so keep
+  file-carrying sections there or use absolute or `~` paths.
 - `--scope` limits the run to named sections (repeatable).
 - `--only SECTION:NAME` limits a section to single items (repeatable; see
   below).
@@ -195,8 +196,16 @@ set yet: `sudo "$(command -v tools)" deploy --config . --machine my-mac`. A
 missing file is an error. If the machine config sets `settingsctl` `hostName`,
 the deploy sets the hostname, and later runs need no `--machine`.
 
-Any config file may declare `include: [relative/paths...]`; includes are
-resolved relative to the including file and merged underneath it. Scalars
+Paths that name a file to read accept relative, absolute and `~` paths:
+
+- `include:` entries: relative to the directory of the file that declares them.
+- `files:` `source` and `dir`, sops `defaultSopsFile` and `sopsFile`, and
+  templates `file`: relative to the config directory (the first `--config`
+  path, or its directory when it is a file), even when the entry comes from an
+  included file or a later `--config` path.
+
+Any config file may declare `include: [paths...]`; each included file is
+merged underneath the including one. Scalars
 from the including file win and mappings recurse. Lists a section manages
 (`files`, `links`, `env.path`, `skills.targets`/`enable`,
 `brew.brews`/`casks`/`taps`, `dock.apps`/`others`, `settingsctl` lists, ...)
@@ -231,7 +240,8 @@ Notable keys:
   comment block of `examples/config.yaml`.
 - `files:` entries take `{source, target, mode?, secrets?}`,
   `{dir, target?, mode?, secrets?}` or `{target, directory: true, mode?}`, each
-  with optional `onChange` and `onUpdate`. A `dir:` tree lands under its
+  with optional `onChange` and `onUpdate`. `source` and `dir` are relative to
+  the config directory; absolute and `~` paths work too. A `dir:` tree lands under its
   `target` (default `~`), so `{dir: home/config, target: ~/.config}` keeps the
   repo path free of dot names; it must be a user path. `mode` must be a **quoted octal string**
   (`"0644"`); bare YAML ints are rejected as ambiguous. `secrets: true`
@@ -420,7 +430,7 @@ sops:
     keyFile: ~/.config/sops/age/keys.txt
     sshKeyPaths: [~/.ssh/id_ed25519] # age1 recipients via in-process conversion; ssh-ed25519 only for the first readable key
   secretsDir: ~/.local/state/tools/secrets # default; must be absolute after ~ expansion
-  defaultSopsFile: secrets/default.yaml # relative to the first --config path
+  defaultSopsFile: secrets/default.yaml # relative to the first --config path; absolute and ~ work
   defaultSopsFormat: yaml # default
   secrets:
     externalDomain: {} # key defaults to the name
@@ -492,7 +502,7 @@ templates:
     content: { rpc-port: 9091, rpc-password: "${sops:transmission-password}" }
   caddyfile:
     path: ~/.config/caddy/Caddyfile
-    file: templates/Caddyfile # raw text, relative to the first --config path
+    file: templates/Caddyfile # raw text, relative to the first --config path; absolute and ~ work
 ```
 
 - `content`: text for `raw`, mapping for `ini`/`env`/`toml`, mapping or list for `yaml`/`json`.

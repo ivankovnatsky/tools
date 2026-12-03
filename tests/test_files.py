@@ -1412,3 +1412,65 @@ class DirTargetTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertFalse(os.path.exists(ran))
         self.assertEqual(state["onChange"], {"files": {cmd: pending}})
+
+
+class SourcePathTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        self.cfg = os.path.join(self.d, "cfg")
+        self.home = os.path.join(self.d, "home")
+        os.makedirs(self.cfg)
+        _write(os.path.join(self.home, "src", "a.conf"), "a\n")
+        _write(os.path.join(self.home, "tree", "b.conf"), "b\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def resolve(self, entries):
+        with mock.patch.dict(os.environ, {"HOME": self.home}):
+            return files._resolve_entries(entries, self.cfg)
+
+    def sources(self, entries):
+        resolved, errors = self.resolve(entries)
+        self.assertEqual(errors, [])
+        return sorted((e.source, e.target) for e in resolved)
+
+    def test_relative_source_is_under_config_dir(self):
+        _write(os.path.join(self.cfg, "src", "a.conf"), "a\n")
+        self.assertEqual(
+            self.sources([{"source": "src/a.conf", "target": "~/out/a"}]),
+            [(os.path.join(self.cfg, "src", "a.conf"), os.path.join(self.home, "out", "a"))],
+        )
+
+    def test_absolute_and_home_source(self):
+        src = os.path.join(self.home, "src", "a.conf")
+        for value in (src, "~/src/a.conf"):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    self.sources([{"source": value, "target": "~/out/a"}]),
+                    [(src, os.path.join(self.home, "out", "a"))],
+                )
+
+    def test_absolute_and_home_dir(self):
+        src = os.path.join(self.home, "tree", "b.conf")
+        for value in (os.path.join(self.home, "tree"), "~/tree"):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    self.sources([{"dir": value, "target": "~/out"}]),
+                    [(src, os.path.join(self.home, "out", "b.conf"))],
+                )
+
+    def test_dotdot_after_symlinked_dir_follows_the_link(self):
+        real = os.path.join(self.d, "real")
+        _write(os.path.join(real, "a.conf"), "real\n")
+        os.makedirs(os.path.join(real, "sub"))
+        os.symlink(os.path.join(real, "sub"), os.path.join(self.cfg, "link"))
+        resolved, errors = self.resolve([{"source": "link/../a.conf", "target": "~/out/a"}])
+        self.assertEqual(errors, [])
+        self.assertEqual(_read(resolved[0].source), "real\n")
+
+    def test_source_paths_expand_home(self):
+        with mock.patch.dict(os.environ, {"HOME": self.home}):
+            paths = files.source_paths([{"dir": "~/tree"}, {"source": "/abs/a"}], self.cfg)
+        self.assertEqual(paths, [os.path.join(self.home, "tree"), "/abs/a"])

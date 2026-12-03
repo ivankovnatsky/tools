@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -356,6 +357,28 @@ class IncludeTest(unittest.TestCase):
             loaded = load_config(os.path.join(d, "top.yaml"))
 
             self.assertIsNone(loaded["brew"]["casks"])
+
+    def test_include_accepts_absolute_and_home_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = os.path.join(d, "home")
+            _write(os.path.join(home, "shared", "base.json"), '{"stateFile": "/base"}')
+            for value in (os.path.join(home, "shared", "base.json"), "~/shared/base.json"):
+                with self.subTest(value=value):
+                    top = os.path.join(d, "cfg", "machines", "top.json")
+                    _write(top, '{"include": [%s]}' % json.dumps(value))
+                    with mock.patch.dict(os.environ, {"HOME": home}):
+                        loaded = load_config(top)
+                    self.assertEqual(loaded["stateFile"], "/base")
+
+    def test_relative_include_is_relative_to_the_including_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            _write(os.path.join(d, "shared", "base.json"), '{"stateFile": "/base"}')
+            _write(os.path.join(d, "shared", "mid.json"), '{"include": ["base.json"]}')
+            _write(os.path.join(d, "machines", "top.json"), '{"include": ["../shared/mid.json"]}')
+
+            loaded = load_config(os.path.join(d, "machines", "top.json"))
+
+            self.assertEqual(loaded["stateFile"], "/base")
 
     def test_missing_include_raises(self):
         with tempfile.TemporaryDirectory() as d:

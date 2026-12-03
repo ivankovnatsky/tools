@@ -273,6 +273,12 @@ def _fold(path: str, start: str) -> str:
     return path.casefold() if _case_insensitive(existing) else path
 
 
+def resolve_path(path: str, base: str) -> str:
+    """``path`` with ``~`` expanded; a relative result is joined onto ``base``.
+    Not normalized: ``..`` after a symlinked directory must follow the link."""
+    return os.path.join(base, os.path.expanduser(path))
+
+
 def canonical_path(path: str) -> str:
     """One spelling per file: parent fully resolved, the last component not
     followed, case folded on case-insensitive volumes."""

@@ -21,6 +21,7 @@ from tools.fsutil import (
     parse_mode,
     removal_blocked,
     remove_managed,
+    resolve_path,
     respell,
     restore_aside,
     same_file_as,
@@ -608,8 +609,8 @@ def _removal_order(targets, records: Dict) -> List[str]:
 
 
 def _entry_source(entry: Dict[str, object], config_dir: str) -> str:
-    """The config-dir path a `dir` or `source` entry reads."""
-    return os.path.join(config_dir, str(entry["dir"] if "dir" in entry else entry["source"]))
+    """The path a `dir` or `source` entry reads, relative to the config dir."""
+    return resolve_path(str(entry["dir"] if "dir" in entry else entry["source"]), config_dir)
 
 
 def source_paths(entries, config_dir: str) -> List[str]:

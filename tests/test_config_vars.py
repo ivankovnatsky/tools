@@ -134,6 +134,18 @@ class ConfigVarsTest(unittest.TestCase):
         self.assertEqual(out["sops"]["defaultSopsFile"], "/cfg/secrets/default.yaml")
         self.assertEqual(out["sops"]["secrets"]["a"]["sopsFile"], "/cfg/secrets/other.yaml")
 
+    def test_absolute_and_home_sops_files_kept(self):
+        config = {
+            "sops": {
+                "defaultSopsFile": "~/secrets/default.yaml",
+                "secrets": {"a": {"sopsFile": "/abs/other.yaml"}},
+            }
+        }
+        with mock.patch.dict(os.environ, {"HOME": "/u"}):
+            out = resolve_config(config, "/cfg", env={})
+        self.assertEqual(out["sops"]["defaultSopsFile"], "/u/secrets/default.yaml")
+        self.assertEqual(out["sops"]["secrets"]["a"]["sopsFile"], "/abs/other.yaml")
+
     def test_templates_keep_sops_and_escapes_for_render(self):
         config = {
             "vars": {"domain": "example.test", "lit": "$${raw}"},
@@ -167,6 +179,28 @@ class ConfigVarsTest(unittest.TestCase):
         self.assertEqual(out["format"], "raw")
         self.assertEqual(out["content"], "app.example.test {\n  tls ${sops:email}\n}\n")
         self.assertNotIn("file", out)
+
+    def test_template_file_accepts_absolute_and_home_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = os.path.join(d, "home")
+            _write(os.path.join(home, "tpl", "a.conf"), "body\n")
+            for value in (os.path.join(home, "tpl", "a.conf"), "~/tpl/a.conf"):
+                with self.subTest(value=value):
+                    config = {"templates": {"t": {"path": "/x", "file": value}}}
+                    with mock.patch.dict(os.environ, {"HOME": home}):
+                        out = resolve_config(config, os.path.join(d, "cfg"), env={})
+                    self.assertEqual(out["templates"]["t"]["content"], "body\n")
+
+    def test_template_file_dotdot_after_symlinked_dir_follows_the_link(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = os.path.join(d, "cfg")
+            _write(os.path.join(d, "real", "a.conf"), "real\n")
+            os.makedirs(os.path.join(d, "real", "sub"))
+            os.makedirs(cfg)
+            os.symlink(os.path.join(d, "real", "sub"), os.path.join(cfg, "link"))
+            config = {"templates": {"t": {"path": "/x", "file": "link/../a.conf"}}}
+            out = resolve_config(config, cfg, env={})
+        self.assertEqual(out["templates"]["t"]["content"], "real\n")
 
     def test_template_file_type_checked(self):
         for bad in (None, 0, "", ["a"]):
