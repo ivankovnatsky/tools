@@ -183,12 +183,13 @@ and [examples/overrides.yaml](examples/overrides.yaml) for per-host overrides.
 Formats: `.yaml`, `.yml`, `.json`, `.toml`.
 
 A config _directory_ needs a `machines/` subdirectory with one
-`machines/<hostname>.yaml` per host. Only that file and its `include:` files are
-read; nothing else in the directory is.
+`machines/<hostname>.yaml` per host, or `machines/<hostname>/default.yaml` to keep
+the entry point inside the host's directory (both at once is an error). Only that
+file and its `include:` files are read; nothing else in the directory is.
 
 `--machine NAME` (on `deploy`, `diff`, `status`, `validate` and `watch`) loads
-`machines/NAME.yaml` instead of the hostname's file, with sources still resolved
-against the config directory. Use it on a fresh machine whose hostname is not
+`machines/NAME.yaml` (or `machines/NAME/default.yaml`) instead of the hostname's
+file, with sources still resolved against the config directory. Use it on a fresh machine whose hostname is not
 set yet: `sudo "$(command -v tools)" deploy --config . --machine my-mac`. A
 missing file is an error. If the machine config sets `settingsctl` `hostName`,
 the deploy sets the hostname, and later runs need no `--machine`.
@@ -228,8 +229,10 @@ Notable keys:
 - `paths` — binary/install locations the reconcilers use; documented in the
   comment block of `examples/config.yaml`.
 - `files:` entries take `{source, target, mode?, secrets?}`,
-  `{dir, mode?, secrets?}` or `{target, directory: true, mode?}`, each with
-  optional `onChange` and `onUpdate`. `mode` must be a **quoted octal string**
+  `{dir, target?, mode?, secrets?}` or `{target, directory: true, mode?}`, each
+  with optional `onChange` and `onUpdate`. A `dir:` tree lands under its
+  `target` (default `~`), so `{dir: home/config, target: ~/.config}` keeps the
+  repo path free of dot names; it must be a user path. `mode` must be a **quoted octal string**
   (`"0644"`); bare YAML ints are rejected as ambiguous. `secrets: true`
   suppresses inline content diffs for that entry. Removals wait while any entry
   is malformed; a target refused by another owner stays tracked and does not

@@ -82,6 +82,38 @@ class EmptyDesiredStateTest(unittest.TestCase):
 
             self.assertIn("npm", loaded)
 
+    def test_machine_dir_default_loads(self):
+        with tempfile.TemporaryDirectory() as d:
+            _write(
+                os.path.join(d, "machines", "thishost", "default.yaml"),
+                "include:\n  - part.yaml\n",
+            )
+            _write(os.path.join(d, "machines", "thishost", "part.yaml"), "npm:\n  packages: {}\n")
+
+            with mock.patch("tools.config._get_hostname", return_value="thishost"):
+                loaded = load_config_dir(d)
+
+            self.assertEqual(loaded, {"npm": {"packages": {}}})
+
+    def test_flat_and_dir_entry_points_together_are_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            _write(os.path.join(d, "machines", "thishost.json"), "{}")
+            _write(os.path.join(d, "machines", "thishost", "default.yaml"), "{}")
+
+            with mock.patch("tools.config._get_hostname", return_value="thishost"):
+                with self.assertRaisesRegex(ConfigError, "one entry point"):
+                    load_config_dir(d)
+
+    def test_flat_entry_point_watches_the_dir_form_too(self):
+        with tempfile.TemporaryDirectory() as d:
+            _write(os.path.join(d, "machines", "thishost.json"), "{}")
+            loaded = []
+            with mock.patch("tools.config._get_hostname", return_value="thishost"):
+                load_config_dir(d, loaded)
+
+            nested = os.path.join(d, "machines", "thishost", "default.yaml")
+            self.assertIn(os.path.abspath(nested), loaded)
+
     def test_root_files_beside_machines_are_not_read(self):
         with tempfile.TemporaryDirectory() as d:
             _write(os.path.join(d, "machines", "thishost.json"), '{"npm": {"packages": {}}}')

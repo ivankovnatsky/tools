@@ -577,9 +577,7 @@ def _own_entries(entries, system: bool) -> list:
         if not isinstance(e, dict)
         or is_system_entry(e) == system
         or (
-            "dir" not in e
-            and isinstance(e.get("target"), str)
-            and bool(e["target"] and unmounted_volume(e["target"]))
+            isinstance(e.get("target"), str) and bool(e["target"] and unmounted_volume(e["target"]))
         )
     ]
 
@@ -588,9 +586,7 @@ def _skipped(entry: Dict) -> bool:
     if entry.get("skip") is True:
         return True
     target = entry.get("target")
-    return (
-        "dir" not in entry and isinstance(target, str) and bool(target and unmounted_volume(target))
-    )
+    return isinstance(target, str) and bool(target and unmounted_volume(target))
 
 
 def _ordered(resolved: List[Entry]) -> List[Entry]:
@@ -633,7 +629,8 @@ def _resolve_entries(
     """Expand a `files:` config into a flat list of `Entry`.
 
     Three entry shapes are supported and may be mixed in the same list:
-      - dir entry:       {dir: <path>, mode?, secrets?, onChange?, onUpdate?}
+      - dir entry:       {dir: <path>, target?, mode?, secrets?, onChange?, onUpdate?}
+                         (target: where the tree lands, default ~)
       - file entry:      {source, target, mode?, secrets?, onChange?, onUpdate?}
       - directory entry: {target, directory: true, mode?, onChange?, onUpdate?}
 
@@ -763,6 +760,13 @@ def _resolve_entries(
             if not os.path.isdir(source_dir):
                 errors.append(f"source directory not found: {entry['dir']}")
                 continue
+            base = home
+            if "target" in entry:
+                base = os.path.normpath(os.path.expanduser(str(entry["target"])))
+                if not os.path.isabs(base):
+                    errors.append(f"a dir entry's target must be absolute or ~/: {entry!r}")
+                    continue
+            tree: List[Entry] = []
             for root, dirs, names in os.walk(source_dir):
                 dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
                 for name in sorted(names):
@@ -770,8 +774,8 @@ def _resolve_entries(
                         continue
                     source = os.path.join(root, name)
                     rel = os.path.relpath(source, source_dir)
-                    target = os.path.join(home, rel)
-                    dir_pairs.append(
+                    target = os.path.join(base, rel)
+                    tree.append(
                         Entry(
                             target,
                             source,
@@ -785,6 +789,10 @@ def _resolve_entries(
                             units,
                         )
                     )
+            if "target" in entry and any(is_system_entry({"target": e.target}) for e in tree):
+                errors.append(f"dir trees are user files, not a system path: {entry!r}")
+                continue
+            dir_pairs.extend(tree)
             continue
 
         if "source" in entry and "target" in entry:
@@ -812,6 +820,7 @@ def _resolve_entries(
 
         errors.append(f"entry must have either `dir` or both `source` and `target`: {entry!r}")
 
+    dir_pairs = [_unmounted_skip(e) for e in dir_pairs]
     file_pairs = [_unmounted_skip(e) for e in file_pairs]
 
     # Dedupe by target, later entries win — but `secrets` is sticky across

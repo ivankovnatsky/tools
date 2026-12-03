@@ -1131,7 +1131,8 @@ machine_option = click.option(
     metavar="NAME",
     expose_value=False,
     callback=_set_machine,
-    help="Load machines/NAME.yaml from config dirs instead of the hostname's file.",
+    help="Load machines/NAME.yaml (or machines/NAME/default.yaml) from config dirs "
+    "instead of the hostname's file.",
 )
 
 

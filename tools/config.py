@@ -463,7 +463,8 @@ def load_config_dir(path: str, loaded: Optional[List[str]] = None) -> Dict[str, 
 
     The directory must contain ``machines/``. The loader detects the
     current hostname, loads ``machines/<hostname>.yaml`` (or
-    .yml/.json/.toml) and the files it names in ``include:``. Nothing else
+    .yml/.json/.toml), else ``machines/<hostname>/default.yaml``, and the
+    files it names in ``include:``. Nothing else
     in the directory is read.
     """
     if not os.path.isdir(path):
@@ -486,16 +487,24 @@ def _load_host_config(
     machines/<machine>.* when --machine is given."""
     hostname = _MACHINE if _MACHINE is not None else _get_hostname()
 
-    # Find the host config file
+    # Find the host config file: machines/<host>.<ext>, else machines/<host>/default.<ext>
     host_file = None
-    for suffix in SUPPORTED_SUFFIXES:
-        candidate = os.path.join(machines_dir, hostname + suffix)
-        if loaded is not None:
-            # A higher-priority candidate appearing later changes which file loads.
-            loaded.append(os.path.abspath(candidate))
+    flat = [os.path.join(machines_dir, hostname + s) for s in SUPPORTED_SUFFIXES]
+    nested = [os.path.join(machines_dir, hostname, "default" + s) for s in SUPPORTED_SUFFIXES]
+    if loaded is not None:
+        # Any candidate appearing later changes which file loads, or makes it ambiguous.
+        loaded.extend(os.path.abspath(c) for c in flat + nested)
+    for candidate in flat + nested:
         if os.path.isfile(candidate):
             host_file = candidate
             break
+
+    if host_file in flat:
+        both = [c for c in nested if os.path.isfile(c)]
+        if both:
+            raise ConfigError(
+                f"Both {host_file} and {both[0]} exist; keep one entry point for {hostname!r}"
+            )
 
     if not host_file:
         # Continuing would hand the reconcilers an empty desired state, which

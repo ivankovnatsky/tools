@@ -1309,3 +1309,106 @@ class BackupFalseTest(MoveAsideTest):
         ok, _ = self.deploy(entries)
         self.assertFalse(ok)
         self.assertFalse(os.path.exists(os.path.join(self.d, "made")))
+
+
+class DirTargetTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        self.home = os.path.join(self.d, "home")
+        os.makedirs(self.home)
+        _write(os.path.join(self.d, "tree", "fish", "config.fish"), "f\n")
+        _write(os.path.join(self.d, "tree", "git", "config"), "g\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def resolve(self, entries):
+        with mock.patch.dict(os.environ, {"HOME": self.home}):
+            return files._resolve_entries(entries, self.d)
+
+    def test_tree_lands_under_target(self):
+        resolved, errors = self.resolve([{"dir": "tree", "target": "~/.config"}])
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            sorted(e.target for e in resolved),
+            [
+                os.path.join(self.home, ".config", "fish", "config.fish"),
+                os.path.join(self.home, ".config", "git", "config"),
+            ],
+        )
+
+    def test_default_target_is_home(self):
+        resolved, errors = self.resolve([{"dir": "tree"}])
+        self.assertEqual(errors, [])
+        self.assertIn(os.path.join(self.home, "fish", "config.fish"), [e.target for e in resolved])
+
+    def test_relative_target_refused(self):
+        resolved, errors = self.resolve([{"dir": "tree", "target": "config"}])
+        self.assertEqual(resolved, [])
+        self.assertIn("must be absolute", errors[0])
+
+    def test_system_target_refused(self):
+        with mock.patch.object(files, "is_system_entry", side_effect=lambda e: "dir" not in e):
+            resolved, errors = self.resolve([{"dir": "tree", "target": "/etc/x"}])
+        self.assertEqual(resolved, [])
+        self.assertIn("system path", errors[0])
+
+    def test_installs_under_target(self):
+        with mock.patch.dict(os.environ, {"HOME": self.home}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                ok = files.install_files(
+                    [{"dir": "tree", "target": "~/.config"}], self.d, {}, None, None
+                )
+        self.assertTrue(ok)
+        self.assertEqual(_read(os.path.join(self.home, ".config", "git", "config")), "g\n")
+
+    def test_tree_on_unmounted_volume_is_skipped(self):
+        from tools import fsutil
+
+        volumes = os.path.join(self.d, "Volumes")
+        os.makedirs(volumes)
+        target = os.path.join(volumes, "Storage", "cfg")
+        with mock.patch.object(fsutil, "VOLUMES_ROOT", volumes):
+            resolved, errors = self.resolve([{"dir": "tree", "target": target}])
+            self.assertEqual(errors, [])
+            self.assertTrue(resolved and all(e.skip and e.unmounted for e in resolved))
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    ok = files.install_files(
+                        [{"dir": "tree", "target": target}], self.d, {}, None, None
+                    )
+        self.assertTrue(ok)
+        self.assertFalse(os.path.exists(os.path.join(volumes, "Storage")))
+
+    def test_root_owned_user_writable_target_matches_file_entries(self):
+        shared = os.path.realpath(tempfile.gettempdir())
+        if os.stat(shared).st_uid == os.getuid() or not os.access(shared, os.W_OK):
+            shared = os.path.realpath("/tmp")
+        if os.stat(shared).st_uid == os.getuid() or not os.access(shared, os.W_OK):
+            self.skipTest("no root-owned user-writable directory")
+        self.assertFalse(
+            files.is_system_entry({"target": os.path.join(shared, "x"), "source": "s"})
+        )
+        resolved, errors = self.resolve([{"dir": "tree", "target": shared}])
+        self.assertEqual(errors, [])
+        self.assertEqual(len(resolved), 2)
+
+    def test_pending_hook_of_tree_on_unmounted_volume_is_held(self):
+        from tools import fsutil
+
+        volumes = os.path.join(self.d, "Volumes")
+        os.makedirs(volumes)
+        target = os.path.join(volumes, "Storage", "cfg")
+        ran = os.path.join(self.d, "ran")
+        cmd = f"touch {ran}"
+        pending = [os.path.join(target, "git", "config")]
+        state = {"onChange": {"files": {cmd: pending}}}
+        entries = [{"dir": "tree", "target": target, "onChange": cmd}]
+        with mock.patch.object(fsutil, "VOLUMES_ROOT", volumes):
+            with mock.patch.dict(os.environ, {"HOME": self.home}):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    ok = files.install_files(entries, self.d, state, None, None)
+        self.assertTrue(ok)
+        self.assertFalse(os.path.exists(ran))
+        self.assertEqual(state["onChange"], {"files": {cmd: pending}})
