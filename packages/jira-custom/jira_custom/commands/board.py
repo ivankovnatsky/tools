@@ -5,7 +5,6 @@ import click
 from rich.console import Console
 
 from ..client import get_jira_client
-from ..config import STATUS_BLOCKED, STATUS_DONE_JQL, STATUS_IN_PROGRESS, STATUS_TODO
 from ..display import render_board_table_fn
 
 
@@ -36,27 +35,112 @@ def resolve_board_by_name(jira, board_name):
     raise click.ClickException(f"Board '{board_name}' not found")
 
 
-def fetch_board_issues_fn(jira, board_id, show_done, limit):
-    """Fetch issues from a board using agile API"""
-    url = f"{jira._options['server']}/rest/agile/1.0/board/{board_id}/issue"
-    params = {"maxResults": limit}
-    if not show_done:
-        status_list = ", ".join(f'"{s}"' for s in STATUS_DONE_JQL)
-        params["jql"] = f"status NOT IN ({status_list})"
+def fetch_board_issue_keys_fn(jira, board_id, jql, limit):
+    """Page through the board's issues and return up to `limit` keys.
 
-    response = jira._session.get(url, params=params)
-    if response.status_code != 200:
-        raise click.ClickException(
-            f"Failed to get board issues: {response.status_code}"
+    Uses the token-paged software API; agile/1.0/board/{id}/issue is
+    deprecated (sunset 2026-12-15).
+    """
+    url = f"{jira._options['server']}/rest/software/1.0/board/{board_id}/issue"
+    keys = []
+    token = None
+    while len(keys) < limit:
+        params = {"maxResults": min(100, limit - len(keys)), "fields": "key"}
+        if jql:
+            params["jql"] = jql
+        if token:
+            params["nextPageToken"] = token
+        response = jira._session.get(url, params=params)
+        if response.status_code != 200:
+            raise click.ClickException(f"{response.status_code} {response.text[:200]}")
+        data = response.json()
+        keys.extend(i["key"] for i in data.get("issues", []))
+        token = data.get("nextPageToken")
+        if not token:
+            break
+    return keys[:limit]
+
+
+def open_issues_jql(mine_only):
+    """Open issues; mine_only keeps those assigned to me or unassigned"""
+    jql = "statusCategory != Done"
+    if mine_only:
+        jql += " AND (assignee = currentUser() OR assignee is EMPTY)"
+    return jql
+
+
+def fetch_board_issues_fn(jira, board_id, show_done, limit, mine_only=False):
+    """Fetch issues on a board, filtered on the server so `limit` counts
+    only shown issues. Open issues come first; with show_done, Done issues
+    (any assignee) fill the rest of the limit.
+    """
+    issue_keys = fetch_board_issue_keys_fn(
+        jira, board_id, open_issues_jql(mine_only), limit
+    )
+    if show_done and len(issue_keys) < limit:
+        issue_keys += fetch_board_issue_keys_fn(
+            jira, board_id, "statusCategory = Done", limit - len(issue_keys)
         )
-
-    data = response.json()
-    issue_keys = [i["key"] for i in data.get("issues", [])]
     if not issue_keys:
         return []
 
-    jql = f"key in ({','.join(issue_keys)}) ORDER BY priority DESC, updated DESC"
-    return jira.search_issues(jql, maxResults=limit)
+    # 100 keys per search keeps the GET URL short; sort the combined list
+    issues = []
+    for i in range(0, len(issue_keys), 100):
+        chunk = issue_keys[i : i + 100]
+        issues.extend(jira.search_issues(f"key in ({','.join(chunk)})", maxResults=0))
+    return sort_issues_fn(issues, [p.id for p in jira.priorities()])
+
+
+def sort_issues_fn(issues, priority_order):
+    """Highest priority first (Jira lists priorities in rank order; ids
+    don't follow it), then most recently updated"""
+    rank = {pid: n for n, pid in enumerate(priority_order)}
+
+    def priority_rank(issue):
+        priority = getattr(issue.fields, "priority", None)
+        return rank.get(getattr(priority, "id", None), len(rank))
+
+    issues = sorted(issues, key=lambda i: i.fields.updated or "", reverse=True)
+    return sorted(issues, key=priority_rank)
+
+
+def fetch_board_columns_fn(jira, board_id):
+    """Return the board's columns as [(name, {status ids})], skipping empty ones.
+
+    Returns None if the configuration can't be read.
+    """
+    url = f"{jira._options['server']}/rest/agile/1.0/board/{board_id}/configuration"
+    try:
+        # python-jira's session raises on HTTP errors
+        config = jira._session.get(url).json()
+    except Exception:
+        return None
+    columns = []
+    names = set()
+    for column in config.get("columnConfig", {}).get("columns", []):
+        status_ids = {s["id"] for s in column.get("statuses", [])}
+        if not status_ids:
+            continue
+        # Column names key the table; keep duplicates apart
+        name = column["name"]
+        while name in names:
+            name += " "
+        names.add(name)
+        columns.append((name, status_ids))
+    return columns or None
+
+
+def group_issues_by_column_fn(issues, columns):
+    """Group issues into the board's own columns, in board order"""
+    issues_by_column = {name: [] for name, _ in columns}
+    for issue in issues:
+        status_id = str(issue.fields.status.id)
+        for name, status_ids in columns:
+            if status_id in status_ids:
+                issues_by_column[name].append(issue)
+                break
+    return issues_by_column, [name for name, _ in columns]
 
 
 def group_issues_by_status_fn(issues):
@@ -113,12 +197,10 @@ def board_view_fn(
     """View issues on a board with rich table formatting
 
     Args:
-        mine_only: If True (default), filter To Do/Blocked/In Progress columns
-            to show only issues assigned to me OR unassigned.
-            Other columns are not filtered.
+        mine_only: If True (default), show only open issues assigned to me
+            OR unassigned. Done issues are not filtered.
     """
     jira = get_jira_client()
-    current_user_email = os.getenv("JIRA_EMAIL")
 
     if board_name:
         board_id = resolve_board_by_name(jira, board_name)
@@ -141,7 +223,7 @@ def board_view_fn(
 
     # Fetch and process issues
     try:
-        issues = fetch_board_issues_fn(jira, board_id, show_done, limit)
+        issues = fetch_board_issues_fn(jira, board_id, show_done, limit, mine_only)
     except Exception as e:
         raise click.ClickException(f"Failed to get board issues: {e}")
 
@@ -149,25 +231,11 @@ def board_view_fn(
         console.print("[dim]No issues found[/dim]")
         return
 
-    issues_by_status, all_columns = group_issues_by_status_fn(issues)
-
-    # Filter columns based on user assignment
-    if mine_only and current_user_email:
-        for status in list(issues_by_status.keys()):
-            status_lower = status.lower()
-
-            # To Do, Blocked, In Progress: Assigned to me OR Unassigned
-            if (
-                status_lower in STATUS_TODO
-                or status_lower in STATUS_BLOCKED
-                or status_lower in STATUS_IN_PROGRESS
-            ):
-                issues_by_status[status] = [
-                    issue
-                    for issue in issues_by_status[status]
-                    if not issue.fields.assignee
-                    or issue.fields.assignee.emailAddress == current_user_email
-                ]
+    columns = fetch_board_columns_fn(jira, board_id)
+    if columns:
+        issues_by_status, all_columns = group_issues_by_column_fn(issues, columns)
+    else:
+        issues_by_status, all_columns = group_issues_by_status_fn(issues)
 
     if not all_columns:
         console.print("[dim]No status columns to display[/dim]")
