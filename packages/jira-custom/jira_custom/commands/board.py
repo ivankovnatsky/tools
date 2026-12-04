@@ -3,6 +3,7 @@
 import os
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from ..client import get_jira_client
 from ..display import render_board_table_fn
@@ -211,15 +212,15 @@ def board_view_fn(
 
     console = Console()
 
-    # Get board info for display
+    # python-jira has no board(); software/1.0 has no board metadata (404)
+    url = f"{jira._options['server']}/rest/agile/1.0/board/{board_id}"
     try:
-        board = jira.board(board_id)
-        board_name = board.name
+        board_name = jira._session.get(url).json()["name"]
     except Exception:
         board_name = f"Board {board_id}"
 
     console.print()
-    console.print(f"[bold cyan]{board_name}[/bold cyan]")
+    console.print(f"[bold cyan]{escape(board_name)}[/bold cyan]")
 
     # Fetch and process issues
     try:
