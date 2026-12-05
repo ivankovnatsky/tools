@@ -128,7 +128,7 @@ def resolve_tar(backend: str) -> str:
 
 # Defaults
 DEFAULT_STORAGE_PATH = "/Volumes/External/Data"
-DEFAULT_MINISERVE_URL = "http://192.0.2.6:8080"
+DEFAULT_MINISERVE_URL = "http://192.0.2.4:8080"
 
 # These globs are bsdtar-flavoured but behave identically under GNU tar, whose
 # exclude defaults (--wildcards-match-slash, unanchored) make `**` and `*`
