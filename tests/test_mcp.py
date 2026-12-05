@@ -232,6 +232,16 @@ class McpOwnershipTest(unittest.TestCase):
         self.assertEqual(changes, [])
         self.assertEqual(fake.commands, [])
 
+    def test_deploy_forgets_foreign_records_when_no_servers_are_configured(self):
+        from tools import cli
+
+        fake = FakeClaude(installed=["theirs"])
+        state = {"mcp": {"servers": {}, "foreign": {"theirs": {"scope": "user", "listed": True}}}}
+        with mock.patch.object(mcp, "run_command", fake.run):
+            self.assertTrue(cli._run_sections({"mcp": {"servers": {}}}, "/tmp", state, {}, {"mcp"}))
+        self.assertNotIn("foreign", state["mcp"])
+        self.assertEqual(fake.commands, [])
+
     def test_failed_install_is_not_recorded_as_installed(self):
         # Recording it would hide the failure from the next run's diff.
         fake = FakeClaude(failing=["add"])

@@ -7,10 +7,13 @@ import time
 import unittest
 from unittest import mock
 
-from tools import cli
+from click.testing import CliRunner
+
+from tools import cli, privilege
 from tools import state as state_mod
 from tools.state import (
     STATE_VERSION,
+    StateFileError,
     load_json,
     lock_path,
     migrate_state_file,
@@ -112,6 +115,44 @@ class StateWriteTest(unittest.TestCase):
             with open(path) as f:
                 self.assertEqual(json.load(f)["flatpak"]["packages"], ["a"])
             self.assertEqual(os.listdir(d), ["state.json"])
+
+    def _assert_failed_save_keeps_old(self, exc, **patches):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "state.json")
+            save_json(path, {"version": STATE_VERSION, "n": 1})
+            with mock.patch.multiple(state_mod.os, **patches):
+                with self.assertRaises(exc):
+                    save_json(path, {"version": STATE_VERSION, "n": 2})
+            self.assertEqual(load_json(path)["n"], 1)
+            self.assertEqual(os.listdir(d), ["state.json"])
+
+    def test_failed_payload_write_leaves_previous_state_intact(self):
+        real_fdopen = os.fdopen
+
+        class FullDisk:
+            def __init__(self, f):
+                self.f = f
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.f.close()
+
+            def write(self, data):
+                raise OSError(28, "No space left on device")
+
+        self._assert_failed_save_keeps_old(
+            OSError, fdopen=lambda fd, mode: FullDisk(real_fdopen(fd, mode))
+        )
+
+    def test_failed_fsync_leaves_previous_state_intact(self):
+        self._assert_failed_save_keeps_old(OSError, fsync=mock.Mock(side_effect=OSError(5, "EIO")))
+
+    def test_failed_replace_leaves_previous_state_intact(self):
+        self._assert_failed_save_keeps_old(
+            OSError, replace=mock.Mock(side_effect=OSError(13, "Permission denied"))
+        )
 
     def test_save_json_accepts_bare_relative_path(self):
         # `stateFile: state.json` has an empty dirname; makedirs("") raised
@@ -255,6 +296,77 @@ class StateLockTest(unittest.TestCase):
                 self.assertEqual(os.path.dirname(tmp), d)
                 self.assertTrue(os.path.basename(tmp).startswith("state.json."))
             self.assertEqual(os.listdir(d), ["state.json"])
+
+
+class StateLoadErrorTest(unittest.TestCase):
+    BAD = {
+        "corrupt": b'{"version": 2, "brew"',
+        "non-object": b"[1, 2]",
+        "newer": json.dumps({"version": STATE_VERSION + 1}).encode(),
+        "non-integer version": b'{"version": "2"}',
+    }
+
+    def setUp(self):
+        reset_snapshots()
+        self.addCleanup(reset_snapshots)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = os.path.join(self._tmp.name, "state.json")
+
+    def _write(self, data):
+        with open(self.path, "wb") as f:
+            f.write(data)
+
+    def test_unusable_state_names_the_file_and_its_backup(self):
+        for case, data in self.BAD.items():
+            with self.subTest(case):
+                self._write(data)
+                with self.assertRaises(StateFileError) as cm:
+                    load_json(self.path)
+                msg = str(cm.exception)
+                self.assertIn(self.path, msg)
+                self.assertIn(f"{self.path}.backup", msg)
+                self.assertIn("Nothing was changed", msg)
+
+    def test_newer_state_says_to_upgrade(self):
+        self._write(self.BAD["newer"])
+        with self.assertRaisesRegex(StateFileError, "Upgrade tools"):
+            load_json(self.path)
+
+    def test_existing_backup_is_offered_for_restore(self):
+        self._write(self.BAD["corrupt"])
+        save_json(f"{self.path}.backup", {"version": STATE_VERSION})
+        with self.assertRaisesRegex(StateFileError, "restore .*state.json.backup"):
+            load_json(self.path)
+
+    def test_deploy_fails_cleanly_and_writes_nothing(self):
+        for case, data in self.BAD.items():
+            with self.subTest(case):
+                self._write(data)
+                with mock.patch.object(
+                    cli, "_load_merged_config", return_value={"stateFile": self.path}
+                ):
+                    result = CliRunner().invoke(cli.main, ["deploy", "--approve"])
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertIn(f"Cannot use state file {self.path}", result.output)
+                self.assertNotIsInstance(result.exception, StateFileError)
+                with open(self.path, "rb") as f:
+                    self.assertEqual(f.read(), data)
+                self.assertFalse(os.path.exists(f"{self.path}.backup"))
+
+    def test_user_child_reports_it_without_a_traceback(self):
+        self._write(self.BAD["corrupt"])
+        with (
+            mock.patch.object(privilege, "drop_privileges"),
+            mock.patch.object(privilege, "user_environ"),
+            mock.patch.object(privilege, "UNDER_SUDO", False),
+            mock.patch.object(privilege.traceback, "print_exc") as tb,
+            mock.patch.object(privilege, "log") as log,
+        ):
+            rc = privilege.as_user(mock.Mock(), lambda: load_json(self.path) and 0)
+        self.assertEqual(rc, 1)
+        tb.assert_not_called()
+        self.assertIn(self.path, log.call_args.args[0])
 
 
 class StateLockSymlinkTest(unittest.TestCase):

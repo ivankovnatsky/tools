@@ -29,6 +29,21 @@ def _remove_if_dir(path: str):
         os.rmdir(path)
 
 
+class StateFileError(RuntimeError):
+    """The state file exists but this tools cannot use it."""
+
+
+def _state_file_error(path: str, why: str, fix: str = "") -> StateFileError:
+    backup = backup_path(path)
+    if os.path.isfile(backup):
+        hint = f"restore {backup} (the state before the last run) or move {path} aside"
+    else:
+        hint = f"move it aside to start fresh (there is no {backup})"
+    return StateFileError(
+        f"Cannot use state file {path}: {why}. Nothing was changed. {fix or 'Fix it, '}{hint}."
+    )
+
+
 def load_json(path: str) -> Dict:
     # Read-only: a directory squatting where the file should be is repaired
     # by save_json/migrate_state_file, never by a read (diff must not write).
@@ -36,8 +51,24 @@ def load_json(path: str) -> Dict:
         return {}
     if not os.path.exists(path):
         return {}
-    with open(path, "r") as f:
-        return json.load(f)
+    with open(path, "rb") as f:
+        raw = f.read()
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise _state_file_error(path, f"not valid JSON ({exc})") from exc
+    if not isinstance(data, dict):
+        raise _state_file_error(path, f"it holds a JSON {type(data).__name__}, not an object")
+    version = data.get("version", 1)
+    if type(version) is not int:
+        raise _state_file_error(path, f"its version {version!r} is not an integer")
+    if version > STATE_VERSION:
+        raise _state_file_error(
+            path,
+            f"it is version {version} but this tools understands {STATE_VERSION}",
+            "Upgrade tools, or ",
+        )
+    return data
 
 
 def save_json(path: str, data: Dict):
@@ -204,7 +235,7 @@ def migrate_state_schema(state: Dict) -> Dict:
     if found > STATE_VERSION:
         # Written by a newer tools; its sections may mean something else.
         # Silently downgrading would hand stale semantics deletion authority.
-        raise RuntimeError(
+        raise StateFileError(
             f"State file is version {found} but this tools understands {STATE_VERSION}. "
             "Upgrade tools, or remove the state file to start fresh."
         )

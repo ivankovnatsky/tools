@@ -18,6 +18,9 @@ import traceback
 from dataclasses import dataclass
 from typing import Callable, Mapping, Optional
 
+from tools.log import Color, log
+from tools.state import StateFileError
+
 # The root phase runs these in this order (deploy and diff alike):
 # - nixDarwin first: its /etc links and daemons go before files and daemons replace them.
 # - files before users (/etc/shells) and services, so a service starts or
@@ -336,6 +339,8 @@ def as_user(inv: Invoker, fn: Callable[[], int], ops=os) -> int:
         return fn()
     except SystemExit as e:
         return e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+    except StateFileError as e:
+        log(str(e), Color.RED)
     except BaseException:
         traceback.print_exc()
     return 1

@@ -365,7 +365,11 @@ def plan_delete(
         try:
             pw = getpwnam(name)
         except KeyError:
-            todo.append((f"  - forget {name} (account already gone)", name, None))
+            if _trash_home(rec) and os.path.lexists(rec["home"]):
+                row = f"  - rename home {rec['home']} of deleted account {name}"
+                todo.append((row, name, {**rec, "gone": True}))
+            else:
+                todo.append((f"  - forget {name} (account already gone)", name, None))
             continue
         if pw.pw_uid != uid:
             warnings.append(
@@ -395,9 +399,12 @@ def _is_root() -> bool:
     return os.geteuid() == 0
 
 
-def _note_as_user(spec: Dict[str, Dict], getpwnam: Callable) -> None:
+def _note_as_user(spec: Dict[str, Dict], getpwnam: Callable, state: Optional[Dict]) -> None:
     if privilege.UNDER_SUDO:
         return
+    deletes, _, _ = plan_delete(spec, state, getpwnam)
+    if deletes:
+        log(f"users: {len(deletes)} recorded account(s) left config; {ROOT_HINT}", Color.YELLOW)
     todo, warnings, errors = plan(spec, getpwnam)
     if todo:
         log(f"users: {len(todo)} login shell(s) differ; {ROOT_HINT}", Color.YELLOW)
@@ -434,7 +441,7 @@ def diff_users(
         return [f"  ! {err}" for err in errors]
     root = _is_root() if root is None else root
     if not root:
-        _note_as_user(spec, getpwnam)
+        _note_as_user(spec, getpwnam, state)
         return []
     todo, warnings, read_errors = plan(spec, getpwnam)
     deletes, del_warnings, del_errors = plan_delete(spec, state, getpwnam)
@@ -536,14 +543,15 @@ def _delete(name: str, rec: Optional[Dict], records: Dict, run: Callable) -> boo
         log(f"users: {name} is already gone; forgetting it", Color.YELLOW)
         records.pop(name, None)
         return True
-    why = _fail(run, [DSCL, ".", "-delete", f"/Users/{name}"])
-    if why:
-        log(f"users: deleting {name} failed: {why}", Color.RED)
+    if not rec.get("gone"):
+        why = _fail(run, [DSCL, ".", "-delete", f"/Users/{name}"])
+        if why:
+            log(f"users: deleting {name} failed: {why}", Color.RED)
+            return False
+        log(f"users: deleted {name}", Color.GREEN)
+    if _trash_home(rec) and not _rename_home(name, rec, run):
         return False
     records.pop(name, None)
-    log(f"users: deleted {name}", Color.GREEN)
-    if _trash_home(rec):
-        return _rename_home(name, rec, run)
     return True
 
 
@@ -569,7 +577,7 @@ def install_users(
         return False
     root = _is_root() if root is None else root
     if not root:
-        _note_as_user(spec, getpwnam)
+        _note_as_user(spec, getpwnam, state)
         return True
     run = run or run_command
     success = True

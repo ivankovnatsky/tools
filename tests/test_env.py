@@ -16,13 +16,16 @@ tearDownModule = trash_fake.stop
 
 
 class FakeLaunchctl:
-    def __init__(self, values=None):
+    def __init__(self, values=None, failing=()):
         self.values = dict(values or {})
+        self.failing = set(failing)
         self.calls = []
 
     def __call__(self, args):
         self.calls.append(list(args))
         verb, name = args[0], args[1]
+        if verb in self.failing:
+            return 1, "boom"
         if verb == "getenv":
             return 0, self.values.get(name, "")
         if verb == "setenv":
@@ -471,6 +474,24 @@ class LaunchdTest(EnvTestBase):
         self.assertTrue(self.deploy(raw, run=fake))
         self.assertEqual(fake.values, {"B": "someone else"})
         self.assertEqual(self.state["env"]["launchd"], {})
+
+    def test_failed_setenv_fails_and_stays_pending(self):
+        fake = FakeLaunchctl(failing={"setenv"})
+        raw = self.raw(vars={"A": "1"}, shells=[], launchd=True)
+        self.assertFalse(self.deploy(raw, run=fake))
+        self.assertEqual(self.state["env"]["launchd"], {})
+        self.assertNotIn("vars", self.state["env"])
+        self.assertEqual(self.diff(raw, run=fake), ["  + A=1", "  + launchctl setenv A=1"])
+
+    def test_failed_unsetenv_fails_and_stays_tracked(self):
+        fake = FakeLaunchctl()
+        self.assertTrue(self.deploy(self.raw(vars={"A": "1"}, shells=[], launchd=True), run=fake))
+        fake.failing.add("unsetenv")
+        raw = self.raw(vars={}, shells=[], launchd=True)
+        self.assertFalse(self.deploy(raw, run=fake))
+        self.assertEqual(fake.values, {"A": "1"})
+        self.assertEqual(self.state["env"]["launchd"], {"A": "1"})
+        self.assertIn("  - launchctl unsetenv A", self.diff(raw, run=fake))
 
     def test_off_by_default(self):
         fake = FakeLaunchctl()

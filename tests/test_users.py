@@ -10,6 +10,7 @@ import trash_fake
 
 from tools import cli, diff, privilege
 from tools.config import TOP_LEVEL_KEYS
+from tools.state import STATE_VERSION, save_json
 from tools.user import users
 
 setUpModule = trash_fake.start
@@ -577,6 +578,30 @@ class CreateDeleteInstallTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(home, "data")))
         self.assertEqual(os.listdir(target), [])
 
+    def test_rename_failure_keeps_record(self):
+        users_dir, home, target = self._users_dir()
+        state = created_state(guest={"uid": 600, "home": home, "trashHome": True})
+        with mock.patch.object(users.os, "rename", side_effect=OSError(13, "Permission denied")):
+            ok, _ = self._install({}, state, account("guest", 600))
+        self.assertFalse(ok)
+        self.assertIn("guest", created(state))
+        self.assertTrue(os.path.isfile(os.path.join(home, "data")))
+
+        rows = users.diff_users({}, state, root=True, getpwnam=getpwnam_of(), getpwuid=no_uid)
+        self.assertEqual(rows, [f"  - rename home {home} of deleted account guest"])
+        ok, commands = self._install({}, state)
+        self.assertTrue(ok)
+        self.assertEqual(commands, [["/bin/chmod", "-N", target]])
+        self.assertEqual(created(state), {})
+        self.assertTrue(os.path.isfile(os.path.join(target, "data")))
+
+    def test_gone_account_without_home_is_forgotten(self):
+        self.local["guest"] = 600
+        state = created_state(guest={**GUEST_REC, "trashHome": True})
+        ok, commands = self._install({}, state)
+        self.assertEqual((ok, commands), (True, []))
+        self.assertEqual(created(state), {})
+
     def test_writable_users_dir_keeps_home(self):
         users_dir, home, target = self._users_dir()
         os.chmod(users_dir, 0o777)
@@ -671,7 +696,7 @@ class WiringTest(unittest.TestCase):
 
     def test_deploy_runs_declared_section(self):
         self._deploy({"users": SERVER}, root=True).assert_called_once_with(SERVER, mock.ANY)
-        self._deploy({"users": SERVER}, root=False).assert_called_once_with(SERVER)
+        self._deploy({"users": SERVER}, root=False).assert_called_once_with(SERVER, None)
 
     def test_root_deploy_runs_with_records_only(self):
         state = created_state(guest=GUEST_REC)
@@ -685,6 +710,44 @@ class WiringTest(unittest.TestCase):
         ):
             self.assertTrue(cli._deploy({}, "/tmp", root=True))
         inst.assert_called_once_with(None, state)
+
+    def test_user_deploy_and_diff_see_root_records(self):
+        state = created_state(guest=GUEST_REC)
+        with (
+            mock.patch.object(cli, "load_json", return_value={"root": state}),
+            mock.patch.object(cli, "migrate_state_schema", side_effect=lambda s: s),
+            mock.patch.object(cli, "migrate_state_file"),
+            mock.patch.object(cli, "save_state"),
+            mock.patch.object(cli, "state_lock"),
+            mock.patch.object(cli, "install_users", return_value=True) as inst,
+        ):
+            self.assertTrue(cli._deploy({}, "/tmp", root=False))
+        inst.assert_called_once_with(None, state)
+        with tempfile.TemporaryDirectory() as d:
+            state_file = os.path.join(d, "state.json")
+            save_json(state_file, {"version": STATE_VERSION, "root": state})
+            with (
+                mock.patch.object(diff, "diff_users", return_value=[]) as diff_users,
+                mock.patch.object(diff, "_print_sections", return_value=True),
+            ):
+                diff.show_diff({"stateFile": state_file}, d, ("users",))
+        diff_users.assert_called_once_with(None, state)
+
+    def test_user_side_notes_pending_removal(self):
+        state = created_state(guest=GUEST_REC)
+        with (
+            mock.patch.object(users.sys, "platform", "darwin"),
+            mock.patch.object(users.privilege, "UNDER_SUDO", False),
+            mock.patch.object(users, "local_uid", return_value=600),
+            mock.patch.object(users, "log") as log,
+        ):
+            rows = users.diff_users(
+                None, state, root=False, getpwnam=getpwnam_of(account("guest", 600))
+            )
+        self.assertEqual(rows, [])
+        log.assert_any_call(
+            f"users: 1 recorded account(s) left config; {users.ROOT_HINT}", users.Color.YELLOW
+        )
 
     def test_root_diff_lists_section(self):
         with mock.patch.object(diff, "diff_users", return_value=["  ~ row"]) as d:

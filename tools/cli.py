@@ -26,6 +26,7 @@ from tools.mgmt import has_work as mgmt_has_work
 from tools.mgmt import install_mgmt, release_mgmt
 from tools.state import (
     ROOT_KEY,
+    StateFileError,
     load_json,
     lock_path,
     migrate_state_file,
@@ -509,7 +510,7 @@ def _restart_daemons(inv: privilege.Invoker, config_paths: list[str], queued: li
 def _settle_restarts(config_paths: list[str], done: dict) -> int:
     """As the user: drop restartUnits the root parent carried out from the user's state."""
     merged = _load_merged_config(config_paths)
-    state_file = os.path.expanduser(merged.get("stateFile") or "~/.local/state/tools/state.json")
+    state_file = state_file_path(merged)
     with state_lock(state_file):
         snapshot_state(state_file)
         state = migrate_state_schema(load_json(state_file))
@@ -1089,6 +1090,8 @@ def _run_sections(
         # reconcile, matching _diff_mcp.
         if mcp_servers or state.get("mcp", {}).get("servers"):
             success &= install_mcp_servers(mcp_servers, paths, state)
+        elif isinstance(state.get("mcp"), dict):
+            state["mcp"].pop("foreign", None)
 
     # Removals after the package managers, which may still need a runtime brew drops.
     if "brew" in active:
@@ -1131,10 +1134,10 @@ def _run_sections(
     if "settingsctl" in active and settingsctl_has_work(config.get("settingsctl"), state):
         success &= install_settingsctl(config.get("settingsctl"), config.get("paths"), state=state)
 
-    if "users" in active and users_has_work(config.get("users")):
-        success &= install_users(config.get("users"))
-
     root_state = state.get(ROOT_KEY)
+    if "users" in active and users_has_work(config.get("users"), root_state):
+        success &= install_users(config.get("users"), root_state)
+
     if "pacman" in active and pacman_has_work(config.get("pacman"), root_state):
         success &= install_pacman(config.get("pacman"), root_state, update, root=False)
 
@@ -1229,7 +1232,16 @@ machine_option = click.option(
 )
 
 
-@click.group()
+class _Main(click.Group):
+    def invoke(self, ctx):
+        try:
+            return super().invoke(ctx)
+        except StateFileError as exc:
+            log(str(exc), Color.RED)
+            sys.exit(1)
+
+
+@click.group(cls=_Main)
 @click.option("-v", "--verbose", is_flag=True, help="Show debug output.")
 def main(verbose):
     """Declarative configuration manager."""
@@ -1407,9 +1419,7 @@ def status(config):
 
 def _written_paths(config: dict) -> set[str]:
     """Paths every deploy rewrites, which a watch must not react to."""
-    state_file = os.path.expanduser(config.get("stateFile") or "~/.local/state/tools/state.json")
-    state_file = os.path.realpath(state_file)
-    return {state_file}
+    return {os.path.realpath(state_file_path(config))}
 
 
 # mgmt path keys besides `*File`; forgejo's workPath and forgejoBin are not sources.
@@ -1498,11 +1508,15 @@ def _watch_run(
             watched.add(os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p)))
             watched.add(os.path.realpath(p))
     narrowed = {"only": only} if only else {}
-    if approve:
-        reset_snapshots()
-        ok = _deploy(merged, config_dir, scope, **narrowed)
-    else:
-        ok = show_diff(merged, config_dir, scope, **narrowed)
+    try:
+        if approve:
+            reset_snapshots()
+            ok = _deploy(merged, config_dir, scope, **narrowed)
+        else:
+            ok = show_diff(merged, config_dir, scope, **narrowed)
+    except StateFileError as exc:
+        wlog(f"{exc} Still watching.", Color.RED)
+        return
     elapsed = f"{time.monotonic() - started:.1f}s"
     if approve and ok:
         wlog(f"Deploy successful ({elapsed})", Color.GREEN)

@@ -912,12 +912,12 @@ def show_diff(
         if changes:
             sections.append(("settingsctl", changes))
 
-    if "users" in active and users_has_work(config.get("users")):
-        changes = diff_users(config.get("users"))
+    root_state = state.get("root")
+    if "users" in active and users_has_work(config.get("users"), root_state):
+        changes = diff_users(config.get("users"), root_state)
         if changes:
             sections.append(("users", changes))
 
-    root_state = state.get("root")
     if "pacman" in active and pacman_has_work(config.get("pacman"), root_state):
         changes = diff_pacman(config.get("pacman"), root_state, update, root=False)
         if changes:

@@ -8,6 +8,7 @@ from unittest import mock
 from click.testing import CliRunner
 
 from tools import cli, watch
+from tools.state import StateFileError
 
 
 class FakeTime:
@@ -304,10 +305,12 @@ class WatchLoopTest(unittest.TestCase):
 class WatchRunTest(unittest.TestCase):
     def _run(self, approve, *, deploy=True, diff=True, load=None):
         load = load or mock.Mock(return_value={})
+        deploy = deploy if isinstance(deploy, Exception) else mock.Mock(return_value=deploy)
+        diff = diff if isinstance(diff, Exception) else mock.Mock(return_value=diff)
         with (
             mock.patch.object(cli, "_load_merged_config", load),
-            mock.patch.object(cli, "_deploy", return_value=deploy) as deploy_mock,
-            mock.patch.object(cli, "show_diff", return_value=diff) as diff_mock,
+            mock.patch.object(cli, "_deploy", side_effect=deploy) as deploy_mock,
+            mock.patch.object(cli, "show_diff", side_effect=diff) as diff_mock,
             redirect_stdout(io.StringIO()) as out,
         ):
             cli._watch_run(["/cfg"], ("brew",), approve, ["/cfg/a.yaml"])
@@ -328,6 +331,15 @@ class WatchRunTest(unittest.TestCase):
     def test_failed_deploy_is_reported(self):
         _, _, out = self._run(True, deploy=False)
         self.assertIn("Deploy failed", out)
+
+    def test_state_file_error_is_reported_cleanly(self):
+        err = StateFileError("Cannot use state file /s/state.json: bad. Nothing was changed.")
+        for approve in (True, False):
+            with self.subTest(approve=approve):
+                _, _, out = self._run(approve, deploy=err, diff=err)
+                self.assertIn("Cannot use state file /s/state.json", out)
+                self.assertIn("Still watching", out)
+                self.assertNotIn("StateFileError(", out)
 
     def test_config_error_does_not_exit(self):
         deploy_mock, _, out = self._run(True, load=mock.Mock(side_effect=SystemExit(1)))

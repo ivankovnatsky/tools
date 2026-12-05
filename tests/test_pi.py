@@ -135,6 +135,38 @@ class PiInstallTest(unittest.TestCase):
             self.assertEqual(commands_run, [[str(pi_bin), "install", "npm:pkg@2.0.0"]])
             self.assertEqual(state["pi"]["packages"]["npm:pkg"]["version"], "2.0.0")
 
+    def _failing(self, packages, state):
+        commands_run = []
+
+        def fake_run(cmd, env=None, cwd=None):
+            commands_run.append(cmd)
+            return 1, "", "boom"
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pi_bin = Path(temp_dir) / "pi"
+            pi_bin.touch()
+            with mock.patch.object(pi_mod, "run_command", fake_run):
+                result = install_pi_packages(packages, {"piCli": str(pi_bin)}, state)
+        self.assertFalse(result)
+        return [cmd[1:] for cmd in commands_run]
+
+    def test_failed_install_is_not_recorded(self):
+        state = {}
+        self.assertEqual(self._failing({"npm:pkg": {}}, state), [["install", "npm:pkg"]])
+        self.assertNotIn("npm:pkg", state.get("pi", {}).get("packages", {}))
+
+    def test_failed_update_keeps_old_version(self):
+        old = {"installed": True, "version": "1.0.0", "source": ""}
+        state = {"pi": {"packages": {"npm:pkg": dict(old)}}}
+        commands = self._failing({"npm:pkg": {"version": "2.0.0"}}, state)
+        self.assertEqual(commands, [["install", "npm:pkg@2.0.0"]])
+        self.assertEqual(state["pi"]["packages"]["npm:pkg"], old)
+
+    def test_failed_remove_stays_tracked(self):
+        state = {"pi": {"packages": {"npm:old": {"installed": True, "version": "latest"}}}}
+        self.assertEqual(self._failing({}, state), [["remove", "npm:old"]])
+        self.assertIn("npm:old", state["pi"]["packages"])
+
     def test_missing_pi_cli_fails_cleanly(self):
         paths = {"piCli": "/nonexistent/pi"}
         state = {}
