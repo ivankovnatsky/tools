@@ -51,7 +51,14 @@ class UvInstallTest(unittest.TestCase):
             self.assertTrue(install_uv_packages(packages, PATHS, state))
         cmd = run.call_args[0][0]
         self.assertEqual(
-            cmd, ["/uv/uv", "tool", "install", f"{REPO}@abc#subdirectory=packages/gh-pr"]
+            cmd,
+            [
+                "/uv/uv",
+                "tool",
+                "install",
+                f"{REPO}@abc#subdirectory=packages/gh-pr",
+                "--managed-python",
+            ],
         )
         self.assertEqual(state["uv"]["packages"]["gh-pr"]["source"], source)
         self.assertEqual(state["uv"]["packages"]["gh-pr"]["commit"], "abc")
@@ -94,8 +101,76 @@ class UvBinaryTest(unittest.TestCase):
                 self.assertTrue(install_uv_packages(packages, paths, state))
             self.assertEqual(
                 [c.args[0] for c in run.call_args_list],
-                [["/uv/uv", "tool", "install", "osxphotos", "--force"]],
+                [["/uv/uv", "tool", "install", "osxphotos", "--force", "--managed-python"]],
             )
+
+
+class UvVenvPythonTest(unittest.TestCase):
+    NIX_HOME = "/nix/store/abc-python3-3.13.9/bin"
+
+    def _run(self, homes, packages):
+        """(preview rows, install commands) with venvs whose pyvenv.cfg home is ``homes``."""
+        with tempfile.TemporaryDirectory() as tool_dir:
+            for name, home in homes.items():
+                (Path(tool_dir) / name).mkdir()
+                (Path(tool_dir) / name / "pyvenv.cfg").write_text(f"home = {home}\nuv = 0.11\n")
+            paths = {**PATHS, "uvToolDir": tool_dir}
+            state = {"uv": {"context": f"/bin|{tool_dir}", "packages": {}}}
+            for pkg in packages:
+                state["uv"]["packages"][pkg] = {
+                    "installed": True,
+                    "version": "latest",
+                    "source": "",
+                }
+            real_isdir = os.path.isdir
+            nix_exists = mock.patch(
+                "tools.user.uv.os.path.isdir",
+                side_effect=lambda p: p == self.NIX_HOME or real_isdir(p),
+            )
+            with nix_exists:
+                changes = _diff_uv(packages, paths, state)
+                with mock.patch("tools.user.uv.run_command", return_value=(0, "", "")) as run:
+                    self.assertTrue(install_uv_packages(packages, paths, state))
+        return changes, [c.args[0] for c in run.call_args_list]
+
+    def test_live_nix_python_is_reinstalled_on_managed_python(self):
+        with tempfile.TemporaryDirectory() as live:
+            changes, cmds = self._run({"ok": live, "nix": self.NIX_HOME}, {"ok": {}, "nix": {}})
+        self.assertEqual(changes, ["  ~ reinstall nix (venv python missing or in /nix/store)"])
+        self.assertEqual(
+            cmds, [["/uv/uv", "tool", "install", "nix", "--force", "--managed-python"]]
+        )
+
+    def test_missing_python_is_reinstalled_and_no_venv_is_left_alone(self):
+        changes, cmds = self._run({"gone": "/nonexistent/python/bin"}, {"gone": {}, "no-venv": {}})
+        self.assertEqual(changes, ["  ~ reinstall gone (venv python missing or in /nix/store)"])
+        self.assertEqual(
+            cmds, [["/uv/uv", "tool", "install", "gone", "--force", "--managed-python"]]
+        )
+
+    def test_venv_dir_uses_normalized_package_name(self):
+        changes, cmds = self._run({"foo-bar-baz": self.NIX_HOME}, {"Foo_Bar.baz": {}})
+        self.assertEqual(
+            cmds, [["/uv/uv", "tool", "install", "Foo_Bar.baz", "--force", "--managed-python"]]
+        )
+
+    def test_inherited_python_preference_does_not_reach_uv(self):
+        inherited = {"UV_PYTHON_PREFERENCE": "only-managed", "UV_NO_MANAGED_PYTHON": "1"}
+        with (
+            mock.patch.dict(os.environ, inherited),
+            mock.patch("tools.user.uv.run_command", return_value=(0, "", "")) as run,
+        ):
+            self.assertTrue(install_uv_packages({"ruff": {}}, PATHS, {}))
+        env = run.call_args.args[1]
+        self.assertNotIn("UV_PYTHON_PREFERENCE", env)
+        self.assertNotIn("UV_NO_MANAGED_PYTHON", env)
+
+    def test_fresh_install_uses_managed_python(self):
+        with mock.patch("tools.user.uv.run_command", return_value=(0, "", "")) as run:
+            self.assertTrue(install_uv_packages({"ruff": {}}, PATHS, {}))
+        self.assertEqual(
+            run.call_args.args[0], ["/uv/uv", "tool", "install", "ruff", "--managed-python"]
+        )
 
 
 class UvUpdateTest(unittest.TestCase):
@@ -203,14 +278,18 @@ class UvFilesTakeoverTest(unittest.TestCase):
         self.assertTrue(ok)
         trash.assert_called_once_with(self.target)
         self.assertEqual(self.state["files"], {})
-        self.assertEqual(cmds, [["/uv/uv", "tool", "install", "claude-statusline"]])
+        self.assertEqual(
+            cmds, [["/uv/uv", "tool", "install", "claude-statusline", "--managed-python"]]
+        )
 
     def test_still_declared_is_left_alone(self):
         ok, trash, cmds = self.deploy(declared=[self.target], rc=2)
         self.assertFalse(ok)
         trash.assert_not_called()
         self.assertIn(self.target, self.state["files"])
-        self.assertEqual(cmds, [["/uv/uv", "tool", "install", "claude-statusline"]])
+        self.assertEqual(
+            cmds, [["/uv/uv", "tool", "install", "claude-statusline", "--managed-python"]]
+        )
 
     def test_edited_copy_is_left_alone(self):
         Path(self.target).write_text("#!/bin/sh\necho mine\n")
@@ -222,7 +301,9 @@ class UvFilesTakeoverTest(unittest.TestCase):
         self.state = {}
         _, trash, cmds = self.deploy(rc=2)
         trash.assert_not_called()
-        self.assertEqual(cmds, [["/uv/uv", "tool", "install", "claude-statusline"]])
+        self.assertEqual(
+            cmds, [["/uv/uv", "tool", "install", "claude-statusline", "--managed-python"]]
+        )
 
     def test_path_links_manage_is_left_alone(self):
         conflicts = mock.Mock(**{"managed_reason.return_value": "inside a links target"})
@@ -323,8 +404,8 @@ class UvToolDirMovedTest(unittest.TestCase):
         self.assertEqual(
             [c.args[0] for c in run.call_args_list],
             [
-                ["/uv/uv", "tool", "install", "ruff", "--force"],
-                ["/uv/uv", "tool", "install", "foreign"],
+                ["/uv/uv", "tool", "install", "ruff", "--force", "--managed-python"],
+                ["/uv/uv", "tool", "install", "foreign", "--managed-python"],
             ],
         )
         self.assertEqual(state["uv"]["context"], f"{bin_dir}|{new}")
@@ -339,7 +420,7 @@ class UvToolDirMovedTest(unittest.TestCase):
             packages = {"ruff": {"binary": "ruff"}}
             state = {"uv": {"context": f"{bin_dir}|{old}", "packages": {"ruff": {}}}}
             paths = {"uv": "/uv", "uvBin": bin_dir, "uvToolDir": new}
-            force = ["/uv/uv", "tool", "install", "ruff", "--force"]
+            force = ["/uv/uv", "tool", "install", "ruff", "--force", "--managed-python"]
             with mock.patch("tools.user.uv.run_command", return_value=(1, "", "x")) as run:
                 self.assertFalse(install_uv_packages(packages, paths, state))
             self.assertEqual(run.call_args.args[0], force)
@@ -375,7 +456,9 @@ class UvToolDirMovedTest(unittest.TestCase):
             paths = {"uv": "/uv", "uvBin": bin_dir, "uvToolDir": tools}
             with mock.patch("tools.user.uv.run_command", return_value=(0, "", "")) as run:
                 self.assertTrue(install_uv_packages(packages, paths, state))
-        self.assertEqual(run.call_args.args[0], ["/uv/uv", "tool", "install", "ruff"])
+        self.assertEqual(
+            run.call_args.args[0], ["/uv/uv", "tool", "install", "ruff", "--managed-python"]
+        )
         self.assertNotIn("oldToolDirs", state["uv"])
 
 

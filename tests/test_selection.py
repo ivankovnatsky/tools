@@ -199,7 +199,7 @@ class DeployTest(unittest.TestCase):
         with mock.patch("tools.user.uv.run_command", side_effect=ok) as run:
             self.assertTrue(self.deploy(config, only, update=True))
         cmds = [c.args[0][1:] for c in run.call_args_list]
-        self.assertEqual(cmds, [["tool", "install", "new"]])
+        self.assertEqual(cmds, [["tool", "install", "new", "--managed-python"]])
         packages = self.state()["uv"]["packages"]
         self.assertEqual(packages["kept"], before["kept"])
         self.assertEqual(packages["gone"], before["gone"])

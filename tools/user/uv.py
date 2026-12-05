@@ -1,4 +1,5 @@
 import os
+import re
 from typing import Dict, Optional
 
 from tools.log import Color, debug, log
@@ -50,6 +51,23 @@ def _links_into(path: str, tool_dir: str) -> bool:
         return False
     root = os.path.join(os.path.realpath(os.path.expanduser(tool_dir)), "")
     return os.path.realpath(path).startswith(root)
+
+
+def _venv_python_stale(pkg: str, tool_dir: str) -> bool:
+    """The tool venv's base interpreter is gone or in /nix/store (nix-gc deletes it)."""
+    name = re.sub(r"[-_.]+", "-", pkg).lower()
+    cfg = os.path.join(os.path.expanduser(tool_dir), name, "pyvenv.cfg")
+    try:
+        with open(cfg) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        key, sep, value = line.partition("=")
+        if sep and key.strip() == "home":
+            home = value.strip()
+            return home.startswith("/nix/store/") or not os.path.isdir(home)
+    return False
 
 
 def _real_dir(path: str) -> str:
@@ -123,6 +141,8 @@ def plan_installs(
             actions.append((pkg, "update"))
         elif paths.get("uvBin") and binary_missing(pkg_info, paths["uvBin"]):
             actions.append((pkg, "reinstall"))
+        elif paths.get("uvToolDir") and _venv_python_stale(pkg, paths["uvToolDir"]):
+            actions.append((pkg, "python"))
         elif update and pkg_unpinned(pkg_info):
             actions.append((pkg, "upgrade"))
     units, unit_errors = secrets_flow.parse_package_units("uv", packages)
@@ -194,6 +214,9 @@ def install_uv_packages(
     env["UV_TOOL_BIN_DIR"] = paths["uvBin"]
     env["UV_TOOL_DIR"] = paths["uvToolDir"]
     env["UV_LINK_MODE"] = "copy"
+    # uv exits 2 when --managed-python meets UV_PYTHON_PREFERENCE.
+    for var in ("UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
+        env.pop(var, None)
 
     # CLEANUP: uv tool uninstall is keyed by package name. Keep failed removals
     # tracked so the next run retries them.
@@ -241,10 +264,12 @@ def install_uv_packages(
                 if released:
                     log(f"Deleted {path}: uv now installs it", Color.YELLOW)
             cmd = [f"{paths['uv']}/uv", "tool", "install", spec]
-            # Force reinstall if already present (version changed or binary gone),
+            # Force reinstall if already present (version changed, binary or python gone),
             # or over an entry point the old tool dir left behind.
             if pkg in state_packages or pkg in p["force"]:
                 cmd.append("--force")
+            # The nix-built tools wrapper puts its /nix/store python first on PATH.
+            cmd.append("--managed-python")
             returncode, _, stderr = run_command(cmd, env)
             if returncode != 0:
                 log(f"Failed to install UV package {spec}: {stderr}", Color.RED)

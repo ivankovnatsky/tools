@@ -133,6 +133,8 @@ def _action_rows(section: str, p: Dict, packages: Dict, pkg: str, kind: str, by_
         row = f"  ~ update {pkg}"
     elif kind == "reinstall":
         row = f"  ~ reinstall {pkg} (binary {pkg_info['binary']} missing)"
+    elif kind == "python":
+        row = f"  ~ reinstall {pkg} (venv python missing or in /nix/store)"
     elif kind == "relocate":
         row = f"  ~ reinstall {pkg} ({section} install dir changed)"
     else:
