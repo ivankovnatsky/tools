@@ -215,14 +215,15 @@ def _validate_targets(targets, where: str) -> Tuple[List[str], List[str]]:
 
 
 def resolve(
-    skills_config: Dict, config_dir: str
+    skills_config: Dict, config_dir: str, stale_ok: bool = False
 ) -> Tuple[Dict[str, Tuple[str, str]], List[str], List[str]]:
     """Resolve the desired install set from config and on-disk sources.
 
     Returns (desired, errors, pending):
       desired  dest_dir -> (skill_id, source_dir)
       errors   human-readable config problems
-      pending  enable entries whose git source is not fetched yet
+      pending  enable entries whose git source is not fetched yet; with ``stale_ok``,
+               also those a cached git source lacks (the next sync may bring them)
     """
     errors: List[str] = []
     pending: List[str] = []
@@ -290,16 +291,23 @@ def resolve(
             pending.append(skill)
             continue
 
+        stale = stale_ok and bool(sources[source_name].get("url"))
         if rel == "*":
             if "as" in entry:
                 errors.append(f"{skill}: `as` cannot be used with '*'")
                 continue
             matches = sorted(catalog.items())
             if not matches:
-                errors.append(f"{skill}: source has no skills")
+                if stale:
+                    pending.append(skill)
+                else:
+                    errors.append(f"{skill}: source has no skills")
                 continue
         elif rel in catalog:
             matches = [(rel, catalog[rel])]
+        elif stale:
+            pending.append(skill)
+            continue
         else:
             errors.append(f"{skill}: no SKILL.md found at that path")
             continue

@@ -314,7 +314,7 @@ def check_platform_sections(config: Dict[str, Any], platform: Optional[str] = No
         )
 
 
-HOOK_KEYS = ("onChange", "onUpdate", "postInstall", "build")
+HOOK_KEYS = ("onChange", "onUpdate", "postInstall")
 _RM = re.compile(r"(?:^|[;&|(`\n])\s*(?:\S*/)?rm(?:\s|$)")
 
 

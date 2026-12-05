@@ -95,6 +95,7 @@ from tools.user.users import has_work as users_has_work
 from tools.user.users import install_users
 from tools.user.uv import install_uv_packages
 from tools.util import PACKAGE_SECTION_KEYS, checked_section
+from tools.validate import section_errors
 from tools.watch import is_excluded, is_watched, log_files, run_in_tmux, snapshot, watch_loop, wlog
 
 
@@ -1324,7 +1325,7 @@ def apply(config, scope, only, approve, update):
     "itself, else the file's directory).",
 )
 def validate(configs, platform, config_dir):
-    """Check config files load and validate, without reading the system."""
+    """Check config files load and validate, without running commands or writing."""
     failed = 0
     for path in configs:
         try:
@@ -1336,6 +1337,12 @@ def validate(configs, platform, config_dir):
             base = os.path.abspath(config_dir) if config_dir else _resolve_config_dir([path])
             resolved = resolve_config(loaded, base)
             held = null_section_errors(resolved)
+            target = platform or ("linux" if sys.platform.startswith("linux") else sys.platform)
+            held.update(
+                (s, [e if e.startswith((f"{s}:", f"{s}.")) else f"{s}: {e}" for e in errs])
+                for s, errs in section_errors(resolved, base, target).items()
+                if s not in held
+            )
             if held:
                 raise ConfigError("; ".join(e for errs in held.values() for e in errs))
         except (ConfigError, OSError, TypeError, ValueError) as exc:

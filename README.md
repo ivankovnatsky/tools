@@ -11,6 +11,7 @@ reconciled from a YAML/JSON/TOML config against a local state file.
 tools diff   [--config PATH]... [--scope SECTION]... [--only SECTION:NAME]...   # dry-run preview
 tools deploy [--config PATH]... [--scope SECTION]... [--only SECTION:NAME]... [--approve] [--update]
 tools watch  --config PATH... [--scope SECTION]... [--only SECTION:NAME]... [--approve]   # see Watch
+tools validate CONFIG... [--platform darwin|linux] [--config-dir DIR]          # see Validate
 ```
 
 - `tools diff` shows what deploy would change and **exits 1 when changes are
@@ -54,7 +55,24 @@ tools watch  --config PATH... [--scope SECTION]... [--only SECTION:NAME]... [--a
 
 Sections: `bun`, `npm`, `uv`, `go`, `cargo`, `pi`, `mcp`, `curlShell`, `gitRepos`,
 `sops`, `templates`, `files`, `fetch`, `env`, `skills`, `links`, `brew`,
-`ollamaModels`, `flatpak`, `pacman`, `launchd`, `defaults`, `dock`, `mgmt`.
+`ollamaModels`, `flatpak`, `pacman`, `settingsctl`, `users`, `plist`, `launchd`,
+`systemd`, `defaults`, `dock`, `mgmt`, `nixDarwin`.
+
+### Validate
+
+`tools validate` checks each config file or directory on its own: it loads,
+merges and resolves placeholders, then runs every section's config checks for
+`--platform` (default: this machine's), the same ones deploy runs before it
+holds a section. It runs no commands, decrypts no sops file and reads no state;
+it does read the files a section points at (`files` sources, template files,
+local `skills` sources), which must exist, except a missing absolute `files`
+source outside the config dir and `${toolsPath}` (built or provided on the
+host); a `skills` url source not yet in the cache is pending, not an error.
+Which `files` entries are system entries is judged from the target paths on
+the machine running it. It prints `ok` or `FAIL` with the
+errors per argument and exits 1 when any fails. Relative sources resolve
+against `--config-dir`, else the directory argument itself or the file's
+directory.
 
 ### Single items (`--only`)
 
@@ -111,7 +129,7 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
   config resolution, the user's state file, `HOME`/`USER`/`LOGNAME`/`SHELL`
   from the user's account, no `TMPDIR` or `SUDO_*` variables.
 - Then, as root, in this order (`ROOT_SECTIONS` in `tools/privilege.py`):
-  `nixDarwin`, `files` entries the user cannot write, `users` login shells,
+  `nixDarwin`, `pacman`, `files` entries the user cannot write, `users` login shells,
   `sops` secrets and `templates` the user cannot write, `settingsctl` host
   settings, then those files' and templates' `onChange` hooks, then
   `launchd` daemons, `systemd` system units and `defaults` `system:` keys. Their records go under `root` in the user's state file, saved by a
@@ -133,7 +151,7 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
   dropped child) and one prompt covers both. A failed phase stops the root
   phase and `mgmt` after it; agents still run, as in a plain deploy. A failure
   in any exits non-zero.
-- `--scope` restricts both phases; a scope without `files`, `launchd`, `systemd`,
+- `--scope` restricts both phases; a scope without `nixDarwin`, `files`, `launchd`, `systemd`,
   `defaults`, `settingsctl`, `users`, `pacman`, `sops` or `templates` skips the root phase. `sudo tools diff` shows both diffs the same way.
   `watch` refuses root.
 - Without sudo, `deploy` runs only the user part and prints one note per
@@ -429,6 +447,7 @@ sops:
   age:
     keyFile: ~/.config/sops/age/keys.txt
     sshKeyPaths: [~/.ssh/id_ed25519] # age1 recipients via in-process conversion; ssh-ed25519 only for the first readable key
+    generateSshKey: true # default false
   secretsDir: ~/.local/state/tools/secrets # default; must be absolute after ~ expansion
   defaultSopsFile: secrets/default.yaml # relative to the first --config path; absolute and ~ work
   defaultSopsFormat: yaml # default
@@ -456,6 +475,10 @@ sops:
 - An existing file with different content is replaced; one tools did not write, or that changed since, is moved aside first (see Ownership).
 - One secret's path may not contain another's (`a` vs `a/b`).
 - A whole-file secret (`key: ""`) is decrypted with input and output type set to its `format`, as sops-nix does.
+- `age.generateSshKey: true` creates the first `sshKeyPaths` entry with
+  `ssh-keygen -t ed25519` (no passphrase) when it does not exist, before
+  anything decrypts, and logs its age recipient to add to `.sops.yaml`. An
+  existing key is never touched. `tools diff` shows it as `+ generate ssh key`.
 - An `sshKeyPaths` key that can't be read or converted is skipped with a warning, as in sops-nix. Conversion is done in Python with the same result as `ssh-to-age -private-key` (no external binary); only unencrypted OpenSSH ed25519 keys convert. The converted key is never written to disk.
 - A secret or template whose `path` the user cannot write (nearest existing
   directory, as for `files` system entries), e.g. `/etc/credstore/token`, is a
@@ -1465,6 +1488,27 @@ plist:
   key changed by hand since tools wrote it, or whose file is gone, is left as
   is and forgotten. Runs as the user.
 
+## nixDarwin
+
+`nixDarwin:` takes a Mac over from nix-darwin by removing what it and
+home-manager left behind. macOS only.
+
+```yaml
+nixDarwin:
+  takeOver: true # default false: nothing is read or changed
+```
+
+- As root (`sudo tools deploy`, first in the root phase): daemons in
+  `/Library/LaunchDaemons` that run from `/nix/store` are booted out and
+  deleted, except nix-darwin's Nix daemon (`org.nixos.nix-daemon`). Each `/etc`
+  symlink into `/etc/static` is replaced by its `<path>.before-nix-darwin` (or
+  deleted when there is none), then `/etc/static` itself.
+- As the user, before `launchd`: agents in `~/Library/LaunchAgents` that run
+  from `/nix/store`, so tools' jobs with the same labels can be created.
+- Jobs tools tracks in state are never touched; Determinate Nix's daemons do
+  not run from `/nix/store` and are left alone. Nothing is recorded in state:
+  once nothing is left the section is a no-op.
+
 ## mgmt
 
 `mgmt:` configures running services by running their standalone packages
@@ -1556,7 +1600,7 @@ trash tool the removal fails and the entry stays tracked. Root never uses its
 own Trash: under `sudo tools deploy` root-owned files (daemon plists) are
 deleted outright under the same edited-file rule, and a `users` home with
 `trashHome` is renamed beside itself for deletion by hand. Empty directories tools created are removed
-directly. A hook (`onChange`, `onUpdate`, `postInstall`, `build`) that runs
+directly. A hook (`onChange`, `onUpdate`, `postInstall`) that runs
 `rm` gets a config warning suggesting `trash`. Package managers' own uninstalls
 (`brew`, `npm`, `uv`, `bun`, `pi`, `cargo`, `flatpak`, `ollama rm`) and a
 `curlShell` `uninstall` command are run as declared.

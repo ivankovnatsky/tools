@@ -4,7 +4,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from typing import Dict, List, NamedTuple, Optional, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from tools import privilege
 from tools.fsutil import (
@@ -625,7 +625,10 @@ def source_paths(entries, config_dir: str) -> List[str]:
 
 
 def _resolve_entries(
-    entries: List[Dict[str, object]], config_dir: str, system: bool = False
+    entries: List[Dict[str, object]],
+    config_dir: str,
+    system: bool = False,
+    missing_ok: Callable[[str], bool] = lambda path: False,
 ) -> Tuple[List[Entry], List[str]]:
     """Expand a `files:` config into a flat list of `Entry`.
 
@@ -649,6 +652,9 @@ def _resolve_entries(
     (``source``, ``target``, ``mode?``, ``secrets?``, ``onChange?`` run as root),
     deployed only by root (`sudo tools deploy`). ``system`` selects which kind is
     resolved; the other kind is still validated.
+
+    A missing source whose configured spelling ``missing_ok`` accepts is dropped
+    without an error.
 
     Returns (resolved, errors). `resolved` is deduped by target, last-write-wins.
     `errors` contains human-readable messages about malformed entries.
@@ -758,15 +764,16 @@ def _resolve_entries(
 
         if "dir" in entry:
             source_dir = _entry_source(entry, config_dir)
-            if not os.path.isdir(source_dir):
-                errors.append(f"source directory not found: {entry['dir']}")
-                continue
             base = home
             if "target" in entry:
                 base = os.path.normpath(os.path.expanduser(str(entry["target"])))
                 if not os.path.isabs(base):
                     errors.append(f"a dir entry's target must be absolute or ~/: {entry!r}")
                     continue
+            if not os.path.isdir(source_dir):
+                if not missing_ok(str(entry["dir"])):
+                    errors.append(f"source directory not found: {entry['dir']}")
+                continue
             tree: List[Entry] = []
             for root, dirs, names in os.walk(source_dir):
                 dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
@@ -800,7 +807,8 @@ def _resolve_entries(
             source = _entry_source(entry, config_dir)
             target = os.path.normpath(os.path.expanduser(str(entry["target"])))
             if not os.path.isfile(source):
-                errors.append(f"source not found: {entry['source']}")
+                if not missing_ok(str(entry["source"])):
+                    errors.append(f"source not found: {entry['source']}")
                 continue
             file_pairs.append(
                 Entry(

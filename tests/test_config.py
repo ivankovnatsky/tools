@@ -592,7 +592,7 @@ class RmHookWarningsTest(unittest.TestCase):
 
     def test_never_echoes_values_or_scans_template_content(self):
         cfg = {
-            "templates": {"t": {"secrets": True, "content": {"build": "rm hunter2"}}},
+            "templates": {"t": {"secrets": True, "content": {"onChange": "rm hunter2"}}},
             "files": [{"target": "a", "onChange": "rm hunter2"}],
         }
         warnings = config_mod.rm_hook_warnings(cfg)
