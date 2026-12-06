@@ -23,14 +23,16 @@ Config shape::
 Every command runs as `settings --no-state ...`, so settingsctl keeps no state of its
 own; state.json under `settingsctl` records what tools granted. A privacy list with
 names not recorded as granted reads the pane (`settings <pane> list --json`) and enables the
-ones not on; login items are read with `settings login list` every run and missing
-ones added with `settings login add`. A recorded name that leaves its list (or the key
-or section goes, or the list is `[]`) is revoked: `settings <pane> revoke` for privacy
-panes, `settings login remove` per login item. Names tools never recorded are left
-alone. The record lists every name tools granted or tried to grant, so revokes cover
-them all; `settingsctl.unconfirmed` holds the ones a failed step left unverified, which
-count as not granted until a live read or an apply confirms them. Names whose revoke
-failed stay recorded. An unreadable login item list fails the section.
+ones not on; login items are read with `settings login list --json` every run and missing
+ones added with `settings login add`. A name matches any item with that name; an app path
+only an item at that path, and same-name items elsewhere are removed by path first. A
+recorded name that leaves its list (or the key or section goes, or the list is `[]`) is
+revoked: `settings <pane> revoke` for privacy panes, `settings login remove` per login
+item. Names tools never recorded are left alone. The record lists every name tools
+granted or tried to grant, so revokes cover them all; `settingsctl.unconfirmed` holds
+the ones a failed step left unverified, which count as not granted until a live read or
+an apply confirms them. Names whose revoke failed stay recorded. An unreadable login item
+list fails the section.
 
 `appearanceInit` runs `settings appearance --init` once and records it. `scalingInit`
 and `locationInit` run `settings scaling --init` and `settings location --init` on every
@@ -62,7 +64,7 @@ import pwd
 import shutil
 import sys
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from tools import privilege
 from tools.log import Color, log
@@ -357,13 +359,29 @@ def plan_root(
     return todo, errors
 
 
-def _login_items(runner: Runner) -> List[str]:
-    """Current login item names; RuntimeError when they cannot be read."""
+def _login_items(runner: Runner) -> List[Tuple[str, Optional[str]]]:
+    """Current login items as (name, path); RuntimeError when they cannot be read. Paths
+    are None from a `settings` too old for `login list --json`, which lists names only."""
+    rc, stdout, stderr = runner.call("login", "list", "--json")
+    if rc == 0:
+        try:
+            items = json.loads(stdout)["items"]
+        except (ValueError, TypeError, KeyError) as e:
+            raise RuntimeError(f"settings login list: not the expected JSON: {e}") from e
+        if not isinstance(items, list):
+            raise RuntimeError("settings login list: expected a JSON list of items")
+        return [
+            (i["name"], i.get("path") if isinstance(i.get("path"), str) else None)
+            for i in items
+            if isinstance(i, dict) and isinstance(i.get("name"), str)
+        ]
+    if "No such option" not in (stderr or ""):
+        raise RuntimeError(f"settings login list: {(stderr or stdout).strip() or rc}")
     rc, stdout, stderr = runner.call("login", "list")
     if rc != 0:
         raise RuntimeError(f"settings login list: {(stderr or stdout).strip() or rc}")
     lines = [line.strip() for line in stdout.splitlines() if line.strip()]
-    return [] if lines == ["No login items found."] else lines
+    return [] if lines == ["No login items found."] else [(n, None) for n in lines]
 
 
 def _read(key: str, runner: Optional[Runner]) -> Optional[Tuple[set, set]]:
@@ -372,7 +390,7 @@ def _read(key: str, runner: Optional[Runner]) -> Optional[Tuple[set, set]]:
         return None
     if key == "loginItems":
         try:
-            items = set(_login_items(runner))
+            items = {name for name, _ in _login_items(runner)}
         except RuntimeError:
             return None
         return items, items
@@ -437,10 +455,82 @@ class ListStep:
     args: List[str]
     revoke: List[str]
     grant: List[str]
+    # args of a step that must succeed first, else this one is skipped
+    after: Optional[List[str]] = None
 
 
 def _step(key: str, sign: str, args: List[str], revoke: List[str], grant: List[str]) -> ListStep:
     return ListStep(key, f"  {sign} settings {_shown(args)}", args, revoke, grant)
+
+
+def _expand(path: str) -> str:
+    """``~`` as the passwd home of the user tools runs as, not $HOME (see _env)."""
+    if path == "~" or path.startswith("~/"):
+        return pwd.getpwuid(os.getuid()).pw_dir + path[1:]
+    return os.path.expanduser(path)
+
+
+def _norm(path: str) -> str:
+    """Resolved, so an app behind a symlinked folder (~/Applications/Home Manager Apps
+    into /nix/store) matches whichever path System Events lists."""
+    return os.path.realpath(_expand(path))
+
+
+def _app_exists(path: str) -> bool:
+    return os.path.exists(_expand(path))
+
+
+def _login_steps(
+    app: str, current: List[Tuple[str, Optional[str]]], declared: Set[str]
+) -> List[ListStep]:
+    """Steps that make ``app`` a login item. A name matches any item with that name; a
+    path matches only an item at that path, and same-name items at undeclared paths (a
+    stale copy, say in ~/Applications/Home Manager Apps) are removed once the add
+    succeeded, and only while the declared app exists. Items without a known path match
+    by name."""
+    name = _name("loginItems", app)
+    if "/" not in app:
+        return [] if any(n == name for n, _ in current) else [_add_step(app)]
+    want = _norm(app)
+    present = any(p is not None and _norm(p) == want for _, p in current)
+    stale = sorted(
+        {p for n, p in current if n == name and p is not None and _norm(p) not in declared}
+    )
+    if stale and not _app_exists(app):
+        log(f"settingsctl: {app} is missing; keeping login item(s) {stale}", Color.YELLOW)
+        return []
+    remove = [_step("loginItems", "-", ["login", "remove", p], [], []) for p in stale]
+    if present or (not stale and any(n == name and p is None for n, p in current)):
+        return remove
+    add = _add_step(app)
+    for step in remove:
+        step.after = add.args
+    return [add] + remove
+
+
+def _revoke_steps(
+    name: str, current: Optional[List[Tuple[str, Optional[str]]]], declared: Set[str]
+) -> List[ListStep]:
+    """Remove a dropped login item: by name when the live list is unknown or has one
+    item of that name, else each such item by its path, so same-name items at several
+    paths all go. Declared paths are never removed."""
+    matching = [p for n, p in (current or []) if n == name]
+    single = len(matching) == 1 and (matching[0] is None or _norm(matching[0]) not in declared)
+    if current is None or single:
+        return [_step("loginItems", "-", ["login", "remove", name], [name], [])]
+    paths = sorted({p for n, p in current if n == name and p is not None})
+    steps = [
+        _step("loginItems", "-", ["login", "remove", p], [name], [])
+        for p in paths
+        if _norm(p) not in declared
+    ]
+    if any(n == name and p is None for n, p in current):
+        steps.append(_step("loginItems", "-", ["login", "remove", name], [name], []))
+    return steps
+
+
+def _add_step(app: str) -> ListStep:
+    return _step("loginItems", "+", ["login", "add", app], [], [_name("loginItems", app)])
 
 
 def plan_lists(
@@ -465,17 +555,21 @@ def plan_lists(
             current = None
             if runner:
                 try:
-                    current = set(_login_items(runner))
+                    current = _login_items(runner)
                 except RuntimeError as e:
                     errors.append(f"loginItems: {e}")
-            known = granted if current is None else current
-            for app in apps:
-                name = _name(key, app)
-                if name not in known:
-                    steps.append(_step(key, "+", ["login", "add", app], [], [name]))
+            declared = {_norm(a) for a in apps if "/" in a}
+            if current is None:
+                steps += [_add_step(a) for a in apps if _name(key, a) not in granted]
+            else:
+                for app in apps:
+                    steps += [
+                        step
+                        for step in _login_steps(app, current, declared)
+                        if step.args not in [s.args for s in steps]
+                    ]
             for name in dropped:
-                if current is None or name in current:
-                    steps.append(_step(key, "-", ["login", "remove", name], [name], []))
+                steps += _revoke_steps(name, current, declared if current is not None else set())
             continue
         pending = [a for a in apps if _name(key, a) not in granted]
         if pending:
@@ -1044,7 +1138,17 @@ def install_settingsctl(
     _store_previous(state, prev)
     for err in read_errors:
         log(f"settingsctl: {err}", Color.RED)
-    results = [(step, _apply(runner, [(step.row, step.args)])) for step in plan]
+    results: List[Tuple[ListStep, bool]] = []
+    failed: List[List[str]] = []
+    for step in plan:
+        if step.after is not None and step.after in failed:
+            log(f"settingsctl: skipping settings {_shown(step.args)}: its add failed", Color.YELLOW)
+            ok = False
+        else:
+            ok = _apply(runner, [(step.row, step.args)])
+        results.append((step, ok))
+        if not ok:
+            failed.append(step.args)
     success = all(ok for _step, ok in results)
     for row, args in todo:
         ok = _apply(runner, [(row, args)])

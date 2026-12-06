@@ -69,7 +69,9 @@ class PlanTest(unittest.TestCase):
         )
 
     def plan(self, root=True, state=None):
-        return nix_darwin.plan(root, state, etc=self.etc, daemons=self.jobs, agents=self.jobs)
+        return nix_darwin.plan(
+            root, state, etc=self.etc, daemons=self.jobs, agents=self.jobs, leftover_paths=()
+        )
 
     def test_root_plan(self):
         state = {"launchd": {"services": {"com.example.ours": {}}}}
@@ -158,6 +160,142 @@ class PlanTest(unittest.TestCase):
     def test_off_by_default(self):
         self.assertEqual(nix_darwin.diff_nix_darwin({}, root=True), [])
         self.assertTrue(nix_darwin.install_nix_darwin({"takeOver": False}, root=True))
+
+
+def store_copy(path):
+    """A file with the store's normalized mtime, as rsync --archive copies it."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("x")
+    os.utime(path, (nix_darwin.STORE_MTIME, nix_darwin.STORE_MTIME))
+
+
+class LeftoverTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        self.apps = os.path.join(self.root, "Home Manager Apps")
+        self.fonts = os.path.join(self.root, "HomeManager")
+        self.link = os.path.join(self.root, "Nix Apps")
+        self.version = os.path.join(self.root, ".home-manager-fonts-version")
+        os.makedirs(os.path.join(self.apps, "NextDNS.app", "Contents"))
+        self.store = os.path.join(self.root, "store")
+        os.makedirs(
+            os.path.join(self.store, "h-home-manager-applications", "Applications", "NextDNS.app")
+        )
+        os.symlink("/nix/store/a-x/Applications/X.app", os.path.join(self.apps, "X.app"))
+        with open(os.path.join(self.apps, ".DS_Store"), "w") as f:
+            f.write("finder")
+        store_copy(os.path.join(self.fonts, "truetype", "Hack", "Hack.ttf"))
+        os.symlink("/nix/store/b-system-applications/Applications", self.link)
+        os.symlink("/nix/store/c-home-manager-files/Library/Fonts/v", self.version)
+        self.paths = (
+            (self.apps, "home-manager", "apps"),
+            (self.fonts, "home-manager", "fonts"),
+            (self.link, "nix-darwin", "link"),
+            (self.version, "home-manager", "link"),
+        )
+
+    def plan(self, root=False):
+        return nix_darwin.plan(
+            root,
+            etc=os.path.join(self.root, "etc"),
+            daemons=os.path.join(self.root, "none"),
+            agents=os.path.join(self.root, "none"),
+            leftover_paths=self.paths,
+            store=self.store,
+        )
+
+    def test_known_paths_listed(self):
+        self.assertEqual(
+            [(kind, path) for kind, path, _ in self.plan()],
+            [
+                ("leftover", self.apps),
+                ("leftover", self.fonts),
+                ("leftover", self.link),
+                ("leftover", self.version),
+            ],
+        )
+        rows = [nix_darwin.row(a) for a in self.plan()]
+        self.assertEqual(
+            rows[0], f"  - {self.apps}: home-manager apps copied from /nix/store, move to Trash"
+        )
+        self.assertEqual(rows[2], f"  - {self.link}: nix-darwin link into /nix/store, delete")
+        root_rows = [nix_darwin.row(a) for a in self.plan(root=True)]
+        self.assertTrue(root_rows[0].endswith("copied from /nix/store, delete"))
+
+    def test_default_paths(self):
+        self.assertEqual(
+            [p for p, _, _ in nix_darwin.ROOT_LEFTOVERS],
+            ["/Applications/Nix Apps", "/Library/Fonts/Nix Fonts"],
+        )
+        self.assertIn(
+            "~/Applications/Home Manager Apps", [p for p, _, _ in nix_darwin.USER_LEFTOVERS]
+        )
+
+    def test_foreign_content_left_alone(self):
+        with open(os.path.join(self.apps, "notes.txt"), "w") as f:
+            f.write("mine")
+        with open(os.path.join(self.fonts, "Mine.ttf"), "w") as f:
+            f.write("recent mtime")
+        os.remove(self.link)
+        os.symlink("/opt/homebrew/Applications", self.link)
+        os.remove(self.version)
+        with open(self.version, "w") as f:
+            f.write("a real file")
+        self.assertEqual(self.plan(), [])
+
+    def test_app_without_nix_evidence_keeps_folder(self):
+        os.makedirs(os.path.join(self.apps, "MyOwn.app", "Contents"))
+        self.assertNotIn(self.apps, [p for _, p, _ in self.plan(root=True)])
+
+    def test_nix_darwin_apps_need_store_mtime(self):
+        nix_apps = os.path.join(self.root, "Nix Apps dir")
+        os.makedirs(os.path.join(nix_apps, "NextDNS.app", "Contents"))
+        paths = ((nix_apps, "nix-darwin", "apps"),)
+        found = nix_darwin.leftovers(True, paths, store=self.store)
+        self.assertEqual(found, [])
+        os.utime(os.path.join(nix_apps, "NextDNS.app"), (1, 1))
+        self.assertEqual(
+            [p for _, p, _ in nix_darwin.leftovers(True, paths, self.store)], [nix_apps]
+        )
+
+    def test_app_with_store_mtime_counts(self):
+        own = os.path.join(self.apps, "Copied.app")
+        store_copy(os.path.join(own, "Contents", "Info.plist"))
+        self.assertIn(self.apps, [p for _, p, _ in self.plan(root=True)])
+        os.utime(os.path.join(own, "Contents", "Info.plist"))
+        self.assertNotIn(self.apps, [p for _, p, _ in self.plan(root=True)])
+        os.utime(own, (nix_darwin.STORE_MTIME, nix_darwin.STORE_MTIME))
+        self.assertIn(self.apps, [p for _, p, _ in self.plan(root=True)])
+
+    def test_foreign_symlinks_left_alone(self):
+        os.symlink("/Applications/Safari.app", os.path.join(self.apps, "Safari.app"))
+        os.symlink("/tmp/elsewhere", os.path.join(self.fonts, "elsewhere"))
+        self.assertEqual([p for _, p, _ in self.plan()], [self.link, self.version])
+
+    def test_user_apply_trashes_dirs_and_deletes_links(self):
+        for action in self.plan():
+            self.assertIsNone(nix_darwin._do(action, root=False))
+        for path, _, _ in self.paths:
+            self.assertFalse(os.path.lexists(path))
+        trashed = os.listdir(trash_fake.trash_dir())
+        self.assertTrue(any(n.endswith("%Home Manager Apps") for n in trashed))
+        self.assertTrue(any(n.endswith("%HomeManager") for n in trashed))
+        self.assertEqual(self.plan(), [])
+
+    def test_root_apply_deletes_read_only_copies(self):
+        os.chmod(os.path.join(self.apps, "NextDNS.app", "Contents"), 0o555)
+        os.chmod(os.path.join(self.apps, "NextDNS.app"), 0o555)
+        os.chmod(self.apps, 0o555)
+        actions = self.plan(root=True)
+        with mock.patch.object(nix_darwin.fsutil, "trash", side_effect=AssertionError):
+            for action in actions:
+                self.assertIsNone(nix_darwin._do(action, root=True))
+        for path, _, _ in self.paths:
+            self.assertFalse(os.path.lexists(path))
+        self.assertEqual(self.plan(root=True), [])
 
 
 class OnlyTest(unittest.TestCase):

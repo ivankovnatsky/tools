@@ -1243,8 +1243,12 @@ settingsctl:
 - Lists are additive plus revoke. A privacy list with names not yet recorded
   reads the pane (`settings <pane> list --json`) and enables the configured
   names that are not on; fully recorded lists skip the pane. Login items are
-  read with `settings login list` on every run and missing ones added with
-  `settings login add`. A recorded name dropped from its list, or whose key or
+  read with `settings login list --json` on every run and missing ones added with
+  `settings login add`. A name matches any login item with that name; an app
+  path matches only an item at that path, and a same-name item elsewhere (say a
+  stale copy in `~/Applications/Home Manager Apps`) is removed first with
+  `settings login remove <its path>`. A `settings` too old for `--json` lists
+  names only, so paths match by name. A recorded name dropped from its list, or whose key or
   the whole section goes (`[]` counts as gone), is revoked: `settings
   fulldiskaccess revoke` turns it off, `settings accessibility revoke` removes
   it from the pane, `settings login remove` deletes the login item. Entries
@@ -1579,6 +1583,15 @@ nixDarwin:
   deleted when there is none), then `/etc/static` itself.
 - As the user, before `launchd`: agents in `~/Library/LaunchAgents` that run
   from `/nix/store`, so tools' jobs with the same labels can be created.
+- App and font copies at their known paths go too, only while they hold nothing
+  but what nix made (apps: only links into `/nix/store`, or `.app` copies that
+  keep the store's mtime or, for home-manager's, whose name is in its store env;
+  fonts: only files with the store's mtime or links into it). As root,
+  nix-darwin's `/Applications/Nix Apps` and `/Library/Fonts/Nix Fonts` are
+  deleted (root has no Trash); as the user, home-manager's
+  `~/Applications/Home Manager Apps` and `~/Library/Fonts/HomeManager` go to the
+  Trash, and their links into `/nix/store` are deleted. Anything else there is
+  left alone with a warning.
 - Jobs tools tracks in state are never touched; Determinate Nix's daemons do
   not run from `/nix/store` and are left alone. Nothing is recorded in state:
   once nothing is left the section is a no-op.

@@ -11,7 +11,7 @@ from unittest import mock
 
 import trash_fake
 
-from tools import cli, diff
+from tools import cli, diff, fsutil
 from tools.user import fetch, secrets_flow
 from tools.user.files import _record as files_record
 
@@ -736,7 +736,7 @@ class FetchInstallTest(unittest.TestCase):
         old = os.path.join(self.tmp, "old")
         os.rename(self.app, old)
         os.makedirs(os.path.join(self.app, "Contents"))
-        fetch._force_rmtree(old)
+        fsutil.force_rmtree(old)
         mine = os.path.join(self.app, "Contents", "mine")
         with open(mine, "wb") as f:
             f.write(b"hand")
@@ -784,7 +784,7 @@ class FetchInstallTest(unittest.TestCase):
     def test_missing_result_reinstalled(self):
         raw = self.app_raw()
         self.deploy(raw)
-        fetch._force_rmtree(self.app)
+        fsutil.force_rmtree(self.app)
         self.assertEqual(self.diff(raw), [f"  + fetch {self.app} <- {URL} (install)"])
         self.assertTrue(self.deploy(raw))
         self.assertTrue(os.path.isdir(self.app))
@@ -792,7 +792,7 @@ class FetchInstallTest(unittest.TestCase):
     def test_type_change_moved_aside(self):
         raw = self.app_raw()
         self.deploy(raw)
-        fetch._force_rmtree(self.app)
+        fsutil.force_rmtree(self.app)
         with open(self.app, "wb") as f:
             f.write(b"x")
         self.assertEqual(
@@ -912,7 +912,7 @@ class FetchInstallTest(unittest.TestCase):
                 self.assertEqual(self.diff({}), keep)
                 self.assertTrue(self.deploy({}))
                 self.assertTrue(os.path.isdir(self.app))
-                fetch._force_rmtree(self.app)
+                fsutil.force_rmtree(self.app)
                 self.state["fetch"]["installed"].clear()
 
     def test_diff_never_runs_script_or_downloads(self):

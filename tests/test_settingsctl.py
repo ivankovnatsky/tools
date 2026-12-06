@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from unittest import mock
@@ -16,12 +17,19 @@ S = "/bin/settings"
 PANES = {"fullDiskAccess": "fulldiskaccess", "accessibility": "accessibility"}
 
 
+def _login_entry(item):
+    """A fake login item: a bare name lives at /Applications/<name>.app."""
+    return item if isinstance(item, tuple) else (item, f"/Applications/{item}.app")
+
+
 class FakeCli:
-    """Live panes ({name: enabled}) and login items behind `settings --no-state ...`."""
+    """Live panes ({name: enabled}) and login items behind `settings --no-state ...`.
+    Login items are names or (name, path); `old_login` drops `login list --json`."""
 
     def __init__(self):
         self.panes = {"fulldiskaccess": {}, "accessibility": {}}
         self.login = []
+        self.old_login = False
         self.unreadable = set()
         self.stuck = set()
         self.calls = []
@@ -36,8 +44,14 @@ class FakeCli:
         if args[1:2] == ["list"]:
             if verb in self.unreadable:
                 return 1, "", "could not read"
+            if verb == "login" and "--json" in args:
+                if self.old_login:
+                    return 2, "", "Error: No such option: --json"
+                rows = [dict(zip(("name", "path"), _login_entry(i))) for i in self.login]
+                return 0, json.dumps({"items": rows}), ""
             if verb == "login":
-                return 0, "\n".join(self.login) or "No login items found.", ""
+                names = [_login_entry(i)[0] for i in self.login]
+                return 0, "\n".join(names) or "No login items found.", ""
             rows = [{"name": n, "enabled": on} for n, on in self.panes[verb].items()]
             return 0, json.dumps({"items": rows}), ""
         assert "set" not in args[1:2], args
@@ -53,10 +67,14 @@ class FakeCli:
                 ok = False
                 continue
             if verb == "login":
-                if args[1] == "add" and plain not in self.login:
-                    self.login.append(plain)
-                if args[1] == "remove" and plain in self.login:
-                    self.login.remove(plain)
+                entries = [_login_entry(i) for i in self.login]
+                at = 1 if "/" in name else 0
+                if args[1] == "add" and name not in [e[at] for e in entries]:
+                    self.login.append((plain, name) if at else plain)
+                if args[1] == "remove":
+                    hits = [i for i, e in zip(self.login, entries) if e[at] == name]
+                    for item in hits if at else hits[:1]:
+                        self.login.remove(item)
             elif args[1] == "revoke":
                 if verb == "accessibility":
                     self.panes[verb].pop(plain, None)
@@ -75,10 +93,12 @@ class SettingsctlCase(unittest.TestCase):
         for patch in (
             mock.patch.object(settingsctl.sys, "platform", "darwin"),
             mock.patch.object(settingsctl, "_legacy_appearance_marker", lambda: "/nonexistent"),
+            mock.patch.object(settingsctl, "_app_exists", lambda p: p not in self.missing),
         ):
             patch.start()
             self.addCleanup(patch.stop)
         self.fake = FakeCli()
+        self.missing = set()
 
     def grant(self, key, *names, on=True):
         for name in names:
@@ -157,16 +177,128 @@ class SettingsctlTest(SettingsctlCase):
         ok, commands = self._install(SERVER, state=state)
         self.assertTrue(ok)
         self.assertEqual(commands, [])
-        self.assertEqual(self.fake.calls, [["login", "list"]])
+        self.assertEqual(self.fake.calls, [["login", "list", "--json"]])
 
     def test_app_paths_compare_by_name(self):
         self.grant("accessibility", "Muxy")
-        self.fake.login = ["Home App"]
+        self.fake.login = [("Home App", "/Users/me/Applications/Home App.app/")]
         raw = {
             "accessibility": ["Muxy=/Applications/Muxy.app"],
             "loginItems": ["/Users/me/Applications/Home App.app"],
         }
         self.assertEqual(self.diff(raw), [])
+
+    def test_login_item_path_replaces_same_name_elsewhere(self):
+        stale = "/Users/me/Applications/Home Manager Apps/NextDNS.app"
+        self.fake.login = [("NextDNS", stale), "Hammerspoon"]
+        raw = {"loginItems": ["/Applications/NextDNS.app", "Hammerspoon"]}
+        expected = [["login", "add", "/Applications/NextDNS.app"], ["login", "remove", stale]]
+        self.assert_preview_matches(raw, {}, expected)
+        state = {}
+        ok, commands = self._install(raw, state=state)
+        self.assertTrue(ok)
+        self.assertEqual(commands, expected)
+        self.assertEqual(self.fake.login, ["Hammerspoon", ("NextDNS", "/Applications/NextDNS.app")])
+        self.assertEqual(state["settingsctl"], {"loginItems": ["Hammerspoon", "NextDNS"]})
+        self.assertEqual(self.diff(raw, state=state), [])
+
+    def test_login_item_at_path_still_drops_same_name_elsewhere(self):
+        stale = "/Users/me/Applications/Home Manager Apps/NextDNS.app"
+        self.fake.login = [("NextDNS", stale), "NextDNS"]
+        raw = {"loginItems": ["/Applications/NextDNS.app"]}
+        expected = [["login", "remove", stale]]
+        self.assert_preview_matches(raw, {}, expected)
+        ok, commands = self._install(raw, state={})
+        self.assertTrue(ok)
+        self.assertEqual(commands, expected)
+        self.assertEqual(self.fake.login, ["NextDNS"])
+        self.assertEqual(self.diff(raw), [])
+
+    def test_missing_declared_app_keeps_stale_item(self):
+        stale = "/Users/me/Applications/Home Manager Apps/NextDNS.app"
+        self.fake.login = [("NextDNS", stale)]
+        self.missing.add("/Applications/NextDNS.app")
+        self.assertEqual(self.diff({"loginItems": ["/Applications/NextDNS.app"]}), [])
+
+    def test_missing_declared_app_at_its_item_keeps_stale_item(self):
+        stale = "/Users/me/Applications/Home Manager Apps/NextDNS.app"
+        self.fake.login = ["NextDNS", ("NextDNS", stale)]
+        self.missing.add("/Applications/NextDNS.app")
+        self.assertEqual(self.diff({"loginItems": ["/Applications/NextDNS.app"]}), [])
+
+    def test_tilde_uses_passwd_home_not_env(self):
+        pw = mock.Mock(pw_dir="/Users/me")
+        with (
+            mock.patch.object(settingsctl.pwd, "getpwuid", return_value=pw),
+            mock.patch.dict(settingsctl.os.environ, {"HOME": "/var/root"}),
+        ):
+            self.assertEqual(
+                settingsctl._norm("~/Applications/X.app"), "/Users/me/Applications/X.app"
+            )
+            self.fake.login = [("X", "/Users/me/Applications/X.app")]
+            self.assertEqual(self.diff({"loginItems": ["~/Applications/X.app"]}), [])
+
+    def test_dropped_name_removes_every_path(self):
+        self.fake.login = [("X", "/a/X.app"), ("X", "/b/X.app"), "Y"]
+        state = {"settingsctl": {"loginItems": ["X"]}}
+        expected = [["login", "remove", "/a/X.app"], ["login", "remove", "/b/X.app"]]
+        self.assert_preview_matches({}, state, expected)
+        ok, commands = self._install({}, state=state)
+        self.assertTrue(ok)
+        self.assertEqual(commands, expected)
+        self.assertEqual(self.fake.login, ["Y"])
+
+    def test_symlinked_app_folder_matches_resolved_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = os.path.join(os.path.realpath(tmp), "store", "Applications")
+            os.makedirs(os.path.join(real, "X.app"))
+            link = os.path.join(tmp, "Home Manager Apps")
+            os.symlink(real, link)
+            self.fake.login = [("X", os.path.join(real, "X.app"))]
+            raw = {"loginItems": [os.path.join(link, "X.app")]}
+            self.assertEqual(self.diff(raw), [])
+            self.fake.login = [("X", os.path.join(link, "X.app"))]
+            raw = {"loginItems": [os.path.join(real, "X.app")]}
+            self.assertEqual(self.diff(raw), [])
+
+    def test_failed_add_keeps_stale_item(self):
+        stale = "/Users/me/Applications/Home Manager Apps/NextDNS.app"
+        self.fake.login = [("NextDNS", stale)]
+        self.fake.stuck.add("NextDNS")
+        ok, commands = self._install({"loginItems": ["/Applications/NextDNS.app"]}, state={})
+        self.assertFalse(ok)
+        self.assertEqual(commands, [["login", "add", "/Applications/NextDNS.app"]])
+        self.assertEqual(self.fake.login, [("NextDNS", stale)])
+
+    def test_second_declared_path_is_added(self):
+        self.fake.login = [("X", "/a/X.app")]
+        raw = {"loginItems": ["/a/X.app", "/b/X.app"]}
+        self.assertEqual(self.diff(raw), ["  + settings login add /b/X.app"])
+
+    def test_declared_paths_never_remove_each_other(self):
+        self.fake.login = [("X", "/a/X.app"), ("X", "/b/X.app"), ("X", "/c/X.app")]
+        raw = {"loginItems": ["/a/X.app", "/b/X.app"]}
+        expected = [["login", "remove", "/c/X.app"]]
+        self.assert_preview_matches(raw, {}, expected)
+        ok, commands = self._install(raw, state={})
+        self.assertTrue(ok)
+        self.assertEqual(commands, expected)
+        self.assertEqual(self.diff(raw), [])
+
+    def test_login_item_name_matches_any_path(self):
+        self.fake.login = [("NextDNS", "/Users/me/Applications/Home Manager Apps/NextDNS.app")]
+        self.assertEqual(self.diff({"loginItems": ["NextDNS"]}), [])
+
+    def test_login_item_without_path_matches_by_name(self):
+        self.fake.login = [("NextDNS", None)]
+        self.assertEqual(self.diff({"loginItems": ["/Applications/NextDNS.app"]}), [])
+
+    def test_old_settings_lists_login_items_by_name(self):
+        self.fake.old_login = True
+        self.fake.login = [("Home App", "/elsewhere/Home App.app")]
+        raw = {"loginItems": ["/Users/me/Applications/Home App.app", "New"]}
+        self.assertEqual(self.diff(raw), ["  + settings login add New"])
+        self.assertEqual(self.fake.calls, [["login", "list", "--json"], ["login", "list"]])
 
     def test_enable_passes_app_paths(self):
         self.assertEqual(

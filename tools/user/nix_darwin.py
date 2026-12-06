@@ -15,12 +15,23 @@ itself. As your user: agents in ~/Library/LaunchAgents that run from
 tracks in state are never touched; Determinate Nix's own daemons don't run
 from /nix/store and are left alone.
 
+App and font copies go too, each only at its known path and only while it holds
+nothing but what nix made: as root, nix-darwin's /Applications/Nix Apps and
+/Library/Fonts/Nix Fonts (deleted: root has no Trash); as your user,
+home-manager's ~/Applications/Home Manager Apps, ~/Library/Fonts/HomeManager and
+their store links (directories go to the Trash). An apps directory qualifies
+when it holds only links into /nix/store or .app copies that keep the store's mtime or
+(home-manager's only) whose name is in a *-home-manager-applications store env;
+a fonts directory when every file in it has the store's mtime (1) or is a link into
+/nix/store.
+
 Runs before `files` (root) and `launchd` (user). Nothing is recorded in state:
 once nothing is left, the section is a no-op. Darwin only.
 """
 
 import os
 import plistlib
+import stat
 import sys
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 from xml.parsers.expat import ExpatError
@@ -44,8 +55,28 @@ AGENT_DIR = "~/Library/LaunchAgents"
 # launchctl bootout: ESRCH (3) and 113 mean the job was not loaded.
 _NOT_LOADED = (3, 113)
 
-# (kind, path, detail): "job" (detail: label), "restore" (detail: backup), "remove"
+# (kind, path, detail): "job" (detail: label), "restore" (detail: backup), "remove",
+# "leftover" (detail: what it is and how it goes)
 Action = Tuple[str, str, Optional[str]]
+
+# (path, who made it, shape): "apps" holds .app bundles, "fonts" a tree of fonts,
+# "link" counts only as a symlink into /nix/store.
+ROOT_LEFTOVERS = (
+    ("/Applications/Nix Apps", "nix-darwin", "apps"),
+    ("/Library/Fonts/Nix Fonts", "nix-darwin", "fonts"),
+)
+USER_LEFTOVERS = (
+    ("~/Applications/Home Manager Apps", "home-manager", "apps"),
+    ("~/Applications/Nix Apps", "nix-darwin", "link"),
+    ("~/Library/Fonts/HomeManager", "home-manager", "fonts"),
+    ("~/Library/Fonts/.home-manager-fonts-version", "home-manager", "link"),
+)
+STORE_DIR = "/nix/store"
+APP_ENVS = ("-home-manager-applications",)
+# Nix normalizes every store mtime to 1; rsync --archive copies keep it.
+STORE_MTIME = 1
+# Finder writes these into any directory it shows.
+FINDER_FILES = frozenset({".DS_Store", ".localized"})
 
 
 def parse(raw) -> Tuple[bool, List[str]]:
@@ -137,6 +168,113 @@ def nix_jobs(directory: str, owned: Iterable[str] = ()) -> List[Tuple[str, str]]
     return jobs
 
 
+def _store_link(path: str) -> bool:
+    try:
+        return os.readlink(path).startswith(STORE)
+    except OSError:
+        return False
+
+
+def _store_bundles(store: str) -> Set[str]:
+    """Names of the .app bundles in home-manager's store apps envs
+    (``*-home-manager-applications``) not yet garbage-collected."""
+    names: Set[str] = set()
+    try:
+        entries = os.listdir(store)
+    except OSError:
+        return names
+    for entry in entries:
+        if entry.endswith(APP_ENVS):
+            try:
+                names.update(os.listdir(os.path.join(store, entry, "Applications")))
+            except OSError:
+                continue
+    return names
+
+
+def _store_mtime(path: str) -> bool:
+    try:
+        return os.lstat(path).st_mtime == STORE_MTIME
+    except OSError:
+        return False
+
+
+def _apps_dir(path: str, store: Optional[str] = STORE_DIR) -> bool:
+    """Every top entry is a link into /nix/store or a nix-made .app copy: it keeps the
+    store's mtime (nix-darwin's rsync --archive), or, with ``store`` given, a bundle of
+    that name is in a store apps env (home-manager's copyApps does not keep mtimes)."""
+    known: Optional[Set[str]] = None
+    for name in os.listdir(path):
+        entry = os.path.join(path, name)
+        if name in FINDER_FILES or _store_link(entry):
+            continue
+        if os.path.islink(entry) or not (name.endswith(".app") and os.path.isdir(entry)):
+            return False
+        if _store_mtime(entry) or _store_mtime(os.path.join(entry, "Contents", "Info.plist")):
+            continue
+        if store is None:
+            return False
+        if known is None:
+            known = _store_bundles(store)
+        if name not in known:
+            return False
+    return True
+
+
+def _fonts_dir(path: str) -> bool:
+    """Every file below has the store's mtime or is a link into /nix/store."""
+    unreadable: List[OSError] = []
+    for dirpath, dirnames, filenames in os.walk(path, onerror=unreadable.append):
+        # os.walk lists symlinks to directories in dirnames and does not follow them.
+        for name in dirnames + filenames:
+            entry = os.path.join(dirpath, name)
+            st = os.lstat(entry)
+            if stat.S_ISLNK(st.st_mode):
+                if not _store_link(entry):
+                    return False
+            elif stat.S_ISREG(st.st_mode):
+                if name not in FINDER_FILES and st.st_mtime != STORE_MTIME:
+                    return False
+            elif not stat.S_ISDIR(st.st_mode):
+                return False
+    return not unreadable
+
+
+def _leftover(
+    path: str, owner: str, shape: str, root: bool, store: str = STORE_DIR
+) -> Optional[str]:
+    """Row detail when ``path`` is a nix-made leftover, else None."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return f"{owner} link into /nix/store, delete" if _store_link(path) else None
+    if shape == "link" or not stat.S_ISDIR(st.st_mode):
+        return None
+    try:
+        # nix-darwin's copies keep the store mtime; only home-manager's need the name lookup.
+        by_name = None if owner == "nix-darwin" else store
+        made = _apps_dir(path, by_name) if shape == "apps" else _fonts_dir(path)
+    except OSError:
+        made = False
+    if not made:
+        log(f"nixDarwin: leaving {path}: it holds more than {owner} copied", Color.YELLOW)
+        return None
+    return f"{owner} {shape} copied from /nix/store, {'delete' if root else 'move to Trash'}"
+
+
+def leftovers(root: bool, paths=None, store: str = STORE_DIR) -> List[Action]:
+    paths = paths if paths is not None else (ROOT_LEFTOVERS if root else USER_LEFTOVERS)
+    actions: List[Action] = []
+    for path, owner, shape in paths:
+        path = os.path.expanduser(path)
+        detail = _leftover(path, owner, shape, root, store)
+        if detail:
+            actions.append(("leftover", path, detail))
+    return actions
+
+
 def _owned(state: Optional[Dict]) -> Set[str]:
     services = ((state or {}).get("launchd") or {}).get("services") or {}
     return set(services) if isinstance(services, dict) else set()
@@ -149,9 +287,12 @@ def plan(
     static: str = STATIC,
     daemons: str = DAEMON_DIR,
     agents: str = AGENT_DIR,
+    leftover_paths=None,
+    store: str = STORE_DIR,
 ) -> List[Action]:
     jobs_dir = daemons if root else os.path.expanduser(agents)
     actions: List[Action] = [("job", p, label) for p, label in nix_jobs(jobs_dir, _owned(state))]
+    actions += leftovers(root, leftover_paths, store)
     if not root:
         return actions
     for link in etc_links(etc, static):
@@ -172,6 +313,8 @@ def row(action: Action) -> str:
         return f"  - {detail}: boot out, delete {path} (runs from /nix/store)"
     if kind == "restore":
         return f"  ~ {path}: replace link into /etc/static with {detail}"
+    if kind == "leftover":
+        return f"  - {path}: {detail}"
     return f"  - {path}: nix-darwin link, delete"
 
 
@@ -191,6 +334,9 @@ def _do(action: Action, root: bool) -> Optional[str]:
         elif kind == "restore":
             # Replaces the link in one step: on failure nothing has changed.
             os.rename(detail, path)
+        elif kind == "leftover" and root and not os.path.islink(path):
+            # Root has no Trash to move it to; it is a copy of store paths.
+            fsutil.force_rmtree(path)
         else:
             fsutil.remove_managed(path)
     except OSError as e:

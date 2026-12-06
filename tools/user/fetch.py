@@ -36,7 +36,6 @@ import hashlib
 import http.client
 import os
 import posixpath
-import shutil
 import stat
 import subprocess
 import sys
@@ -434,21 +433,10 @@ def _move_aside(path: str) -> Optional[str]:
     return dest
 
 
-def _force_rmtree(path: str) -> None:
-    """``shutil.rmtree``, first making read-only directories in the tree writable."""
-    os.chmod(path, stat.S_IMODE(os.lstat(path).st_mode) | stat.S_IRWXU)
-    for root, dirs, _files in os.walk(path):
-        for d in dirs:
-            p = os.path.join(root, d)
-            if not os.path.islink(p):
-                os.chmod(p, stat.S_IMODE(os.lstat(p).st_mode) | stat.S_IRWXU)
-    shutil.rmtree(path)
-
-
 def _rmtree(path: str) -> None:
     """Remove a scratch tree, including read-only directories an install script left."""
     try:
-        _force_rmtree(path)
+        fsutil.force_rmtree(path)
     except OSError as err:
         log(f"fetch: could not clean up {path}: {err}", Color.YELLOW)
 

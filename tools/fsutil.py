@@ -534,6 +534,17 @@ def trash(path: str) -> bool:
     return True
 
 
+def force_rmtree(path: str) -> None:
+    """``shutil.rmtree``, first making read-only directories in the tree writable."""
+    os.chmod(path, stat.S_IMODE(os.lstat(path).st_mode) | stat.S_IRWXU)
+    for root, dirs, _files in os.walk(path):
+        for d in dirs:
+            p = os.path.join(root, d)
+            if not os.path.islink(p):
+                os.chmod(p, stat.S_IMODE(os.lstat(p).st_mode) | stat.S_IRWXU)
+    shutil.rmtree(path)
+
+
 def remove_managed(path: str, recorded_hash: Optional[str] = None) -> str:
     """Delete a single file or symlink tools manages; its content lives in config git.
 
