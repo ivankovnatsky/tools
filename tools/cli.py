@@ -668,6 +668,10 @@ def _deploy_locked(
     return success
 
 
+class UserStateError(RuntimeError):
+    """Under sudo, the child dropped to the user could not write the user's state."""
+
+
 def _ensure_user_owned(inv: privilege.Invoker | None, path: str) -> None:
     """As root: create path (and its parents) as the user, so root never creates files in
     the user's home."""
@@ -680,7 +684,7 @@ def _ensure_user_owned(inv: privilege.Invoker | None, path: str) -> None:
         return 0
 
     if privilege.run_as_user(inv, create) != 0:
-        raise RuntimeError(f"could not create {path} as {inv.login}")
+        raise UserStateError(f"Could not create {path} as {inv.login}")
 
 
 def _save_as_user(inv: privilege.Invoker | None, state_file: str, state: dict) -> None:
@@ -694,7 +698,9 @@ def _save_as_user(inv: privilege.Invoker | None, state_file: str, state: dict) -
         return 0
 
     if privilege.run_as_user(inv, save) != 0:
-        raise RuntimeError(f"could not save {state_file} as {inv.login}")
+        raise UserStateError(
+            f"Could not save {state_file} as {inv.login}; root's records from this run are lost"
+        )
 
 
 def _finish_restarts(restarts: list, deferred: list | None) -> None:
@@ -1242,7 +1248,7 @@ class _Main(click.Group):
     def invoke(self, ctx):
         try:
             return super().invoke(ctx)
-        except StateFileError as exc:
+        except (StateFileError, UserStateError) as exc:
             log(str(exc), Color.RED)
             sys.exit(1)
 

@@ -595,6 +595,59 @@ class CreateDeleteInstallTest(unittest.TestCase):
         self.assertEqual(created(state), {})
         self.assertTrue(os.path.isfile(os.path.join(target, "data")))
 
+    def test_failed_retry_keeps_record_unchanged_for_the_next_run(self):
+        users_dir, home, target = self._users_dir()
+        rec = {"uid": 600, "home": home, "trashHome": True}
+        state = created_state(guest=dict(rec))
+        with mock.patch.object(users.os, "rename", side_effect=OSError(13, "Permission denied")):
+            ok, _ = self._install({}, state, account("guest", 600))
+            self.assertFalse(ok)
+            ok, commands = self._install({}, state)
+        self.assertFalse(ok)
+        self.assertEqual(commands, [])
+        # The retry marker stays in the plan, never in the record.
+        self.assertEqual(created(state), {"guest": rec})
+        self.assertTrue(os.path.isfile(os.path.join(home, "data")))
+        self.assertFalse(os.path.lexists(target))
+        rows = users.diff_users({}, state, root=True, getpwnam=getpwnam_of(), getpwuid=no_uid)
+        self.assertEqual(rows, [f"  - rename home {home} of deleted account guest"])
+
+    def test_retry_refused_by_unsafe_users_dir_keeps_record(self):
+        users_dir, home, target = self._users_dir()
+        rec = {"uid": 600, "home": home, "trashHome": True}
+        state = created_state(guest=dict(rec))
+        os.chmod(users_dir, 0o777)
+        ok, commands = self._install({}, state)
+        self.assertEqual((ok, commands), (False, []))
+        self.assertEqual(created(state), {"guest": rec})
+        self.assertTrue(os.path.isdir(home))
+        self.assertFalse(os.path.lexists(target))
+
+    def test_unreadable_home_keeps_record(self):
+        self.local["guest"] = 600
+        state = created_state(guest={**GUEST_REC, "trashHome": True})
+        with mock.patch.object(users.os, "lstat", side_effect=PermissionError(13, "denied")):
+            ok, commands = self._install({}, state, account("guest", 600))
+        self.assertFalse(ok)
+        self.assertEqual(commands, [["/usr/bin/dscl", ".", "-delete", "/Users/guest"]])
+        self.assertIn("guest", created(state))
+
+    def test_failed_lockdown_after_rename_keeps_record_then_forgets_it(self):
+        users_dir, home, target = self._users_dir()
+        state = created_state(guest={"uid": 600, "home": home, "trashHome": True})
+        with mock.patch.object(users, "log") as log:
+            ok, commands = self._install(
+                {}, state, account("guest", 600), fail_on=["/bin/chmod", "-N", target]
+            )
+        self.assertFalse(ok)
+        self.assertIn("guest", created(state))
+        self.assertTrue(os.path.isfile(os.path.join(target, "data")))
+        self.assertIn("restrict or delete it by hand", log.call_args_list[-1].args[0])
+        # The home is gone from its path: the next run has nothing left to retry.
+        ok, commands = self._install({}, state)
+        self.assertEqual((ok, commands), (True, []))
+        self.assertEqual(created(state), {})
+
     def test_gone_account_without_home_is_forgotten(self):
         self.local["guest"] = 600
         state = created_state(guest={**GUEST_REC, "trashHome": True})
