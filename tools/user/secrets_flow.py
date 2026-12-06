@@ -6,9 +6,10 @@ two sections feed each other.
 """
 
 import copy
+import dataclasses
 import os
 from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, Optional, Set, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 from tools import fsutil, util
 from tools.log import Color, log
@@ -843,9 +844,110 @@ def _root_defaults(sops_raw, templates_raw):
     return sops_raw, templates_raw
 
 
+def _unsafe_binary(
+    path: str,
+    lstat: Callable[[str], os.stat_result] = os.lstat,
+    readlink: Callable[[str], str] = os.readlink,
+    uid: Optional[int] = None,
+    acl: Optional[Callable[[list], Optional[str]]] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """(why root must not run ``path``, the resolved file it checked) even with
+    allowUserOwnedBinary, which waives only root ownership; root runs that resolved
+    file, so a symlink swapped after the check is not followed. Resolving symlinks
+    hop by hop, every component (links, dirs and the file) must be owned by root or
+    the invoking user (``uid``); dirs must not be world-writable (except root-owned
+    sticky ones such as /tmp) or group-writable by a group other than wheel/admin
+    (Homebrew's prefix is admin group-writable; admins can sudo anyway); the file
+    must be regular and writable only by its owner; no ACL may grant more (``acl``,
+    default `privilege.acl_error` for the real filesystem)."""
+    import grp
+    import stat as stat_mod
+
+    from tools import privilege
+
+    if not os.path.isabs(path):
+        return "is not an absolute path", None
+    if uid is None:
+        try:
+            uid = privilege.invoker().uid
+        except privilege.SudoUserError as e:
+            return f"cannot be checked ({e})", None
+    if acl is None and lstat is os.lstat:
+        acl = privilege.acl_error
+    owners = {0, uid}
+    groups = {0}
+    try:
+        groups.add(grp.getgrnam("admin").gr_gid)
+    except KeyError:
+        pass
+
+    def dir_error(current: str, st) -> Optional[str]:
+        if not stat_mod.S_ISDIR(st.st_mode):
+            return f"is below {current}, which is not a directory"
+        if st.st_uid == 0 and st.st_mode & stat_mod.S_ISVTX:
+            return None
+        if st.st_mode & 0o002 or (st.st_mode & 0o020 and st.st_gid not in groups):
+            return f"is in {current}, which others can write"
+        return None
+
+    checked = ["/"]
+
+    def result(error: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+        return error, None
+
+    try:
+        current = "/"
+        st = lstat(current)
+        error = dir_error(current, st) or (
+            None if st.st_uid in owners else f"is in {current}, owned by uid {st.st_uid}"
+        )
+        if error:
+            return result(error)
+        parts = [c for c in path.split(os.sep) if c]
+        hops = 0
+        while parts:
+            name = parts.pop(0)
+            if name == ".":
+                continue
+            if name == "..":
+                current = os.path.dirname(current)
+                continue
+            entry = os.path.join(current, name)
+            st = lstat(entry)
+            if st.st_uid not in owners:
+                return result(f"has {entry} owned by uid {st.st_uid}")
+            if stat_mod.S_ISLNK(st.st_mode):
+                hops += 1
+                if hops > 40:
+                    return result("has too many symlinks")
+                target = readlink(entry)
+                if os.path.isabs(target):
+                    current = "/"
+                parts = [c for c in target.split(os.sep) if c] + parts
+                continue
+            if parts:
+                error = dir_error(entry, st)
+                if error:
+                    return result(error)
+                checked.append(entry)
+                current = entry
+                continue
+            if not stat_mod.S_ISREG(st.st_mode):
+                return result("is not a regular file")
+            if st.st_mode & 0o022:
+                return result("is group/world-writable")
+            checked.append(entry)
+            error = acl(list(dict.fromkeys(checked))) if acl else None
+            return (error, None) if error else (None, entry)
+        return result("is not a regular file")
+    except OSError as e:
+        return result(f"cannot be checked ({e})")
+
+
 def _root_decryptor(sops_raw) -> sops.Decryptor:
     """The decryptor root uses. A configured ``binary`` must be root-only, or every
-    secret root would decrypt fails (others still deploy). As root, HOME is root's, so
+    secret root would decrypt fails (others still deploy), unless
+    ``allowUserOwnedBinary`` accepts it with a warning. As root, HOME is root's, so
     sops (and gpg) never write in the user's home; keys come from ``age.keyFile`` and
     ``age.sshKeyPaths``."""
     import pwd
@@ -855,10 +957,23 @@ def _root_decryptor(sops_raw) -> sops.Decryptor:
     settings = sops.parse_sops(sops_raw).settings
     refused = None
     if settings.binary and not privilege.root_only(settings.binary):
-        refused = (
-            f"sops.binary {settings.binary} is not root-only (root-owned, not "
-            f"group/world-writable); root will not run it"
-        )
+        unsafe = resolved = None
+        if settings.allow_user_owned_binary:
+            unsafe, resolved = _unsafe_binary(settings.binary)
+        if unsafe:
+            refused = f"sops.binary {settings.binary} {unsafe}; root will not run it"
+        elif settings.allow_user_owned_binary:
+            log(
+                f"sops: root runs {resolved}, which is not root-only (sops.allowUserOwnedBinary)",
+                Color.YELLOW,
+            )
+            settings = dataclasses.replace(settings, binary=resolved)
+        else:
+            refused = (
+                f"sops.binary {settings.binary} is not root-only (root-owned, not "
+                f"group/world-writable); root will not run it (sops.allowUserOwnedBinary "
+                f"accepts it)"
+            )
     env = dict(os.environ)
     if os.geteuid() == 0:
         env["HOME"] = pwd.getpwuid(0).pw_dir

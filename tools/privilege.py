@@ -157,12 +157,69 @@ def under_home(path: str, home: Optional[str]) -> bool:
 StatFn = Callable[[str], os.stat_result]
 
 
+# (argv) -> (returncode, stdout); tests replace it.
+AclRunner = Callable[[list], "tuple[int, str]"]
+
+
+def _run_acl(argv: list) -> "tuple[int, str]":
+    import subprocess
+
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    except OSError as e:
+        return -1, str(e)
+    return r.returncode, r.stdout
+
+
+def acl_error(paths, runner: Optional[AclRunner] = None) -> Optional[str]:
+    """Why an ACL may let someone besides the mode bits change one of ``paths``.
+
+    macOS: any `allow` entry in `/bin/ls -lde` counts (deny entries are fine); a failed
+    or unreadable listing fails closed. Linux: a named user or group entry with `w` in
+    `getfacl`; without getfacl (or on its error) ACLs are not checked."""
+    import shutil
+
+    paths = [p for p in dict.fromkeys(paths)]
+    if not paths:
+        return None
+    runner = runner or _run_acl
+    if sys.platform == "darwin":
+        rc, out = runner(["/bin/ls", "-lde", "--", *paths])
+        if rc != 0:
+            return f"cannot read ACLs of {', '.join(paths)}"
+        entry = None
+        for line in out.splitlines():
+            stripped = line.strip()
+            head, _, rest = stripped.partition(": ")
+            if head.isdigit():
+                if " allow " in f" {rest} ":
+                    return f"{entry or paths[0]} has an ACL entry {rest}"
+            elif stripped:
+                entry = next((p for p in paths if stripped.endswith(" " + p)), None) or stripped
+        return None
+    if not shutil.which("getfacl"):
+        return None
+    rc, out = runner(["getfacl", "-p", "--", *paths])
+    if rc != 0:
+        return None
+    entry = None
+    for line in out.splitlines():
+        if line.startswith("# file: "):
+            entry = line[len("# file: ") :]
+            continue
+        fields = line.split("#")[0].strip().split(":")
+        if len(fields) >= 3 and fields[0] in ("user", "group") and fields[1] and "w" in fields[2]:
+            return f"{entry} has an ACL entry {':'.join(fields[:3])}"
+    return None
+
+
 def root_only(
     path: str,
     stat_fn: StatFn = os.stat,
     lstat_fn: StatFn = os.lstat,
     sticky_ok: bool = False,
     sticky_self: bool = False,
+    acl_fn: Optional[Callable[[list], Optional[str]]] = None,
 ) -> bool:
     """Only root can change what path runs: every component of the original path is
     root-owned (non-symlinks also not group/world-writable), and so is its canonical target.
@@ -170,9 +227,15 @@ def root_only(
     ``sticky_ok``: an ancestor (path itself too with ``sticky_self``) may be a root-owned
     sticky directory such as /tmp, where others can add entries but not rename or remove
     root's.
+
+    ACLs are checked too (`acl_error`), against the real filesystem only when the
+    default stat functions are used, else with ``acl_fn``.
     """
     if not os.path.isabs(path):
         return False
+    if acl_fn is None and stat_fn is os.stat and lstat_fn is os.lstat:
+        acl_fn = acl_error
+    checked = []
     final = os.path.normpath(path)
 
     def writable(st, current: str, last: str) -> bool:
@@ -190,8 +253,10 @@ def root_only(
             return False
         if st.st_uid != 0:
             return False
-        if not stat.S_ISLNK(st.st_mode) and writable(st, current, final):
-            return False
+        if not stat.S_ISLNK(st.st_mode):
+            if writable(st, current, final):
+                return False
+            checked.append(current)
     real = os.path.realpath(path)
     current = real
     while True:
@@ -201,9 +266,10 @@ def root_only(
             return False
         if st.st_uid != 0 or writable(st, current, real):
             return False
+        checked.append(current)
         parent = os.path.dirname(current)
         if parent == current:
-            return True
+            return acl_fn is None or acl_fn(checked) is None
         current = parent
 
 

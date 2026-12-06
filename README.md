@@ -456,6 +456,8 @@ sops:
   secretsDir: ~/.local/state/tools/secrets # default; must be absolute after ~ expansion
   defaultSopsFile: secrets/default.yaml # relative to the first --config path; absolute and ~ work
   defaultSopsFormat: yaml # default
+  # binary: /opt/homebrew/bin/sops
+  # allowUserOwnedBinary: true # let sudo tools deploy run a binary that is not root-only
   secrets:
     externalDomain: {} # key defaults to the name
     aws/region: {} # nested key aws -> region; file <secretsDir>/aws/region
@@ -493,13 +495,20 @@ sops:
   (systemd already ships `/etc/credstore` as `0700`). Root decrypts with the
   configured `age.keyFile` and `sshKeyPaths` (it can read the user's key;
   `/etc/ssh/ssh_host_ed25519_key` works too) with `HOME` set to root's, finds
-  `sops` only in `/usr/bin:/bin:/usr/sbin:/sbin` (a `binary` must be root-only),
+  `sops` only in `/usr/bin:/bin:/usr/sbin:/sbin` (a `binary` must be root-only,
+  unless `allowUserOwnedBinary: true` accepts another owner with a warning: then
+  whoever can replace that binary, e.g. the user for brew's, runs code as root;
+  it must still be an absolute path whose every component, symlink hops
+  included, is owned by root or the invoking user, to a file only its owner can
+  write, through directories no one else but wheel or admin can write, root-owned
+  sticky ones like `/tmp` aside),
   and refuses paths under the user's home or in a directory a non-root user can
   change. A system template's `onChange` runs as root with root `files` hooks
   (see the root phase order). Root replaces an existing file another uid owns, or
   that a group or others may write beyond what is declared (new inode, same
   value for a generated secret), instead of chowning or chmodding it. A sops
-  `binary` that is not root-only fails only the secrets root would decrypt. A user
+  `binary` that is not root-only (and not allowed) fails only the secrets root
+  would decrypt. A user
   template reading a generated system secret root has not written yet is a
   note, not a failure: `sudo tools deploy` renders it in a user pass after
   root's phase and before agents, `systemd` and `mgmt`, then writes

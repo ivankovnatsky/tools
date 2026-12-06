@@ -4,6 +4,7 @@ Input is plain, already-resolved data (see ``parse_sops``)::
 
     {
       "binary": None,                     # else `sops` from PATH
+      "allowUserOwnedBinary": False,      # root may run a binary that is not root-only
       "age": {"keyFile": "...", "sshKeyPaths": ["..."], "generateSshKey": False},
       "secretsDir": "~/.local/state/tools/secrets",
       "defaultSopsFile": "/abs/secrets.yaml",
@@ -68,6 +69,7 @@ _SECRET_KEYS = {
 }
 _TOP_KEYS = {
     "binary",
+    "allowUserOwnedBinary",
     "age",
     "secretsDir",
     "defaultSopsFile",
@@ -108,6 +110,7 @@ class Secret:
 @dataclass(frozen=True)
 class Settings:
     binary: Optional[str] = None
+    allow_user_owned_binary: bool = False
     age_key_file: Optional[str] = None
     age_ssh_key_files: Tuple[str, ...] = ()
     generate_ssh_key: bool = False
@@ -209,12 +212,18 @@ def parse_sops(raw: Optional[Mapping]) -> Parsed:
             raise ValueError("sops.age.generateSshKey must be true or false")
         if generate_ssh_key and not ssh_keys:
             raise ValueError("sops.age.generateSshKey needs a path in sops.age.sshKeyPaths")
+        allow_user_owned = raw.get("allowUserOwnedBinary", False)
+        if not isinstance(allow_user_owned, bool):
+            raise ValueError("sops.allowUserOwnedBinary must be true or false")
+        if allow_user_owned and not raw.get("binary"):
+            raise ValueError("sops.allowUserOwnedBinary needs sops.binary")
         default_format = raw.get("defaultSopsFormat")
         default_format = "yaml" if default_format is None else default_format
         if default_format not in FORMATS:
             raise ValueError(f"sops.defaultSopsFormat must be one of {', '.join(FORMATS)}")
         settings = Settings(
             binary=_path_field(raw, "binary", "sops"),
+            allow_user_owned_binary=allow_user_owned,
             age_key_file=_path_field(age, "keyFile", "sops.age"),
             age_ssh_key_files=ssh_keys,
             generate_ssh_key=generate_ssh_key,

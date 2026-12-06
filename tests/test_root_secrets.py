@@ -400,6 +400,15 @@ class RootSecretsTest(unittest.TestCase):
                 if os.path.exists(caddy):
                     os.remove(caddy)
 
+    def test_allow_user_owned_binary_still_refuses_unsafe_binaries(self):
+        config = self.config()
+        config["sops"]["allowUserOwnedBinary"] = True
+        config["sops"]["binary"] = "sops"
+        ok, out = self.deploy_root(config, {}, {})
+        self.assertFalse(ok)
+        self.assertIn("sops.binary sops is not an absolute path; root will not run it", out)
+        self.assertEqual(self.calls, [])
+
     def test_check_as_root_runs_with_roots_home(self):
         from tools.user import templates
 
@@ -641,6 +650,20 @@ class RootSecretsTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
         rows = secrets_flow.diff_system(config, self.tmp, {}, {"sops"})
         self.assertIn("not root-only", "\n".join(rows[0][1]))
+
+    def test_allow_user_owned_binary_lets_root_run_it_with_a_warning(self):
+        binary = os.path.join(self.tmp, "sops")
+        with open(binary, "w") as f:
+            f.write("#!/bin/sh\n")
+        config = self.config()
+        config["sops"]["binary"] = binary
+        config["sops"]["allowUserOwnedBinary"] = True
+        with mock.patch.object(secrets_flow, "_unsafe_binary", return_value=(None, binary)):
+            ok, out = self.deploy_root(config, {}, {})
+        self.assertTrue(ok, out)
+        self.assertIn(f"sops: root runs {binary}, which is not root-only", out)
+        self.assertNotIn("root will not run it", out)
+        self.assertTrue(os.path.exists(os.path.join(self.sys, "credstore", "token")))
 
     def test_user_writable_sops_binary_leaves_secret_free_system_work_alone(self):
         binary = os.path.join(self.tmp, "sops")
@@ -909,6 +932,165 @@ class RootSecretsTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             rows = diff._root_sections(self.config(), self.tmp, ("sops", "templates"), {})
         self.assertEqual([name for name, _ in rows], ["sops", "templates"])
+
+
+class UnsafeBinaryTest(unittest.TestCase):
+    """allowUserOwnedBinary's checks on a fake tree; uid 501 is the invoking user."""
+
+    D, F, L = stat.S_IFDIR, stat.S_IFREG, stat.S_IFLNK
+
+    def check(self, path, tree):
+        def lstat(p):
+            if p not in tree:
+                raise FileNotFoundError(p)
+            kind, mode, uid, *rest = tree[p]
+            gid = rest[0] if rest else 0
+            return os.stat_result((kind | mode, 0, 0, 1, uid, gid, 0, 0, 0, 0))
+
+        def readlink(p):
+            return tree[p][3]
+
+        error, resolved = secrets_flow._unsafe_binary(
+            path, lstat, readlink, uid=501, acl=lambda checked: self.acl(checked)
+        )
+        if error is None:
+            self.resolved = resolved
+        return error
+
+    def acl(self, checked):
+        self.checked = checked
+        return None
+
+    def base(self, **extra):
+        tree = {
+            "/": (self.D, 0o755, 0),
+            "/trusted": (self.D, 0o755, 501),
+            "/trusted/real": (self.F, 0o555, 501),
+            "/shared": (self.D, 0o777, 501),
+            "/tmp": (self.D, 0o1777, 0),
+            "/tmp/mine": (self.D, 0o755, 501),
+            "/tmp/mine/sops": (self.F, 0o755, 501),
+        }
+        tree.update(extra)
+        return tree
+
+    def test_owned_by_user_or_root_passes(self):
+        self.assertIsNone(self.check("/trusted/real", self.base()))
+        self.assertIsNone(self.check("/tmp/mine/sops", self.base()))
+
+    def test_symlink_hop_through_a_world_writable_dir_is_refused(self):
+        tree = self.base(
+            **{
+                "/trusted/sops": (self.L, 0o777, 501, "/shared/hop"),
+                "/shared/hop": (self.L, 0o777, 501, "/trusted/real"),
+            }
+        )
+        self.assertIn("/shared, which others can write", self.check("/trusted/sops", tree))
+        tree["/shared"] = (self.D, 0o755, 501)
+        self.assertIsNone(self.check("/trusted/sops", tree))
+
+    def test_relative_symlink_resolves_against_its_dir(self):
+        tree = self.base(**{"/trusted/sops": (self.L, 0o777, 501, "../trusted/real")})
+        self.assertIsNone(self.check("/trusted/sops", tree))
+
+    def test_other_owner_anywhere_is_refused(self):
+        tree = self.base(**{"/trusted/real": (self.F, 0o555, 777)})
+        self.assertIn("owned by uid 777", self.check("/trusted/real", tree))
+        tree = self.base(**{"/trusted": (self.D, 0o755, 777)})
+        self.assertIn("owned by uid 777", self.check("/trusted/real", tree))
+        tree = self.base(
+            **{"/tmp/other": (self.D, 0o755, 777), "/tmp/other/sops": (self.F, 0o755, 501)}
+        )
+        self.assertIn("owned by uid 777", self.check("/tmp/other/sops", tree))
+
+    def test_writable_file_dirs_and_non_files_are_refused(self):
+        tree = self.base(**{"/trusted/real": (self.F, 0o575, 501)})
+        self.assertIn("group/world-writable", self.check("/trusted/real", tree))
+        tree = self.base(**{"/trusted": (self.D, 0o775, 501, 20)})
+        self.assertIn("which others can write", self.check("/trusted/real", tree))
+        tree = self.base(**{"/trusted": (self.D, 0o775, 501, 0)})
+        self.assertIsNone(self.check("/trusted/real", tree))
+        self.assertEqual(self.check("/trusted", self.base()), "is not a regular file")
+        self.assertIn("cannot be checked", self.check("/trusted/missing", self.base()))
+        self.assertEqual(self.check("sops", self.base()), "is not an absolute path")
+
+    def test_resolved_file_and_checked_paths(self):
+        tree = self.base(**{"/trusted/sops": (self.L, 0o777, 501, "../trusted/real")})
+        self.assertIsNone(self.check("/trusted/sops", tree))
+        self.assertEqual(self.resolved, "/trusted/real")
+        self.assertEqual(self.checked, ["/", "/trusted", "/trusted/real"])
+
+    def test_acl_refusal_refuses(self):
+        self.acl = lambda checked: "/trusted has an ACL allowing write"
+        self.assertEqual(
+            self.check("/trusted/real", self.base()), "/trusted has an ACL allowing write"
+        )
+
+    def test_root_runs_the_file_it_checked(self):
+        raw = {"binary": "/link/sops", "allowUserOwnedBinary": True, "secretsDir": "/s"}
+        with (
+            mock.patch("tools.privilege.root_only", return_value=False),
+            mock.patch.object(secrets_flow, "_unsafe_binary", return_value=(None, "/real/sops")),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            decryptor = secrets_flow._root_decryptor(raw)
+        self.assertEqual(decryptor._binary(), "/real/sops")
+
+
+class AclTest(unittest.TestCase):
+    def acl(self, platform, rc, out, getfacl="/usr/bin/getfacl"):
+        from tools import privilege
+
+        calls = []
+
+        def runner(argv):
+            calls.append(argv)
+            return rc, out
+
+        with (
+            mock.patch.object(privilege.sys, "platform", platform),
+            mock.patch("shutil.which", return_value=getfacl),
+        ):
+            return privilege.acl_error(["/a", "/a/b"], runner), calls
+
+    def test_macos_allow_entries_refuse_deny_entries_do_not(self):
+        listing = (
+            "drwxr-xr-x  3 root  wheel  96 Dec  6 10:00 /a\n"
+            " 0: group:everyone deny delete\n"
+            "-rwxr-xr-x  1 root  wheel  10 Dec  6 10:00 /a/b\n"
+        )
+        self.assertEqual(self.acl("darwin", 0, listing)[0], None)
+        error, calls = self.acl("darwin", 0, listing + " 0: user:bob allow write,append\n")
+        self.assertEqual(error, "/a/b has an ACL entry user:bob allow write,append")
+        self.assertEqual(calls, [["/bin/ls", "-lde", "--", "/a", "/a/b"]])
+
+    def test_macos_fails_closed_when_ls_fails(self):
+        self.assertIn("cannot read ACLs", self.acl("darwin", 1, "")[0])
+
+    def test_linux_named_write_entries_refuse(self):
+        out = (
+            "# file: /a\nuser::rwx\ngroup::r-x\nother::r-x\n\n"
+            "# file: /a/b\nuser::rwx\ngroup:wheel:rw-\n"
+        )
+        self.assertEqual(self.acl("linux", 0, out)[0], "/a/b has an ACL entry group:wheel:rw-")
+        out = "# file: /a\nuser::rwx\nuser:bob:r-x\nmask::r-x\n"
+        self.assertIsNone(self.acl("linux", 0, out)[0])
+
+    def test_linux_without_getfacl_or_on_error_skips(self):
+        error, calls = self.acl("linux", 0, "", getfacl=None)
+        self.assertIsNone(error)
+        self.assertEqual(calls, [])
+        self.assertIsNone(self.acl("linux", 1, "garbage")[0])
+
+    def test_root_only_refuses_on_an_acl(self):
+        from tools import privilege
+
+        def st(path):
+            return os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+
+        with mock.patch.object(privilege.os.path, "realpath", side_effect=lambda p: p):
+            self.assertTrue(privilege.root_only("/x/y", st, st, acl_fn=lambda c: None))
+            self.assertFalse(privilege.root_only("/x/y", st, st, acl_fn=lambda c: "acl"))
 
 
 if __name__ == "__main__":

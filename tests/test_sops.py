@@ -1151,6 +1151,21 @@ class FixesTest(SopsTestBase):
         self.assertIn(f"  ~ hold {path} (would remove; held until config errors are fixed)", rows)
 
 
+class AllowUserOwnedBinaryTest(unittest.TestCase):
+    def test_parse(self):
+        base = {"secretsDir": "/s"}
+        self.assertFalse(sops.parse_sops(base).settings.allow_user_owned_binary)
+        p = sops.parse_sops({**base, "binary": "/b/sops", "allowUserOwnedBinary": True})
+        self.assertEqual(p.errors, [])
+        self.assertTrue(p.settings.allow_user_owned_binary)
+        for raw, why in (
+            ({"binary": "/b/sops", "allowUserOwnedBinary": "yes"}, "true or false"),
+            ({"allowUserOwnedBinary": True}, "needs sops.binary"),
+        ):
+            p = sops.parse_sops({**base, **raw})
+            self.assertIn(why, p.errors[0], raw)
+
+
 class GenerateSshKeyTest(unittest.TestCase):
     def settings(self, path, generate=True):
         p = sops.parse_sops({"age": {"sshKeyPaths": [path], "generateSshKey": generate}})
