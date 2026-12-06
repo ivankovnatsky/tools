@@ -43,6 +43,135 @@ class LoginOsascriptTest(unittest.TestCase):
     def test_remove_passes_leading_hyphen_name_after_separator(self):
         self.run_captured(login.login_remove, "-x Helper")
 
+    def test_add_expands_home(self):
+        with tempfile.TemporaryDirectory() as home:
+            os.mkdir(os.path.join(home, "A.app"))
+            with (
+                mock.patch.dict(os.environ, {"HOME": home}),
+                mock.patch("subprocess.run") as run,
+            ):
+                run.return_value.returncode = 0
+                self.assertTrue(login.login_add("~/A.app"))
+            self.assertEqual(run.call_args.args[0][-1], os.path.join(home, "A.app"))
+
+    def test_remove_by_path_deletes_listed_path_and_verifies(self):
+        items = [
+            {"name": "A", "path": "/Applications/A.app/"},
+            {"name": "B", "path": "/Applications/B.app"},
+        ]
+
+        def delete(cmd, **_kw):
+            items[:] = [i for i in items if i["path"] != cmd[-1]]
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with (
+            mock.patch.object(login, "login_items_status", lambda: (True, list(items))),
+            mock.patch("subprocess.run", side_effect=delete) as run,
+        ):
+            self.assertTrue(login.login_remove("/Applications/A.app"))
+        cmd = run.call_args.args[0]
+        self.assertIn("whose path is (item 1 of argv)", " ".join(cmd))
+        self.assertEqual(cmd[-1], "/Applications/A.app/")
+        self.assertEqual([i["name"] for i in items], ["B"])
+
+    def test_remove_by_path_fails_when_item_stays(self):
+        items = [{"name": "A", "path": "/Applications/A.app"}]
+        with (
+            mock.patch.object(login, "login_items_status", lambda: (True, items)),
+            mock.patch("subprocess.run") as run,
+        ):
+            run.return_value.returncode = 0
+            self.assertFalse(login.login_remove("/Applications/A.app"))
+
+
+class LoginPathTest(unittest.TestCase):
+    """A path entry is matched by path, so a same-name item elsewhere does not count."""
+
+    def setUp(self):
+        self.items = [{"name": "A", "path": "/Users/me/Applications/Home Manager Apps/A.app"}]
+        self.added = []
+        self.removed = []
+        for patch in (
+            mock.patch.object(common, "NO_STATE", True),
+            mock.patch.object(login, "is_macos", lambda: True),
+            mock.patch.object(login, "login_items_status", lambda: (True, self.items)),
+            mock.patch.object(login, "login_add", lambda a: self.added.append(a) or True),
+            mock.patch.object(login, "login_remove", lambda a: self.removed.append(a) or True),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_cli(self, *args):
+        @click.group()
+        def cli():
+            pass
+
+        login.register(cli)
+        return CliRunner().invoke(cli, ["login", *args])
+
+    def test_add_path_ignores_same_name_elsewhere(self):
+        self.assertEqual(self.run_cli("add", "/Applications/A.app").exit_code, 0)
+        self.assertEqual(self.added, ["/Applications/A.app"])
+
+    def test_add_path_skips_same_path(self):
+        path = self.items[0]["path"]
+        self.assertEqual(self.run_cli("add", path + "/").exit_code, 0)
+        self.assertEqual(self.added, [])
+
+    def test_add_name_matches_by_name(self):
+        self.assertEqual(self.run_cli("add", "A").exit_code, 0)
+        self.assertEqual(self.added, [])
+
+    def test_remove_path(self):
+        path = self.items[0]["path"]
+        self.assertEqual(self.run_cli("remove", "/Applications/A.app").exit_code, 1)
+        self.assertEqual(self.removed, [])
+        self.assertEqual(self.run_cli("remove", path).exit_code, 0)
+        self.assertEqual(self.removed, [path])
+
+
+class LoginRemovePathTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.items = [{"name": "A", "path": "/Apps, Old/A.app"}]
+        self.removed = []
+
+        def remove(entry):
+            self.removed.append(entry)
+            self.items = [i for i in self.items if i["path"] != entry]
+            return True
+
+        for patch in (
+            mock.patch.object(common, "_get_state_dir", lambda: Path(self.dir.name)),
+            mock.patch.object(login, "is_macos", lambda: True),
+            mock.patch.object(login, "login_items_status", lambda: (True, self.items)),
+            mock.patch.object(login, "login_remove", remove),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_cli(self, *args):
+        @click.group()
+        def cli():
+            pass
+
+        login.register(cli)
+        return CliRunner().invoke(cli, ["login", *args])
+
+    def test_comma_path_is_one_entry(self):
+        self.assertEqual(self.run_cli("remove", "/Apps, Old/A.app").exit_code, 0)
+        self.assertEqual(self.removed, ["/Apps, Old/A.app"])
+
+    def test_missing_path_fails(self):
+        self.assertEqual(self.run_cli("remove", "/Apps/None.app").exit_code, 1)
+        self.assertEqual(self.removed, [])
+
+    def test_path_removal_forgets_name_record(self):
+        common.write_list_state(login.STATE, ["A", "B"])
+        self.assertEqual(self.run_cli("remove", "/Apps, Old/A.app").exit_code, 0)
+        self.assertEqual(common.list_state(login.STATE), ["B"])
+
 
 class LoginStateTest(unittest.TestCase):
     def setUp(self):

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -20,16 +22,62 @@ from common import (
 STATE = "login-items"
 
 
-def login_list_status() -> tuple[bool, list[str]]:
-    """Returns (ok, items). ok is False if osascript itself failed."""
-    script = 'tell application "System Events" to get the name of every login item'
-    result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+_ITEMS_SCRIPT = """
+tell application "System Events"
+  set out to ""
+  repeat with li in login items
+    set p to ""
+    try
+      set p to path of li
+    end try
+    if p is missing value then set p to ""
+    set out to out & (name of li) & tab & p & linefeed
+  end repeat
+end tell
+return out
+"""
+
+
+def login_items_status() -> tuple[bool, list[dict]]:
+    """Returns (ok, [{"name", "path"}]); path is None when System Events has none."""
+    result = subprocess.run(["osascript", "-e", _ITEMS_SCRIPT], capture_output=True, text=True)
     if result.returncode != 0:
         return False, []
-    names = result.stdout.strip()
-    if not names:
-        return True, []
-    return True, [n.strip() for n in names.split(",")]
+    items = []
+    for line in result.stdout.splitlines():
+        name, _, path = line.partition("\t")
+        if name.strip():
+            items.append({"name": name.strip(), "path": path.strip() or None})
+    return True, items
+
+
+def login_list_status() -> tuple[bool, list[str]]:
+    """Returns (ok, names). ok is False if osascript itself failed."""
+    ok, items = login_items_status()
+    return ok, [i["name"] for i in items]
+
+
+def _norm(path: str) -> str:
+    """Compare paths resolved: System Events may list an app behind a symlinked folder
+    (e.g. ~/Applications/Home Manager Apps into /nix/store) by either path."""
+    return os.path.realpath(os.path.expanduser(path))
+
+
+def _split(apps: str) -> list[str]:
+    """APPS as entries: one path (starting with / or ~) is never split, since paths may
+    hold commas; anything else is a comma-separated list."""
+    if apps.startswith(("/", "~")):
+        return [apps.strip()]
+    return [a.strip() for a in apps.split(",")]
+
+
+def _listed(entry: str) -> bool | None:
+    """Whether entry is a login item: by path for a path, else by name. None if unreadable."""
+    if "/" in entry:
+        ok, items = login_items_status()
+        return any(i["path"] and _norm(i["path"]) == _norm(entry) for i in items) if ok else None
+    ok, names = login_list_status()
+    return entry in names if ok else None
 
 
 def _app_name(entry: str) -> str:
@@ -40,7 +88,7 @@ def _app_name(entry: str) -> str:
 def _app_path(entry: str) -> str:
     """Accept a full .app path (e.g. ~/Applications/Home Manager Apps/X.app)
     or a bare name resolved under /Applications."""
-    return entry if "/" in entry else f"/Applications/{entry}.app"
+    return os.path.expanduser(entry) if "/" in entry else f"/Applications/{entry}.app"
 
 
 def _osascript_argv(statement: str, arg: str) -> subprocess.CompletedProcess:
@@ -68,10 +116,49 @@ def login_add(entry: str) -> bool:
     return True
 
 
-def login_remove(item_name: str) -> bool:
+_DELETE_AT_PATH = (
+    'tell application "System Events" to delete (every login item whose path is (item 1 of argv))'
+)
+
+
+def _items_at(entry: str) -> list[dict] | None:
+    """Items at path entry (paths exactly as System Events lists them); None if unreadable."""
+    ok, items = login_items_status()
+    if not ok:
+        return None
+    want = _norm(entry)
+    return [i for i in items if i["path"] and _norm(i["path"]) == want]
+
+
+def _paths_at(entry: str) -> list[str] | None:
+    items = _items_at(entry)
+    return None if items is None else [i["path"] for i in items]
+
+
+def _remove_path(entry: str) -> bool:
+    """Delete every item at entry, then check none is left."""
+    paths = _paths_at(entry)
+    if paths is None:
+        print("Error: could not read login items", file=sys.stderr)
+        return False
+    for path in dict.fromkeys(paths):
+        result = _osascript_argv(_DELETE_AT_PATH, path)
+        if result.returncode != 0:
+            print(f"Error removing login item: {result.stderr.strip()}", file=sys.stderr)
+            return False
+    left = _paths_at(entry)
+    if left is None or left:
+        print(f"Error: a login item is still at {entry}", file=sys.stderr)
+        return False
+    return True
+
+
+def login_remove(entry: str) -> bool:
+    """Remove the login item named entry, or every one at entry when it is a path."""
+    if "/" in entry:
+        return _remove_path(entry)
     result = _osascript_argv(
-        'tell application "System Events" to delete login item (item 1 of argv)',
-        item_name,
+        'tell application "System Events" to delete login item (item 1 of argv)', entry
     )
     if result.returncode != 0:
         print(f"Error removing login item: {result.stderr.strip()}", file=sys.stderr)
@@ -126,7 +213,8 @@ def login_set(target_apps: list[str]) -> bool:
 def _forget_removed(removed: set[str]) -> None:
     """Drop removed login items from the state file so a later add redoes them."""
     managed = list_state(STATE)
-    kept = [a for a in managed if _app_name(a) not in removed]
+    names = {r for r in removed if "/" not in r}
+    kept = [a for a in managed if a not in removed and _app_name(a) not in names]
     if kept != managed:
         write_list_state(STATE, kept)
 
@@ -135,10 +223,14 @@ def register(cli):
     @cli.command()
     @click.argument("action", type=click.Choice(["list", "add", "remove", "set"]))
     @click.argument("apps", required=False)
-    def login(action, apps):
+    @click.option("--json", "as_json", is_flag=True, help="list: names and paths as JSON")
+    def login(action, apps, as_json):
         """List, add, remove, or set login items (macOS only)
 
         APPS is a single app name or comma-separated list (e.g. "Amethyst,Hammerspoon,Mac Mouse Fix").
+        APPS starting with / or ~ is one app path, never split (paths may hold commas).
+        An entry with a "/" is an app path: add skips it only when an item has that
+        path, and remove deletes every item at that path (failing when there is none).
 
         The "set" action declaratively syncs login items to the provided list:
         items previously managed by us but no longer in the list are removed.
@@ -148,18 +240,20 @@ def register(cli):
             sys.exit(1)
 
         if action == "list":
-            ok, items = login_list_status()
+            ok, items = login_items_status() if as_json else login_list_status()
             if not ok:
                 print("Could not read login items", file=sys.stderr)
                 sys.exit(1)
-            if not items:
+            if as_json:
+                print(json.dumps({"items": items}))
+            elif not items:
                 print("No login items found.")
             else:
                 for item in items:
                     print(item)
             return
 
-        app_list = [a.strip() for a in apps.split(",")] if apps else []
+        app_list = _split(apps) if apps else []
 
         if action == "add":
             if not app_list:
@@ -170,11 +264,11 @@ def register(cli):
                 return
             ok = True
             for app in app_list:
-                read, existing = login_list_status()
-                if not read:
+                listed = _listed(app)
+                if listed is None:
                     print("Could not read login items", file=sys.stderr)
                     sys.exit(1)
-                if _app_name(app) in existing:
+                if listed:
                     print(f"Already a login item: {app}")
                     continue
                 if login_add(app):
@@ -193,18 +287,24 @@ def register(cli):
             ok = True
             removed = set()
             for app in app_list:
-                read, existing = login_list_status()
-                if not read:
+                listed = _listed(app)
+                if listed is None:
                     _forget_removed(removed)
                     print("Could not read login items", file=sys.stderr)
                     sys.exit(1)
-                if app not in existing:
+                if not listed and "/" in app:
+                    print(f"Error: no login item at {app}", file=sys.stderr)
+                    ok = False
+                    continue
+                if not listed:
                     print(f"Not a login item: {app}")
                     removed.add(app)
                     continue
+                at = _items_at(app) if "/" in app else []
                 if login_remove(app):
                     print(f"Removed login item: {app}")
                     removed.add(app)
+                    removed.update(i["name"] for i in at or [])
                 else:
                     ok = False
             _forget_removed(removed)

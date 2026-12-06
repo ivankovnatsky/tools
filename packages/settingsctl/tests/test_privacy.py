@@ -356,8 +356,9 @@ class NoStateTest(unittest.TestCase):
 
         def osascript(cmd, **_kw):
             script = cmd[-1]
-            if "get the name" in script:
-                return mock.Mock(returncode=0, stdout=", ".join(items), stderr="")
+            if "repeat with li in login items" in script:
+                rows = "".join(f"{n}\t/Applications/{n}.app\n" for n in items)
+                return mock.Mock(returncode=0, stdout=rows, stderr="")
             items.append("A")
             return mock.Mock(returncode=0, stdout="", stderr="")
 
@@ -417,7 +418,7 @@ if __name__ == "__main__":
 
 
 class LoginListTest(unittest.TestCase):
-    def cli(self, osascript_rc, stdout=""):
+    def cli(self, osascript_rc, stdout="", *flags):
         import login
 
         done = mock.Mock(returncode=osascript_rc, stdout=stdout, stderr="boom")
@@ -425,7 +426,7 @@ class LoginListTest(unittest.TestCase):
             mock.patch.object(login, "is_macos", lambda: True),
             mock.patch.object(login.subprocess, "run", return_value=done),
         ):
-            return CliRunner().invoke(settings.cli, ["login", "list"])
+            return CliRunner().invoke(settings.cli, ["login", "list", *flags])
 
     def test_unreadable_login_items_fail_instead_of_looking_empty(self):
         result = self.cli(1)
@@ -434,4 +435,14 @@ class LoginListTest(unittest.TestCase):
 
     def test_empty_and_listed_login_items(self):
         self.assertIn("No login items found.", self.cli(0, "\n").output)
-        self.assertEqual(self.cli(0, "A, B\n").output.split(), ["A", "B"])
+        listed = self.cli(0, "A\t/Applications/A.app\nB, C\t\n")
+        self.assertEqual(listed.output.splitlines(), ["A", "B, C"])
+
+    def test_json_lists_names_and_paths(self):
+        import json
+
+        result = self.cli(0, "A\t/Applications/A.app\nB\t\n", "--json")
+        self.assertEqual(
+            json.loads(result.output)["items"],
+            [{"name": "A", "path": "/Applications/A.app"}, {"name": "B", "path": None}],
+        )
