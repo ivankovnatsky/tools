@@ -64,6 +64,8 @@ from tools.user.files import source_paths as files_source_paths
 from tools.user.flatpak import install_flatpak_packages
 from tools.user.git_repos import install_git_repos
 from tools.user.go import install_go_packages
+from tools.user.ini import has_work as ini_has_work
+from tools.user.ini import install_ini
 from tools.user.launchd import has_work as launchd_has_work
 from tools.user.launchd import (
     install_launchd,
@@ -1146,6 +1148,9 @@ def _run_sections(
     # too, so dropping the last key still restores what tools wrote.
     if "plist" in active and plist_has_work(config.get("plist"), state):
         success &= install_plist(config.get("plist"), state, persist)
+
+    if "ini" in active and ini_has_work(config.get("ini"), state):
+        success &= install_ini(config.get("ini"), state, persist)
 
     # Before launchd: nix-darwin's agents free the labels and plist paths tools writes.
     if "nixDarwin" in active and nix_darwin_has_work(config.get("nixDarwin")):

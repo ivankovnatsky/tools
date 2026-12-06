@@ -55,8 +55,8 @@ tools validate CONFIG... [--platform darwin|linux] [--config-dir DIR]          #
 
 Sections: `bun`, `npm`, `uv`, `go`, `cargo`, `pi`, `mcp`, `curlShell`, `gitRepos`,
 `sops`, `templates`, `files`, `fetch`, `env`, `skills`, `links`, `brew`,
-`ollamaModels`, `flatpak`, `pacman`, `settingsctl`, `users`, `plist`, `launchd`,
-`systemd`, `defaults`, `dock`, `mgmt`, `nixDarwin`.
+`ollamaModels`, `flatpak`, `pacman`, `settingsctl`, `users`, `plist`, `ini`,
+`launchd`, `systemd`, `defaults`, `dock`, `mgmt`, `nixDarwin`.
 
 ### Validate
 
@@ -1487,6 +1487,80 @@ plist:
   if it did not exist before tools; `diff` shows `- restore` or `- delete`. A
   key changed by hand since tools wrote it, or whose file is gone, is left as
   is and forgotten. Runs as the user.
+
+## ini
+
+`ini:` sets single keys in INI-style files without owning the rest of the
+file. Each file goes through a backend that knows its format; `kconfig` (KDE
+rc files such as `kwinrc`, `kdeglobals`, `kxkbrc`, `plasma-localerc`) is the
+only one so far.
+
+```yaml
+ini:
+  kwinrc: # relative: under $XDG_CONFIG_HOME (~/.config)
+    _backend: kconfig # optional; default: the first backend available here
+    Windows:
+      FocusPolicy: FocusFollowsMouse
+    org.kde.kdecoration2:
+      BorderSize: None
+      BorderSizeAuto: false # stored as true/false; numbers as written
+  plasma-org.kde.plasma.desktop-appletsrc:
+    Containments: # a mapping is a nested group: [Containments][1][General]
+      "1":
+        General:
+          wallpaperplugin: org.kde.image
+  ~/.config/kxkbrc: # absolute and ~ paths work too
+    Layout:
+      LayoutList: us,ua
+    TopKey: x # a scalar directly under the file is a root-group key
+```
+
+- A file maps groups to keys; a mapping inside a group is a nested group and a
+  scalar directly under the file is a key of the root group. Values are bool,
+  number or string, stored and compared as strings (`false`, `-0.65`). `1`
+  and `"1"` are the same name, so declaring both is an error.
+- `_backend` (directly under a file, reserved there) picks the backend. Without
+  it the first available one is used: `kconfig` when `kreadconfig6` and
+  `kwriteconfig6` are installed. A file with no backend available, or whose
+  `_backend` is not available, fails the section (`diff` shows `?`). The
+  backend that wrote a key is recorded in state and used to restore it.
+- A file is known by its resolved path: a symlink and its target are one file
+  (declaring both is an error) and tools writes through to the target.
+- Every write and delete is read back. One that does not take fails the
+  deploy. If the command refused, nothing is recorded; if it exited 0 but the
+  value reads back different or not at all, the state record is kept, so the
+  prior value is not lost.
+- Ownership as in `plist`: the first write of a key records its prior value
+  in state. A key that leaves config gets its prior value back, or is deleted
+  if it did not exist before tools (`- restore`, `- delete` in `diff`). A key
+  changed by hand since tools wrote it, or whose file is gone, is left as is
+  and forgotten. Runs as the user.
+
+### kconfig backend
+
+- Uses `kreadconfig6` and `kwriteconfig6` (Plasma's kconfig); tools never
+  edits rc files itself. `<default>` is the root group, so its keys go
+  directly under the file. Group and key names must not start with `#` or
+  `$`, contain `[`, `]`, `=`, `\` or newlines, or have surrounding spaces.
+  Values must not contain carriage returns. Without `_backend`, names are
+  checked by these rules.
+- Only that file counts. Keys are read with `kreadconfig6` from a copy of it
+  under a neutral name, so neither `/etc/xdg` defaults nor the system
+  `kdeglobals` (which KConfig merges into `$XDG_CONFIG_HOME/kdeglobals`) are
+  taken for your value. Only changed keys are written, with `kwriteconfig6`
+  by absolute path (a relative name cascades `/etc/xdg`, and writing a value
+  equal to the system default there is a no-op). Both run with `LC_ALL=C`, so
+  a translated `key[xx]` line is never read in place of `key`.
+- No `--notify` (KConfig ignores it for absolute paths): apps and Plasma see
+  changes when they reload their config, after a restart or re-login, as with
+  plasma-manager.
+- A key missing from `$XDG_CONFIG_HOME/kdeglobals` whose system `kdeglobals`
+  value already matches is left as is and not tracked: `kwriteconfig6` would
+  not write it anyway (checked on desktop).
+- Deleting a `$XDG_CONFIG_HOME/kdeglobals` key that the system `kdeglobals`
+  also sets leaves `key[$d]` in your file (KConfig's way to delete over a
+  default), which hides the system value too.
+- An immutable `[$i]` file, group, parent group or key makes the write fail.
 
 ## nixDarwin
 

@@ -35,6 +35,8 @@ from tools.user.fetch import has_work as fetch_has_work
 from tools.user.files import declared_targets as files_declared_targets
 from tools.user.files import has_system_work as files_has_system_work
 from tools.user.flatpak import diff_flatpak
+from tools.user.ini import diff_ini
+from tools.user.ini import has_work as ini_has_work
 from tools.user.launchd import diff_launchd
 from tools.user.launchd import has_work as launchd_has_work
 from tools.user.links import diff_links
@@ -929,6 +931,11 @@ def show_diff(
         changes = diff_plist(config.get("plist"), state)
         if changes:
             sections.append(("plist", changes))
+
+    if "ini" in active and ini_has_work(config.get("ini"), state):
+        changes = diff_ini(config.get("ini"), state)
+        if changes:
+            sections.append(("ini", changes))
 
     if "nixDarwin" in active and nix_darwin_has_work(config.get("nixDarwin")):
         changes = diff_nix_darwin(config.get("nixDarwin"), full_state, root=False)
