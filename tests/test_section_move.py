@@ -125,7 +125,7 @@ class SectionMoveTest(unittest.TestCase):
             ok = files.install_files(self.files_cfg(), self.tmp, state)
         self.assertTrue(ok, out.getvalue())
         self.assertNotIn("hunter2", "\n".join(preview) + out.getvalue())
-        self.assertIn("Moved aside", out.getvalue())
+        self.assertIn("Overwritten", out.getvalue())
         with open(self.target) as f:
             self.assertEqual(f.read(), '{"a": 1}\n')
 

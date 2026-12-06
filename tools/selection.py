@@ -364,8 +364,10 @@ class _Files:
                 item["check"] = e.check
             if e.skip:
                 item["skip"] = True
-            if not e.backup:
-                item["backup"] = False
+            if e.backup:
+                item["backup"] = True
+            if e.once:
+                item["once"] = True
             if e.restart_units:
                 item["restartUnits"] = list(e.restart_units)
             out.append(item)

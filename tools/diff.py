@@ -62,7 +62,6 @@ from tools.util import (
     get_pkg_post_install,
     get_pkg_source,
     get_pkg_subpackages,
-    looks_like_secret,
     package_entries,
     package_section_errors,
     pkg_install_spec,
@@ -414,6 +413,8 @@ def _diff_files(
         _removable,
         _removal_order,
         _resolve_entries,
+        _secret_content,
+        _shows_diff,
         declared_hooks,
         note_system,
         other_run_targets,
@@ -482,13 +483,15 @@ def _diff_files(
                 continue
             source_mode = stat.S_IMODE(os.stat(source).st_mode)
             effective_mode = desired_mode if desired_mode is not None else source_mode
+            record = state_files.get(target)
             fp = plan_file(
                 target,
                 src_bytes,
                 effective_mode,
-                state_files.get(target),
+                record,
                 0 if system else None,
                 e.backup,
+                e.once,
             )
             if fp.action == "create":
                 changes.append(f"  + create {target}")
@@ -497,21 +500,17 @@ def _diff_files(
                 if e.on_update:
                     held_updates.add(e.on_update)
                 continue
-            elif fp.action == "replace":
-                note = (
-                    aside_note(target, fp.reason)
-                    if e.backup
-                    else f"{fp.reason}; overwritten, backup: false"
-                )
+            elif fp.action == "replace" and not _shows_diff(fp, record, e.backup, target):
+                note = aside_note(target, fp.reason) if e.backup else f"{fp.reason}; overwritten"
                 changes.append(f"  ~ replace {target} ({note}; content not shown)")
-            elif fp.action == "update":
-                is_secret = (
-                    secrets or looks_like_secret(src_bytes) or looks_like_secret(fp.existing)
-                )
-                if is_secret:
-                    changes.append(f"  ~ update {target} (secret, diff suppressed)")
+            elif fp.action in ("update", "replace"):
+                row = f"  ~ {fp.action} {target}"
+                if fp.action == "replace":
+                    row += f" ({fp.reason}; overwritten)"
+                if _secret_content(secrets, record, src_bytes, fp.existing):
+                    changes.append(f"{row} (secret, diff suppressed)")
                 else:
-                    changes.append(f"  ~ update {target}")
+                    changes.append(row)
                     diff_text = format_diff_bytes(src_bytes, fp.existing, target)
                     if diff_text:
                         changes.append(diff_text)

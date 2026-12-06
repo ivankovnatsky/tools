@@ -44,8 +44,11 @@ from tools.util import (
 
 
 def _file_hash(path: str) -> Optional[str]:
-    """sha256 of a file on disk, or None if it cannot be read."""
+    """sha256 of a regular file on disk, or None if it cannot be read. Anything
+    else (a FIFO, a device) is never opened: reading it could block."""
     try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
         with open(path, "rb") as f:
             return hashlib.sha256(f.read()).hexdigest()
     except OSError:
@@ -190,12 +193,12 @@ SKIP_FILES = {".DS_Store", ".gitignore", ".gitkeep"}
 class FilePlan(NamedTuple):
     # create | unchanged | chmod | update | replace | error
     action: str
-    reason: str = ""  # replace: why the existing file is moved aside; error: what failed
+    reason: str = ""  # replace: why tools did not write what is there; error: what failed
     existing: Optional[bytes] = None
 
 
 def _replace(
-    target: str, reason: str, existing: Optional[bytes] = None, backup: bool = True
+    target: str, reason: str, existing: Optional[bytes] = None, backup: bool = False
 ) -> FilePlan:
     refused = aside_refused(target) if backup else None
     if refused:
@@ -213,20 +216,27 @@ def plan_file(
     desired_mode: int,
     record,
     owner: Optional[int] = None,
-    backup: bool = True,
+    backup: bool = False,
+    once: bool = False,
 ) -> FilePlan:
     """What deploying ``desired`` to ``target`` does; shared by deploy and diff.
 
     With ``owner`` (0 for system entries), a file owned by anyone else is replaced
     whatever it holds: its owner could change it after any check.
 
-    Without ``backup``, a replaced file is overwritten instead of moved aside."""
+    A file tools did not write, or that changed since, is overwritten; with
+    ``backup`` it is moved aside first. With ``once``, an existing symlink or
+    regular file is left alone (see `_once_adoptable`)."""
     if not os.path.lexists(target):
         return FilePlan("create")
     if os.path.islink(target):
+        if once:
+            return FilePlan("unchanged")
         return _replace(target, "a symlink", backup=backup)
     if not os.path.isfile(target):
         return FilePlan("error", f"{target} exists and is not a regular file")
+    if once:
+        return FilePlan("unchanged")
     try:
         with open(target, "rb") as f:
             existing = f.read()
@@ -243,6 +253,42 @@ def plan_file(
     if hashlib.sha256(existing).hexdigest() != record.get("hash"):
         return _replace(target, "modified since tools wrote it", existing, backup)
     return FilePlan("update", existing=existing)
+
+
+def _once_adoptable(target: str, source_hash: str, owner: Optional[int]) -> bool:
+    """Whether an existing ``once`` target counts as written by tools: a regular
+    file (never a symlink), owned by ``owner`` when given, holding the source."""
+    try:
+        st = os.lstat(target)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or (owner is not None and st.st_uid != owner):
+        return False
+    return _file_hash(target) == source_hash
+
+
+def _shows_diff(fp: FilePlan, record, backup: bool, target: str) -> bool:
+    """Whether a write may show what it replaces: an update, or an overwrite of the
+    file tools wrote (same identity, when recorded) that changed since. Content
+    tools never wrote, and content moved aside, is never shown: it may hold
+    hand-written secrets."""
+    if fp.existing is None:
+        return False
+    if fp.action == "update":
+        return True
+    if fp.action != "replace" or backup or not isinstance(record, dict) or record.get("dir"):
+        return False
+    return "ino" not in record or same_identity(target, record)
+
+
+def _secret_content(secrets: bool, record, desired: bytes, existing: Optional[bytes]) -> bool:
+    """Whether a diff of ``existing`` against ``desired`` must stay hidden."""
+    return (
+        secrets
+        or record_secret(record)
+        or looks_like_secret(desired)
+        or looks_like_secret(existing or b"")
+    )
 
 
 def _passes_check(check: str, target: str, desired: bytes) -> bool:
@@ -283,19 +329,20 @@ def _copy_file(
     secrets: bool = False,
     record=None,
     owner: Optional[int] = None,
-    backup: bool = True,
+    backup: bool = False,
+    once: bool = False,
     check: Optional[str] = None,
 ) -> Tuple[Optional[bool], str]:
     """Copy source to target atomically, applying mode if provided.
 
-    ``owner`` and ``backup``: see `plan_file`. ``check``: new content is written only
+    ``owner``, ``backup`` and ``once``: see `plan_file`. ``check``: new content is written only
     when it passes (`_passes_check`); a failed check is an error and leaves the target.
 
     Returns (result, source_hash) where result is:
     True if written, False on error, None if up to date.
 
-    A target tools did not write, or that changed since, is moved aside first
-    (overwritten without ``backup``).
+    A target tools did not write, or that changed since, is overwritten with
+    its diff shown (moved aside first with ``backup``, never shown then).
 
     When ``secrets`` is true — or either side (incoming or existing)
     trips the ``looks_like_secret`` heuristic — the inline diff body is
@@ -312,7 +359,7 @@ def _copy_file(
 
     source_hash = hashlib.sha256(desired).hexdigest()
     desired_mode = mode if mode is not None else stat.S_IMODE(os.stat(source).st_mode)
-    fp = plan_file(target, desired, desired_mode, record, owner, backup)
+    fp = plan_file(target, desired, desired_mode, record, owner, backup, once)
     if check and fp.action in ("create", "update", "replace"):
         if not _passes_check(check, target, desired):
             return False, source_hash
@@ -326,7 +373,7 @@ def _copy_file(
             return True, source_hash
     except FileExistsError:
         # Appeared since planning: judge it like any existing file.
-        fp = plan_file(target, desired, desired_mode, record, owner, backup)
+        fp = plan_file(target, desired, desired_mode, record, owner, backup, once)
     except OSError as e:
         log(f"Failed to write {target}: {e}", Color.RED)
         return False, source_hash
@@ -349,11 +396,9 @@ def _copy_file(
         return False, source_hash
 
     diff_body = None
-    if fp.action == "update":
-        is_secret = secrets or looks_like_secret(desired) or looks_like_secret(fp.existing)
-        if not is_secret:
+    if _shows_diff(fp, record, backup, target):
+        if not _secret_content(secrets, record, desired, fp.existing):
             diff_body = format_diff_bytes(desired, fp.existing, target)
-    # Content moved aside is never shown: it may hold hand-written secrets.
 
     try:
         moved = atomic_write(
@@ -366,7 +411,7 @@ def _copy_file(
     if moved:
         log(f"Moved aside ({fp.reason}): {target} -> {moved}", Color.YELLOW)
     elif fp.action == "replace":
-        log(f"Overwritten ({fp.reason}; backup: false): {target}", Color.YELLOW)
+        log(f"Overwritten ({fp.reason}): {target}", Color.YELLOW)
     log(f"{'Updated' if fp.action == 'update' else 'Replaced'}: {target}", Color.GREEN)
     if diff_body:
         print(diff_body)
@@ -374,7 +419,7 @@ def _copy_file(
 
 
 SYSTEM_HINT = "run sudo tools deploy --scope files"
-SYSTEM_KEYS = {"source", "target", "mode", "secrets", "onChange", "check"}
+SYSTEM_KEYS = {"source", "target", "mode", "secrets", "onChange", "check", "backup", "once"}
 SYSTEM_KEY_ERROR = "`system` is not needed: targets the user cannot write are system files"
 _KEYS = {
     "dir",
@@ -388,6 +433,7 @@ _KEYS = {
     "check",
     "skip",
     "backup",
+    "once",
     "restartUnits",
 }
 
@@ -500,7 +546,7 @@ def system_pending(entries, config_dir: str) -> Tuple[List[str], List[str]]:
         except OSError:
             pending.append(e.target)
             continue
-        if plan_file(e.target, desired, mode, None, 0).action != "unchanged":
+        if plan_file(e.target, desired, mode, None, 0, once=e.once).action != "unchanged":
             pending.append(e.target)
     return pending, unchecked
 
@@ -544,10 +590,11 @@ class Entry(NamedTuple):
     directory: bool = False
     on_update: Optional[str] = None
     skip: bool = False
-    backup: bool = True
+    backup: bool = False
     restart_units: Tuple[str, ...] = ()
     unmounted: Optional[str] = None
     check: Optional[str] = None
+    once: bool = False
 
 
 def declared_hooks(entries, skipped: bool = False) -> set:
@@ -639,7 +686,10 @@ def _resolve_entries(
       - directory entry: {target, directory: true, mode?, onChange?, onUpdate?}
 
     ``skip: true`` keeps an entry declared but unwritten (see `install_files`);
-    it is rejected on a dir entry.
+    it is rejected on a dir entry. ``backup: true`` (move a file tools did not
+    write aside before overwriting it) and ``once: true`` (write only while the
+    target is missing) pick the write mode of a file or dir entry; the default
+    overwrites. A directory entry takes neither.
 
     The ``secrets`` flag, when true, suppresses inline content diffs in
     both ``tools deploy`` and ``tools diff`` for that entry. On a dir
@@ -728,12 +778,19 @@ def _resolve_entries(
                 f"skip is supported on single files and templates, not dir: trees: {entry!r}"
             )
             continue
-        backup = entry.get("backup", True)
+        backup = entry.get("backup", False)
         if not isinstance(backup, bool):
             errors.append(f"`backup` must be a bool, got {type(backup).__name__} in {entry!r}")
             continue
-        if entry.get("directory") is True and "backup" in entry:
-            errors.append(f"`backup` does not apply to a directory entry: {entry!r}")
+        once = entry.get("once", False)
+        if not isinstance(once, bool):
+            errors.append(f"`once` must be a bool, got {type(once).__name__} in {entry!r}")
+            continue
+        if entry.get("directory") is True and ("backup" in entry or "once" in entry):
+            errors.append(f"`backup` and `once` do not apply to a directory entry: {entry!r}")
+            continue
+        if backup and once:
+            errors.append(f"`backup` and `once` exclude each other: {entry!r}")
             continue
         if entry_system != system:
             continue
@@ -795,6 +852,7 @@ def _resolve_entries(
                             skip,
                             backup,
                             units,
+                            once=once,
                         )
                     )
             if "target" in entry and any(is_system_entry({"target": e.target}) for e in tree):
@@ -823,6 +881,7 @@ def _resolve_entries(
                     backup,
                     units,
                     check=check,
+                    once=once,
                 )
             )
             continue
@@ -1077,10 +1136,20 @@ def install_files(
                 record=record,
                 owner=0 if system else None,
                 backup=e.backup,
+                once=e.once,
                 check=e.check,
             )
             if source_hash and result is not False:
-                managed[target] = _record(target, source_hash)
+                if (
+                    e.once
+                    and result is None
+                    and not _once_adoptable(target, source_hash, 0 if system else None)
+                ):
+                    # Left to the app: still ours to remove only if tools wrote it.
+                    if record is not None:
+                        managed[target] = record
+                else:
+                    managed[target] = _record(target, source_hash)
         if e.on_update:
             if result is False:
                 unsettled.add(e.on_update)

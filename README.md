@@ -266,8 +266,20 @@ Notable keys:
   suppresses inline content diffs for that entry. Removals wait while any entry
   is malformed; a target refused by another owner stays tracked and does not
   hold others.
-- An existing target that differs is replaced; one tools did not write, or
-  that changed since, is moved aside first (see Ownership).
+- Each file is written in one of three modes:
+
+  | Mode | Key | Existing target that differs | Entry removed |
+  | --- | --- | --- | --- |
+  | overwrite (default) | none (`backup: false` is the same) | overwritten every deploy; diff shown when tools wrote the file and it changed since (an app rewrote it), so the change can be copied into the repo; content tools never wrote is not shown | deleted if unchanged since tools wrote it |
+  | once | `once: true` | left to the app; written again only when missing; no chmod | deleted if unchanged since tools wrote it |
+  | backup | `backup: true` | one tools did not write, or that changed since, moved aside to `<target>.tools` first (see Ownership) | deleted, then `<target>.tools` restored |
+
+  In every mode an existing `<target>.tools` is restored when the entry is
+  removed (backups from before the modes included). Records carry no mode, so
+  switching an entry's mode keeps its state. `once` and `backup` exclude each
+  other and do not apply to `directory` entries; on a `dir:` tree they apply to
+  every file in it. `secrets: true`, a secret's record and the secret heuristic
+  suppress the diff.
 - Whether an absolute `target` (after `~` expansion) is a user or a system
   file follows Unix permissions for the invoking user (`SUDO_USER` under
   sudo): walk down from `/` towards the target's directory (following
@@ -277,13 +289,14 @@ Notable keys:
   can write the directory where the walk stopped. Otherwise it is a root-owned
   system file, deployed only
   by `sudo tools deploy` and tracked in root's records. It takes only `source`,
-  `target`, `mode`, `secrets` and `onChange` (run as root, see below); a target
+  `target`, `mode`, `secrets`, `onChange` (run as root, see below), `check`,
+  `backup` and `once`; a target
   in a directory a non-root user can change is refused. A target not owned by root is replaced even when its
   content matches. As the user, deploy and diff leave it alone and print one
   note listing the system files that differ (and any it cannot read to
-  check). The usual move-aside rule applies
-  (an `/etc/static` symlink is moved aside like a file). A `system:` key is an
-  error: the target alone decides.
+  check). The usual modes apply (an `/etc/static` symlink is overwritten, or
+  moved aside with `backup: true`, like a file). A `system:` key is an error:
+  the target alone decides.
 
   ```yaml
   files:
@@ -296,16 +309,8 @@ Notable keys:
   on `dir:` trees) keeps the entry declared but
   writes nothing: the target is neither written nor removed, its state record
   stays as is, and its hooks do not run. Diff and deploy list it as
-  `= skip <target>`, which alone does not prompt. Use it for files an app
-  rewrites (recent-project lists and the like), and flip it off for one deploy
-  to push repo changes; the target is then treated as before (moved aside once
-  if it changed since tools wrote it).
-- `backup: false` (on user `source`/`target` and `dir:` entries, not system
-  files) overwrites a
-  target tools did not write, or that changed since, instead of moving it aside
-  to `<target>.tools`; an earlier backup does not block it. Use it for files an
-  app rewrites when the repo version should always win (what the app wrote
-  there is lost); `skip: true` keeps the app's version instead.
+  `= skip <target>`, which alone does not prompt. Flip it off for one deploy
+  to push repo changes; the target is then written in its mode.
 - `directory: true` ensures the directory (and its parents) exists and applies
   `mode`. Only a directory tools created is tracked, and it is removed only
   while empty; parents and pre-existing directories are never removed. Other
@@ -556,12 +561,12 @@ templates:
 - Only tracked, unmodified files are removed; any invalid entry holds removals.
 - Nothing is removed through a managed link.
 - sops/templates state keeps device, inode and mtime, never values or hashes.
-- A target whose content differs is replaced. If tools did not write it (untracked) or it changed since tools wrote it, it is first renamed to `<target>.tools`, keeping its mode, and the backup path is logged; a file tools wrote and nobody changed is replaced without a backup. This applies to `files`, `sops`, `templates`, `fetch` and `env`. A symlink at the target is never followed: the link itself is renamed. Backups are never removed by tools; when a `files:` entry is dropped and tools removes its target, `<target>.tools` is renamed back to `<target>` (`~ restore` in diff).
-- `files:` and `templates` entries with `backup: false` are overwritten instead (see Config).
+- A target whose content differs is replaced. If tools did not write it (untracked) or it changed since tools wrote it, it is first renamed to `<target>.tools`, keeping its mode, and the backup path is logged; a file tools wrote and nobody changed is replaced without a backup. This applies to `sops`, `templates`, `fetch`, `env` and `files:` entries with `backup: true`. A symlink at the target is never followed: the link itself is renamed. Backups are never removed by tools; when a `files:` entry is dropped and tools removes its target, `<target>.tools` is renamed back to `<target>` (`~ restore` in diff).
+- Other `files:` entries are overwritten or left alone by their mode (see Config); `templates` entries with `backup: false` are overwritten.
 - A target is moved aside at most once: if it needs replacing again while `<target>.tools` already exists, that entry fails (`!` in diff) and the file is left as is; other entries proceed. Remove the backup to let tools move it aside again.
 - The replacement is written to a temp file first, so a failed write or download leaves the old file in place.
 - `tools diff` shows such a write as `~ replace <target> (<reason>; old file moved aside to <target>.tools ...)`.
-- Content tools did not write, or that changed since, is never shown.
+- Content tools did not write, or that changed since, is never shown, except a `files:` overwrite of a file tools wrote (see Config).
 - `force:` was removed; setting it is a config error.
 - State entries match declared paths by file identity, so a respelled path (alias, case) is the same entry.
 - A tracked entry also records the file's device and inode; another file at that path (for example behind a repointed parent symlink) counts as untracked. A changed device number alone (APFS renumbers at mount) is accepted when the inode and mtime (or the `files:` hash) still match, and is re-recorded.

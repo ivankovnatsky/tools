@@ -18,6 +18,30 @@ def _replace_row(path, reason):
     return f"  ~ replace {path} ({reason}; old file moved aside to {path}.tools; content not shown)"
 
 
+def _overwrite_row(path, reason):
+    return f"  ~ replace {path} ({reason}; overwritten; content not shown)"
+
+
+def _assert_fifo_is_an_error(case, mode):
+    import signal
+
+    os.makedirs(os.path.dirname(case.target))
+    os.mkfifo(case.target)
+
+    def hung(*_):
+        raise TimeoutError("blocked on the FIFO")
+
+    old = signal.signal(signal.SIGALRM, hung)
+    signal.alarm(5)
+    try:
+        case.assertIn("not a regular file", case.diff(case.entries(**mode))[0])
+        case.assertFalse(case.deploy(case.entries(**mode))[0])
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+    case.assertNotIn(case.target, case.state.get("files", {}))
+
+
 def _backups(path):
     d, base = os.path.split(path)
     return sorted(os.path.join(d, n) for n in os.listdir(d) if n == base + ".tools")
@@ -208,7 +232,7 @@ class FilesUntrackedContentTest(unittest.TestCase):
             _write(target, "INTERNAL_TOKEN = handwrittenvalue\n")
             entries = [{"source": "src", "target": target}]
             rows = _diff_files(entries, d, {})
-            self.assertEqual(rows, [_replace_row(target, "not tracked by tools")])
+            self.assertEqual(rows, [_overwrite_row(target, "not tracked by tools")])
             out = io.StringIO()
             with contextlib.redirect_stdout(out), mock.patch("tools.user.files.log") as log:
                 files.install_files(entries, d, {})
@@ -269,7 +293,7 @@ class FilesIdentityTest(unittest.TestCase):
             link = os.path.join(d, "link")
             os.symlink(a, link)
             target = os.path.join(link, "app.ini")
-            entries = [{"source": "src", "target": target}]
+            entries = [{"source": "src", "target": target, "backup": True}]
             state = {}
             with mock.patch("tools.user.files.log"):
                 files.install_files(entries, d, state)
@@ -291,7 +315,7 @@ class FilesIdentityTest(unittest.TestCase):
             d = os.path.realpath(d)
             _write(os.path.join(d, "src"), "fresh = 1\n")
             target = os.path.join(d, "settings.toml")
-            entries = [{"source": "src", "target": target}]
+            entries = [{"source": "src", "target": target, "backup": True}]
             state = {}
             with mock.patch("tools.user.files.log"):
                 files.install_files(entries, d, state)
@@ -310,7 +334,7 @@ class FilesIdentityTest(unittest.TestCase):
             _write(os.path.join(d, "src"), "fresh = 1\n")
             target = os.path.join(d, "settings.toml")
             _write(target, "edited = 1\n")
-            entries = [{"source": "src", "target": target}]
+            entries = [{"source": "src", "target": target, "backup": True}]
             # Written before inodes were tracked: only a hash, now stale.
             state = {"files": {target: {"hash": hashlib.sha256(b"old").hexdigest()}}}
             rows = _diff_files(entries, d, state)
@@ -950,7 +974,9 @@ class DirectoryEntryTest(unittest.TestCase):
             self.assertEqual(len(errors), 1, entry)
 
 
-class MoveAsideTest(unittest.TestCase):
+class _FileModeCase(unittest.TestCase):
+    MODE: dict = {}
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.d = os.path.realpath(self._tmp.name)
@@ -962,17 +988,23 @@ class MoveAsideTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def entries(self, **extra):
-        return [{"source": "src", "target": self.target, **extra}]
+        return [{"source": "src", "target": self.target, **{**self.MODE, **extra}}]
 
     def deploy(self, entries):
-        with mock.patch("tools.user.files.log") as log:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch("tools.user.files.log") as log:
             ok = files.install_files(entries, self.d, self.state)
+        self.printed = out.getvalue()
         return ok, repr(log.call_args_list)
 
     def diff(self, entries):
         from tools.diff import _diff_files
 
         return _diff_files(entries, self.d, self.state)
+
+
+class MoveAsideTest(_FileModeCase):
+    MODE = {"backup": True}
 
     def test_untracked_differing_target_moved_aside(self):
         _write(self.target, "mine\n", 0o600)
@@ -1103,7 +1135,9 @@ class MoveAsideTest(unittest.TestCase):
 
     def test_declared_backup_path_is_not_restored(self):
         _write(os.path.join(self.d, "src2"), "second\n")
-        both = self.entries() + [{"source": "src2", "target": self.target + ".tools"}]
+        both = self.entries() + [
+            {"source": "src2", "target": self.target + ".tools", "backup": True}
+        ]
         self.assertTrue(self.deploy(both)[0])
         rest = both[1:]
         self.assertEqual(self.diff(rest), [f"  - remove {self.target}"])
@@ -1177,10 +1211,6 @@ class MoveAsideTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("unknown keys ['skp']", log)
         self.assertFalse(os.path.exists(self.target))
-
-    def test_once_key_is_unknown(self):
-        _, errors = files._resolve_entries(self.entries(once=True), self.d)
-        self.assertIn("unknown keys ['once']", errors[0])
 
     def _appearing(self, content):
         real = files.atomic_write
@@ -1265,50 +1295,376 @@ class SkipTest(MoveAsideTest):
             )
 
 
-class BackupFalseTest(MoveAsideTest):
-    def test_modified_target_overwritten_without_backup(self):
-        self.assertTrue(self.deploy(self.entries(backup=False))[0])
-        _write(self.target, "app rewrote this\n")
+class OverwriteTest(_FileModeCase):
+    """The default mode: overwrite on every deploy, never move aside."""
+
+    def test_modified_target_overwritten_with_diff(self):
+        self.assertTrue(self.deploy(self.entries())[0])
+        _write(self.target, "apprewrote = 1\n")
+        rows = self.diff(self.entries())
         self.assertEqual(
-            self.diff(self.entries(backup=False)),
+            rows[0], f"  ~ replace {self.target} (modified since tools wrote it; overwritten)"
+        )
+        self.assertIn("apprewrote", "".join(rows[1:]))
+        ok, log = self.deploy(self.entries())
+        self.assertTrue(ok)
+        self.assertIn("Overwritten (modified since tools wrote it)", log)
+        self.assertIn("apprewrote", self.printed)
+        self.assertEqual(_read(self.target), "fresh = 1\n")
+        self.assertEqual(_backups(self.target), [])
+        self.assertEqual(self.diff(self.entries()), [])
+
+    def test_other_file_at_target_overwritten_content_not_shown(self):
+        self.assertTrue(self.deploy(self.entries())[0])
+        tmp = self.target + ".tmp"
+        _write(tmp, "apprenamed = 1\n")
+        os.replace(tmp, self.target)
+        self.assertEqual(
+            self.diff(self.entries()),
+            [_overwrite_row(self.target, "replaced since tools wrote it")],
+        )
+        ok, log = self.deploy(self.entries())
+        self.assertTrue(ok)
+        self.assertNotIn("apprenamed", self.printed + log)
+        self.assertEqual(_read(self.target), "fresh = 1\n")
+
+    def test_directory_record_never_shows_content(self):
+        _write(self.target, "handwritten = 1\n")
+        fp = files.plan_file(self.target, b"fresh = 1\n", 0o644, {"hash": "x"})
+        self.assertTrue(files._shows_diff(fp, {"hash": "x"}, False, self.target))
+        dir_record = {"dir": True, "ino": os.lstat(self.target).st_ino}
+        self.assertFalse(files._shows_diff(fp, dir_record, False, self.target))
+
+    def test_fifo_at_target_is_an_error_without_blocking(self):
+        _assert_fifo_is_an_error(self, {})
+
+    def test_fifo_at_removed_legacy_target_kept_without_blocking(self):
+        import signal
+
+        os.makedirs(os.path.dirname(self.target))
+        os.mkfifo(self.target)
+        self.state = {"files": {self.target: {"hash": "x"}}}
+
+        def hung(*_):
+            raise TimeoutError("blocked on the FIFO")
+
+        old = signal.signal(signal.SIGALRM, hung)
+        signal.alarm(5)
+        try:
+            self.assertIn("keep", self.diff([])[0])
+            ok, log = self.deploy([])
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+        self.assertTrue(ok)
+        self.assertIn("Keeping", log)
+        self.assertTrue(os.path.exists(self.target))
+        self.assertIn(self.target, self.state["files"])
+
+    def test_untracked_target_overwritten_content_not_shown(self):
+        _write(self.target, "handwritten = 1\n")
+        self.assertEqual(
+            self.diff(self.entries()), [_overwrite_row(self.target, "not tracked by tools")]
+        )
+        ok, log = self.deploy(self.entries())
+        self.assertTrue(ok)
+        self.assertNotIn("handwritten", self.printed + log)
+        self.assertEqual(_read(self.target), "fresh = 1\n")
+        self.assertEqual(_backups(self.target), [])
+        self.assertIn(self.target, self.state["files"])
+
+    def test_secrets_entry_hides_overwritten_content(self):
+        self.assertTrue(self.deploy(self.entries(secrets=True))[0])
+        _write(self.target, "apprewrote = 1\n")
+        self.assertEqual(
+            self.diff(self.entries(secrets=True)),
             [
-                f"  ~ replace {self.target} (modified since tools wrote it; "
-                "overwritten, backup: false; content not shown)"
+                f"  ~ replace {self.target} (modified since tools wrote it; overwritten) "
+                "(secret, diff suppressed)"
             ],
         )
-        ok, log = self.deploy(self.entries(backup=False))
-        self.assertTrue(ok)
-        self.assertIn("backup: false", log)
-        self.assertEqual(_read(self.target), "fresh = 1\n")
+        self.assertTrue(self.deploy(self.entries(secrets=True))[0])
+        self.assertNotIn("apprewrote", self.printed)
+
+    def test_secret_record_hides_overwritten_content(self):
+        self.assertTrue(self.deploy(self.entries())[0])
+        _write(self.target, "apprewrote = 1\n")
+        self.state["files"][self.target] = files.record_for(self.target, "x", secret=True)
+        rows = self.diff(self.entries())
+        self.assertIn("(secret, diff suppressed)", rows[0])
+        self.assertTrue(self.deploy(self.entries())[0])
+        self.assertNotIn("apprewrote", self.printed)
+
+    def test_symlink_replaced_not_followed(self):
+        pointee = os.path.join(self.d, "pointee")
+        _write(pointee, "theirs\n")
+        os.makedirs(os.path.dirname(self.target))
+        os.symlink(pointee, self.target)
+        self.assertEqual(self.diff(self.entries()), [_overwrite_row(self.target, "a symlink")])
+        self.assertTrue(self.deploy(self.entries())[0])
+        self.assertFalse(os.path.islink(self.target))
+        self.assertEqual(_read(pointee), "theirs\n")
         self.assertEqual(_backups(self.target), [])
 
     def test_earlier_backup_does_not_block(self):
         _write(self.target + ".tools", "old backup\n")
         _write(self.target, "mine\n")
-        self.assertEqual(self.diff(self.entries(backup=False))[0][:4], "  ~ ")
-        self.assertTrue(self.deploy(self.entries(backup=False))[0])
+        self.assertEqual(self.diff(self.entries())[0][:4], "  ~ ")
+        self.assertTrue(self.deploy(self.entries())[0])
         self.assertEqual(_read(self.target), "fresh = 1\n")
         self.assertEqual(_read(self.target + ".tools"), "old backup\n")
 
-    def test_dir_tree_propagates_backup_false(self):
+    def test_backup_false_is_the_default(self):
+        _write(self.target, "mine\n")
+        self.assertEqual(self.diff(self.entries(backup=False)), self.diff(self.entries()))
+        self.assertTrue(self.deploy(self.entries(backup=False))[0])
+        self.assertEqual(_backups(self.target), [])
+
+    def test_removed_entry_deleted(self):
+        self.assertTrue(self.deploy(self.entries())[0])
+        self.assertEqual(self.diff([]), [f"  - remove {self.target}"])
+        self.assertTrue(self.deploy([])[0])
+        self.assertFalse(os.path.lexists(self.target))
+        self.assertNotIn(self.target, self.state["files"])
+
+    def test_dir_tree_defaults_to_overwrite(self):
         _write(os.path.join(self.d, "tree", "a.conf"), "a\n")
         with mock.patch.dict(os.environ, {"HOME": os.path.join(self.d, "home")}):
             target = os.path.join(self.d, "home", "a.conf")
             _write(target, "mine\n")
-            self.assertTrue(self.deploy([{"dir": "tree", "backup": False}])[0])
+            self.assertTrue(self.deploy([{"dir": "tree"}])[0])
             self.assertEqual(_read(target), "a\n")
             self.assertEqual(_backups(target), [])
 
+    def test_dir_tree_propagates_backup_and_once(self):
+        _write(os.path.join(self.d, "tree", "a.conf"), "a\n")
+        with mock.patch.dict(os.environ, {"HOME": os.path.join(self.d, "home")}):
+            target = os.path.join(self.d, "home", "a.conf")
+            _write(target, "mine\n")
+            self.assertTrue(self.deploy([{"dir": "tree", "once": True}])[0])
+            self.assertEqual(_read(target), "mine\n")
+            self.assertTrue(self.deploy([{"dir": "tree", "backup": True}])[0])
+            self.assertEqual(_read(target), "a\n")
+            self.assertEqual(_read(target + ".tools"), "mine\n")
+
+    def test_target_appearing_after_plan_is_overwritten(self):
+        real = files.atomic_write
+
+        def write(path, *args, **kwargs):
+            if kwargs.get("exclusive") and not os.path.lexists(path):
+                _write(path, "raced\n")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(files, "atomic_write", side_effect=write):
+            self.assertTrue(self.deploy(self.entries())[0])
+        self.assertEqual(_read(self.target), "fresh = 1\n")
+        self.assertEqual(_backups(self.target), [])
+
+
+class ModeKeysTest(_FileModeCase):
     def test_non_bool_backup_is_a_config_error(self):
         ok, _ = self.deploy(self.entries(backup="no"))
         self.assertFalse(ok)
         self.assertIn("`backup` must be a bool", self.diff(self.entries(backup="no"))[0])
 
-    def test_backup_on_directory_entry_is_a_config_error(self):
-        entries = [{"target": os.path.join(self.d, "made"), "directory": True, "backup": False}]
-        ok, _ = self.deploy(entries)
+    def test_non_bool_once_is_a_config_error(self):
+        ok, _ = self.deploy(self.entries(once="yes"))
         self.assertFalse(ok)
-        self.assertFalse(os.path.exists(os.path.join(self.d, "made")))
+        self.assertFalse(os.path.exists(self.target))
+        self.assertIn("`once` must be a bool", self.diff(self.entries(once="yes"))[0])
+
+    def test_backup_and_once_exclude_each_other(self):
+        ok, _ = self.deploy(self.entries(backup=True, once=True))
+        self.assertFalse(ok)
+        self.assertFalse(os.path.exists(self.target))
+        self.assertIn("exclude each other", self.diff(self.entries(backup=True, once=True))[0])
+
+    def test_backup_or_once_on_directory_entry_is_a_config_error(self):
+        for key in ("backup", "once"):
+            entries = [{"target": os.path.join(self.d, "made"), "directory": True, key: False}]
+            ok, _ = self.deploy(entries)
+            self.assertFalse(ok, key)
+            self.assertFalse(os.path.exists(os.path.join(self.d, "made")))
+
+
+class OnceTest(_FileModeCase):
+    MODE = {"once": True}
+
+    def test_missing_target_created_and_tracked(self):
+        self.assertEqual(self.diff(self.entries()), [f"  + create {self.target}"])
+        self.assertTrue(self.deploy(self.entries())[0])
+        self.assertEqual(_read(self.target), "fresh = 1\n")
+        self.assertIn(self.target, self.state["files"])
+
+    def test_app_changes_left_alone_and_record_kept(self):
+        self.assertTrue(self.deploy(self.entries())[0])
+        record = dict(self.state["files"][self.target])
+        _write(self.target, "app state\n", 0o600)
+        _write(os.path.join(self.d, "src"), "fresh = 2\n")
+        self.assertEqual(self.diff(self.entries()), [])
+        self.assertTrue(self.deploy(self.entries(mode="0644"))[0])
+        self.assertEqual(_read(self.target), "app state\n")
+        self.assertEqual(os.stat(self.target).st_mode & 0o777, 0o600)
+        self.assertEqual(self.state["files"][self.target], record)
+
+    def test_untracked_target_left_alone_and_not_tracked(self):
+        _write(self.target, "mine\n")
+        self.assertEqual(self.diff(self.entries()), [])
+        self.assertTrue(self.deploy(self.entries())[0])
+        self.assertEqual(_read(self.target), "mine\n")
+        self.assertNotIn(self.target, self.state.get("files", {}))
+        self.assertTrue(self.deploy([])[0])
+        self.assertEqual(_read(self.target), "mine\n")
+
+    def test_untracked_identical_target_adopted(self):
+        _write(self.target, "fresh = 1\n")
+        self.assertTrue(self.deploy(self.entries())[0])
+        self.assertIn(self.target, self.state["files"])
+
+    def test_untracked_symlink_left_alone_and_not_tracked(self):
+        pointee = os.path.join(self.d, "pointee")
+        _write(pointee, "fresh = 1\n")
+        os.makedirs(os.path.dirname(self.target))
+        os.symlink(pointee, self.target)
+        self.assertTrue(self.deploy(self.entries())[0])
+        self.assertTrue(os.path.islink(self.target))
+        self.assertNotIn(self.target, self.state.get("files", {}))
+
+    def test_deleted_target_written_again(self):
+        self.assertTrue(self.deploy(self.entries())[0])
+        os.remove(self.target)
+        self.assertEqual(self.diff(self.entries()), [f"  + create {self.target}"])
+        self.assertTrue(self.deploy(self.entries())[0])
+        self.assertEqual(_read(self.target), "fresh = 1\n")
+
+    def test_fifo_at_target_is_an_error_without_blocking(self):
+        _assert_fifo_is_an_error(self, {"once": True})
+
+    def test_directory_at_target_is_an_error(self):
+        os.makedirs(self.target)
+        self.assertEqual(self.diff(self.entries())[0][:4], "  ! ")
+        self.assertFalse(self.deploy(self.entries())[0])
+
+    def test_removed_unchanged_target_deleted(self):
+        self.assertTrue(self.deploy(self.entries())[0])
+        self.assertEqual(self.diff([]), [f"  - remove {self.target}"])
+        self.assertTrue(self.deploy([])[0])
+        self.assertFalse(os.path.lexists(self.target))
+        self.assertNotIn(self.target, self.state["files"])
+
+    def test_removed_target_the_app_changed_kept(self):
+        self.assertTrue(self.deploy(self.entries())[0])
+        _write(self.target, "app state\n")
+        self.assertTrue(self.deploy([])[0])
+        self.assertEqual(_read(self.target), "app state\n")
+
+    def test_check_runs_only_on_create(self):
+        marker = os.path.join(self.d, "checked")
+        entries = self.entries(check=f"touch {marker} && test -f %s")
+        self.assertTrue(self.deploy(entries)[0])
+        self.assertTrue(os.path.exists(marker))
+        os.remove(marker)
+        _write(self.target, "app state\n")
+        self.assertTrue(self.deploy(entries)[0])
+        self.assertFalse(os.path.exists(marker))
+
+    def test_on_change_runs_only_on_create(self):
+        marker = os.path.join(self.d, "changed")
+        entries = self.entries(onChange=f"touch {marker}")
+        self.assertTrue(self.deploy(entries)[0])
+        self.assertTrue(os.path.exists(marker))
+        os.remove(marker)
+        _write(os.path.join(self.d, "src"), "fresh = 2\n")
+        self.assertTrue(self.deploy(entries)[0])
+        self.assertFalse(os.path.exists(marker))
+
+
+class ModeTransitionTest(_FileModeCase):
+    """Switching an entry's mode reuses its state record as is: records carry no mode."""
+
+    def test_overwrite_to_once_keeps_app_changes_and_record(self):
+        self.assertTrue(self.deploy(self.entries())[0])
+        record = dict(self.state["files"][self.target])
+        _write(self.target, "app state\n")
+        self.assertTrue(self.deploy(self.entries(once=True))[0])
+        self.assertEqual(_read(self.target), "app state\n")
+        self.assertEqual(self.state["files"][self.target], record)
+
+    def test_once_to_overwrite_overwrites_app_changes_with_diff(self):
+        self.assertTrue(self.deploy(self.entries(once=True))[0])
+        _write(self.target, "appstate = 1\n")
+        self.assertEqual(
+            self.diff(self.entries())[0],
+            f"  ~ replace {self.target} (modified since tools wrote it; overwritten)",
+        )
+        self.assertTrue(self.deploy(self.entries())[0])
+        self.assertIn("appstate", self.printed)
+        self.assertEqual(_read(self.target), "fresh = 1\n")
+        self.assertEqual(_backups(self.target), [])
+
+    def test_once_untracked_to_overwrite_hides_content(self):
+        _write(self.target, "handwritten = 1\n")
+        self.assertTrue(self.deploy(self.entries(once=True))[0])
+        self.assertEqual(
+            self.diff(self.entries()), [_overwrite_row(self.target, "not tracked by tools")]
+        )
+
+    def test_overwrite_to_backup_moves_changes_aside(self):
+        self.assertTrue(self.deploy(self.entries())[0])
+        _write(self.target, "app state\n")
+        self.assertEqual(
+            self.diff(self.entries(backup=True)),
+            [_replace_row(self.target, "modified since tools wrote it")],
+        )
+        self.assertTrue(self.deploy(self.entries(backup=True))[0])
+        self.assertEqual(_read(self.target + ".tools"), "app state\n")
+        self.assertEqual(_read(self.target), "fresh = 1\n")
+
+    def test_backup_to_overwrite_keeps_backup_and_restores_it_on_removal(self):
+        # Records and `.tools` files from the old move-aside default.
+        _write(self.target, "original\n", 0o600)
+        self.assertTrue(self.deploy(self.entries(backup=True))[0])
+        _write(self.target, "app state\n")
+        self.assertTrue(self.deploy(self.entries())[0])
+        self.assertEqual(_read(self.target), "fresh = 1\n")
+        self.assertEqual(_read(self.target + ".tools"), "original\n")
+        self.assertEqual(
+            self.diff([]),
+            [f"  - remove {self.target}", f"  ~ restore {self.target}.tools -> {self.target}"],
+        )
+        self.assertTrue(self.deploy([])[0])
+        self.assertEqual(_read(self.target), "original\n")
+        self.assertEqual(_backups(self.target), [])
+
+    def test_backup_to_once_keeps_backup_until_removal(self):
+        _write(self.target, "original\n")
+        self.assertTrue(self.deploy(self.entries(backup=True))[0])
+        self.assertTrue(self.deploy(self.entries(once=True))[0])
+        self.assertEqual(_read(self.target), "fresh = 1\n")
+        self.assertTrue(self.deploy([])[0])
+        self.assertEqual(_read(self.target), "original\n")
+
+    def test_legacy_hash_only_record_in_each_mode(self):
+        for mode in ({}, {"once": True}, {"backup": True}):
+            with self.subTest(mode=mode):
+                self.state = {"files": {self.target: {"hash": _write(self.target, "fresh = 1\n")}}}
+                self.assertTrue(self.deploy(self.entries(**mode))[0])
+                self.assertIn("ino", self.state["files"][self.target])
+                _write(self.target, "edited\n")
+                self.state["files"][self.target] = {"hash": "stale"}
+                self.assertTrue(self.deploy(self.entries(**mode))[0])
+                expected = "edited\n" if mode.get("once") else "fresh = 1\n"
+                self.assertEqual(_read(self.target), expected)
+                for leftover in _backups(self.target):
+                    os.remove(leftover)
+
+    def test_pending_restore_record_still_restored(self):
+        _write(self.target + ".tools", "original\n")
+        self.state = {"files": {self.target: {"hash": "x", "restore": True}}}
+        self.assertEqual(self.diff([]), [f"  ~ restore {self.target}.tools -> {self.target}"])
+        self.assertTrue(self.deploy([])[0])
+        self.assertEqual(_read(self.target), "original\n")
+        self.assertNotIn(self.target, self.state["files"])
 
 
 class DirTargetTest(unittest.TestCase):

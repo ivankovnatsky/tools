@@ -603,6 +603,25 @@ class SystemFilesTest(SystemFilesBase):
         self.assertNotEqual(_read_file(target), "hand\n")
         self.assertEqual(_read_file(target + ".tools"), "earlier\n")
 
+    def test_backup_and_once_survive_narrowing(self):
+        once, backup = os.path.join(self.home, "o"), os.path.join(self.home, "b")
+        _write(once, "hand\n")
+        _write(backup, "hand\n")
+        entries = [
+            {"source": "etc/shells", "target": once, "once": True},
+            {"source": "etc/shells", "target": backup, "backup": True},
+        ]
+        state = {}
+        ok = self.narrowed(
+            {once, backup},
+            entries,
+            state,
+            lambda c: files_mod.install_files(c["files"], self.config_dir, state),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(_read_file(once), "hand\n")
+        self.assertEqual(_read_file(backup + ".tools"), "hand\n")
+
 
 def _read_file(path):
     with open(path) as f:

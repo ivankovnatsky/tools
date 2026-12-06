@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import stat
 import tempfile
 import unittest
 from unittest import mock
@@ -157,6 +158,16 @@ class ResolveTest(SystemFilesBase):
             self.assertIn("`system` is not needed", errors[0])
 
 
+def _lstat_as_root(path, *args, **kwargs):
+    st = _real_lstat(path, *args, **kwargs)
+    fields = list(st)
+    fields[stat.ST_UID] = 0
+    return os.stat_result(fields)
+
+
+_real_lstat = os.lstat
+
+
 class RootDeployTest(SystemFilesBase):
     def deploy(self, state, entries=None):
         with self.as_root():
@@ -176,7 +187,7 @@ class RootDeployTest(SystemFilesBase):
         self.assertEqual(os.stat(self.target).st_mode & 0o7777, 0o644)
         self.assertIn(self.target, state["files"])
 
-    def test_symlink_is_moved_aside_once(self):
+    def test_symlink_is_overwritten_not_followed(self):
         store = os.path.join(self.tmp, "store-shells")
         _write(store, "/old/shell\n", 0o444)
         os.symlink(store, self.target)
@@ -185,14 +196,53 @@ class RootDeployTest(SystemFilesBase):
         self.assertTrue(ok, out)
         self.assertFalse(os.path.islink(self.target))
         self.assertEqual(_read(self.target), "/bin/sh\n")
+        self.assertFalse(os.path.lexists(self.target + ".tools"))
+        self.assertEqual(_read(store), "/old/shell\n")
+
+    def test_symlink_is_moved_aside_once_with_backup(self):
+        store = os.path.join(self.tmp, "store-shells")
+        _write(store, "/old/shell\n", 0o444)
+        os.symlink(store, self.target)
+        state = {}
+        entries = [{**self.entries[0], "backup": True}]
+        ok, out = self.deploy(state, entries)
+        self.assertTrue(ok, out)
+        self.assertFalse(os.path.islink(self.target))
+        self.assertEqual(_read(self.target), "/bin/sh\n")
         self.assertEqual(os.readlink(self.target + ".tools"), store)
         self.assertEqual(_read(store), "/old/shell\n")
 
         _write(self.target, "hand edit\n")
-        ok, out = self.deploy(state)
+        ok, out = self.deploy(state, entries)
         self.assertFalse(ok)
         self.assertIn("earlier backup", out)
         self.assertEqual(_read(self.target), "hand edit\n")
+
+    def test_once_leaves_existing_target(self):
+        _write(self.target, "/usr/bin/fish\n")
+        state = {}
+        ok, out = self.deploy(state, [{**self.entries[0], "once": True}])
+        self.assertTrue(ok, out)
+        self.assertEqual(_read(self.target), "/usr/bin/fish\n")
+        self.assertNotIn(self.target, state.get("files", {}))
+
+    def test_once_never_adopts_a_file_root_does_not_own(self):
+        _write(self.target, "/bin/sh\n")
+        state = {}
+        ok, out = self.deploy(state, [{**self.entries[0], "once": True}])
+        self.assertTrue(ok, out)
+        self.assertNotIn(self.target, state.get("files", {}))
+        ok, out = self.deploy(state, [])
+        self.assertTrue(ok, out)
+        self.assertEqual(_read(self.target), "/bin/sh\n")
+
+    def test_once_adopts_matching_file_owned_by_root(self):
+        _write(self.target, "/bin/sh\n")
+        state = {}
+        with mock.patch.object(files.os, "lstat", wraps=_lstat_as_root):
+            ok, out = self.deploy(state, [{**self.entries[0], "once": True}])
+        self.assertTrue(ok, out)
+        self.assertIn(self.target, state["files"])
 
     def test_same_content_not_owned_by_root_is_replaced(self):
         _write(self.target, "/bin/sh\n")
@@ -203,7 +253,7 @@ class RootDeployTest(SystemFilesBase):
         state = {}
         ok, out = self.deploy(state)
         self.assertTrue(ok, out)
-        self.assertTrue(os.path.exists(self.target + ".tools"))
+        self.assertFalse(os.path.exists(self.target + ".tools"))
         self.assertIn(self.target, state["files"])
 
     def test_same_content_owned_by_root_is_unchanged(self):
@@ -743,7 +793,7 @@ class RootDiffTest(SystemFilesBase):
         with self.as_root():
             rows, _ = _quiet(diff._diff_files, self.entries, self.config_dir, {}, system=True)
         self.assertEqual(len(rows), 1)
-        self.assertIn(f"~ replace {self.target} (a symlink; old file moved aside", rows[0])
+        self.assertIn(f"~ replace {self.target} (a symlink; overwritten", rows[0])
 
     def test_root_diff_flags_unsafe_dir(self):
         rows, _ = _quiet(diff._diff_files, self.entries, self.config_dir, {}, system=True)
