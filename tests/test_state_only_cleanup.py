@@ -42,6 +42,7 @@ USER_CLEANUP = {
     "defaults": ({"defaults": {"managed": {"user": {"d": {}}}}}, "install_defaults"),
     "dock": ({"dock": {"sections": {"apps": []}}}, "install_dock"),
     "mgmt": ({"mgmt": {"forgejo": {}}}, "release_mgmt"),
+    "ini": ({"ini": {"managed": {"/i": {"G": {"k": {}}}}}}, "install_ini"),
 }
 
 ROOT_CLEANUP = {
