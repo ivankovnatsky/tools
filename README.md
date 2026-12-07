@@ -831,6 +831,8 @@ brew:
     - user/tap/tool
     - name: forgejo # a mapping takes the name plus restartUnits
       restartUnits: [launchd:com.example.forgejo]
+    - name: python # brews only: link true | overwrite, see below
+      link: true
   casks: [kitty]
   masApps: { Pages: 409201541 } # name: App Store id, needs `mas`
   environment: { HOMEBREW_NO_ENV_HINTS: "1" }
@@ -854,6 +856,13 @@ With `--update`, `brew upgrade` runs on the tracked formulae and casks and
 A `brews` or `casks` item is a name, or a mapping with `name` and
 `restartUnits` (see "restartUnits" under launchd); state, `--only`, cleanup and
 ownership only ever use the name.
+
+A `brews` mapping can also take `link`, like Brewfile `link:`: `true` or
+`overwrite` (`brew link --overwrite`). Every deploy, after its removals (so an
+old version it drops no longer owns the links), checks it with `brew info --json=v2 --formula` and links it when installed but
+not linked (keg-only with `--force`, as `brew bundle` does). Use it for a formula that can arrive as a dependency while an older
+version still owns its links, e.g. a new Python major and `bin/python3`.
+`diff` shows the pending links.
 
 A deploy runs brew twice: taps, installs and App Store apps first (before
 everything that runs them: sops, git, node, uv, go, rust), removals, cleanup and

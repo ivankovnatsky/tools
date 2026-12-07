@@ -289,7 +289,7 @@ class FakeBrew:
     own autoremove afterwards unless HOMEBREW_NO_AUTOREMOVE is set.
     """
 
-    def __init__(self, formulae=None, casks=None, taps=(), available=None):
+    def __init__(self, formulae=None, casks=None, taps=(), available=None, link_info=False):
         # formulae: name -> {"deps": [...], "on_request": bool, "tap": str, "aliases": [...]}
         self.formulae = {
             n: {"deps": [], "on_request": True, "aliases": [], **v}
@@ -303,6 +303,8 @@ class FakeBrew:
         self.calls = []
         self.envs = []
         self.fail = set()
+        # Answer single-formula `brew info` with link status (a formula's "linked": bool).
+        self.link_info = link_info
 
     def _short(self, name):
         return name.rsplit("/", 1)[-1]
@@ -396,6 +398,37 @@ class FakeBrew:
                 for n in args[3:]
             ]
             return 0, json.dumps({"casks": casks}), ""
+        if self.link_info and args[:3] == ["info", "--json=v2", "--formula"]:
+            name = args[3]
+            found = self._find(self.formulae, name)
+            if found:
+                f = self.formulae[found]
+                info = {
+                    **self._formula_json(found, f),
+                    "linked_keg": "1.0" if f.get("linked", True) else None,
+                    "keg_only": bool(f.get("keg_only")),
+                }
+            elif self._find(self.available, name):
+                info = {"name": name, "installed": [], "linked_keg": None}
+            else:
+                return 1, "", f'Error: No available formula with the name "{name}".'
+            return 0, json.dumps({"formulae": [info]}), ""
+        if args[0] == "link":
+            f = self.formulae[self._find(self.formulae, args[-1])]
+            # Like brew: a file another linked keg owns blocks the link without --overwrite.
+            owner = [
+                n
+                for n, o in self.formulae.items()
+                if o is not f
+                and f.get("owns")
+                and o.get("owns") == f["owns"]
+                and o.get("linked", True)
+            ]
+            if owner and "--overwrite" not in args:
+                return 1, "", f"Error: Could not symlink {f['owns']}: {owner[0]} owns it"
+            # Like brew: keg-only without --force (or macOS-provided) is skipped, exit 0.
+            f["linked"] = not f.get("keg_only") or ("--force" in args and not f.get("by_macos"))
+            return 0, "", ""
         if args[0] == "deps":
             names = [a for a in args[1:] if not a.startswith("--")]
             if "--cask" in args:
@@ -1714,3 +1747,135 @@ class BrewKeepTapOfKeptPackageTest(unittest.TestCase):
         self.assertFalse(self._run({"brews": []}, state, fake))
         self.assertEqual(self._untaps(fake), [])
         self.assertIn("a/b", state["brew"]["taps"])
+
+
+class BrewLinkTest(unittest.TestCase):
+    """A brews entry with `link` is linked when installed but not linked, e.g. a new
+    Python major that came in as a dependency while the old one owned bin/python3."""
+
+    def _fake(self, linked=False):
+        return FakeBrew(
+            formulae={"python@3": {"on_request": False, "aliases": ["python"], "linked": linked}},
+            available={"absent": {}},
+            link_info=True,
+        )
+
+    def _config(self, link=True, *more):
+        return {"brews": [{"name": "python", "link": link}, *more]}
+
+    def _run(self, config, fake, phase=None):
+        names = [brew.entry_name(b) for b in config["brews"]]
+        with (
+            mock.patch.object(brew.sys, "platform", "darwin"),
+            mock.patch.object(brew, "_brew_bin", return_value="/brew"),
+            mock.patch.object(brew, "run_command", fake),
+        ):
+            return brew.install_brew_packages(config, _state(brews=names), phase=phase)
+
+    def _links(self, fake):
+        return [c[2:] for c in fake.calls if c[1] == "link"]
+
+    def test_unlinked_alias_is_linked(self):
+        fake = self._fake()
+        self.assertTrue(self._run(self._config(), fake))
+        self.assertEqual(self._links(fake), [["python"]])
+        self.assertTrue(fake.formulae["python@3"]["linked"])
+
+    def test_overwrite_mode_passes_overwrite(self):
+        fake = self._fake()
+        self.assertTrue(self._run(self._config("overwrite"), fake))
+        self.assertEqual(self._links(fake), [["--overwrite", "python"]])
+
+    def test_linked_and_missing_formulae_are_left_alone(self):
+        fake = self._fake(linked=True)
+        config = self._config(True, {"name": "absent", "link": True})
+        self.assertTrue(self._run(config, fake))
+        self.assertEqual(self._links(fake), [])
+
+    def test_unknown_formula_fails_without_linking(self):
+        fake = self._fake()
+        self.assertFalse(self._run(self._config(True, {"name": "nope", "link": True}), fake))
+        self.assertEqual(self._links(fake), [])
+
+    def test_failed_link_fails_the_run(self):
+        fake = self._fake()
+        fake.fail.add("link")
+        self.assertFalse(self._run(self._config(), fake))
+
+    def test_keg_only_is_linked_with_force(self):
+        fake = self._fake()
+        fake.formulae["python@3"]["keg_only"] = True
+        self.assertTrue(self._run(self._config(), fake))
+        self.assertEqual(self._links(fake), [["--force", "python"]])
+
+    def test_link_that_does_not_take_fails_the_run(self):
+        fake = self._fake()
+        fake.formulae["python@3"].update(keg_only=True, by_macos=True)
+        self.assertFalse(self._run(self._config(), fake))
+
+    def test_install_phase_does_not_link(self):
+        fake = self._fake()
+        self.assertTrue(self._run(self._config(), fake, phase=brew.INSTALL))
+        self.assertEqual(self._links(fake), [])
+
+    def test_links_after_dropped_old_version_is_removed(self):
+        # The old major still owns bin/python3 until REMOVE uninstalls it; the new
+        # one came in as a dependency of a tool that keeps it.
+        fake = self._fake()
+        fake.formulae["tool"] = {"deps": ["python@3"], "on_request": True, "aliases": []}
+        fake.formulae["python@3"]["owns"] = "bin/python3"
+        fake.formulae["python@3.12"] = {
+            "deps": [],
+            "on_request": True,
+            "aliases": [],
+            "owns": "bin/python3",
+        }
+        config = self._config()
+        state = _state(brews=["python", "python@3.12"])
+        with (
+            mock.patch.object(brew.sys, "platform", "darwin"),
+            mock.patch.object(brew, "_brew_bin", return_value="/brew"),
+            mock.patch.object(brew, "run_command", fake),
+        ):
+            self.assertTrue(brew.install_brew_packages(config, state, phase=brew.INSTALL))
+            self.assertTrue(brew.install_brew_packages(config, state, phase=brew.REMOVE))
+        self.assertNotIn("python@3.12", fake.formulae)
+        self.assertEqual(self._links(fake), [["python"]])
+        self.assertTrue(fake.formulae["python@3"]["linked"])
+
+    def test_entries_without_link_are_not_checked(self):
+        fake = self._fake()
+        self.assertTrue(self._run({"brews": ["python"]}, fake))
+        self.assertEqual(fake.calls, [])
+
+    def test_diff_shows_pending_link(self):
+        with (
+            mock.patch.object(brew.sys, "platform", "darwin"),
+            mock.patch.object(brew, "_brew_bin", return_value="/brew"),
+            mock.patch.object(brew, "run_command", self._fake()),
+        ):
+            self.assertEqual(
+                brew.diff_brew(self._config(), _state(brews=["python"])),
+                [("brews", ["    ~ link python (installed, not linked)"])],
+            )
+
+    def test_diff_link_check_error_is_listed_under_brews(self):
+        config = self._config(True, {"name": "nope", "link": True})
+        with (
+            mock.patch.object(brew.sys, "platform", "darwin"),
+            mock.patch.object(brew, "_brew_bin", return_value="/brew"),
+            mock.patch.object(brew, "run_command", self._fake()),
+        ):
+            sections = dict(brew.diff_brew(config, _state(brews=["python", "nope"])))
+        self.assertNotIn("cleanup", sections)
+        self.assertTrue(sections["brews"][0].startswith("    ? cannot check links: brew info nope"))
+
+    def test_link_must_be_true_or_overwrite_on_brews_only(self):
+        for raw in (
+            self._config(False),
+            self._config("yes"),
+            self._config(1),
+            {"casks": [{"name": "app", "link": True}]},
+        ):
+            _, errors = brew.parse_brew(raw)
+            self.assertTrue(errors, raw)

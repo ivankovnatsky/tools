@@ -175,6 +175,8 @@ class BrewSpec:
     # name -> restartUnits, only for entries that have any
     brew_units: Dict[str, List[str]] = field(default_factory=dict)
     cask_units: Dict[str, List[str]] = field(default_factory=dict)
+    # formula -> link mode, for brews entries with `link`
+    link: Dict[str, Any] = field(default_factory=dict)
 
 
 def entry_name(item) -> Optional[str]:
@@ -184,14 +186,18 @@ def entry_name(item) -> Optional[str]:
     return item if isinstance(item, str) and item else None
 
 
-def _packages(raw: Dict, key: str, errors: List[str]) -> Tuple[Set[str], Dict[str, List[str]]]:
-    """A `brews`/`casks` list: names, or `{name, restartUnits}` mappings."""
+def _packages(
+    raw: Dict, key: str, errors: List[str], links: Optional[Dict[str, Any]] = None
+) -> Tuple[Set[str], Dict[str, List[str]]]:
+    """A `brews`/`casks` list: names, or `{name, restartUnits}` mappings (brews: also `link`,
+    collected into ``links``)."""
     value = raw.get(key)
     if value is None:
         return set(), {}
     if not isinstance(value, list):
         errors.append(f"{key} must be a list, got {type(value).__name__}")
         return set(), {}
+    allowed = _PACKAGE_KEYS | ({"link"} if links is not None else set())
     names: Set[str] = set()
     units: Dict[str, List[str]] = {}
     for item in value:
@@ -202,9 +208,16 @@ def _packages(raw: Dict, key: str, errors: List[str]) -> Tuple[Set[str], Dict[st
         names.add(name)
         if not isinstance(item, dict):
             continue
-        unknown = set(item) - _PACKAGE_KEYS
+        unknown = set(item) - allowed
         if unknown:
             errors.append(f"{key}.{name}: unknown keys {sorted(unknown)}")
+        if links is not None and "link" in item:
+            mode = item["link"]
+            # Like Brewfile `link:`, minus false (unlink).
+            if mode is True or mode == "overwrite":
+                links[name] = mode
+            else:
+                errors.append(f'{key}.{name}: link must be true or "overwrite", got {mode!r}')
         try:
             listed = secrets_flow.parse_restart_units(item.get("restartUnits"), f"{key}.{name}")
         except ValueError as e:
@@ -276,7 +289,8 @@ def parse_brew(raw) -> Tuple[BrewSpec, List[str]]:
     if cleanup is not None and cleanup not in CLEANUP_MODES:
         errors.append(f"onActivation.cleanup must be one of {list(CLEANUP_MODES)}, got {cleanup!r}")
 
-    brews, brew_units = _packages(raw, "brews", errors)
+    link: Dict[str, Any] = {}
+    brews, brew_units = _packages(raw, "brews", errors, link)
     casks, cask_units = _packages(raw, "casks", errors)
     spec = BrewSpec(
         brews=brews,
@@ -290,6 +304,7 @@ def parse_brew(raw) -> Tuple[BrewSpec, List[str]]:
         trusted_taps={_normalize_tap(t) for t in _str_list(trust, "taps", "trust.taps", errors)},
         brew_units=brew_units,
         cask_units=cask_units,
+        link=link,
     )
     if errors:
         return BrewSpec(), errors
@@ -826,7 +841,8 @@ def install_brew_packages(
     ``phase`` splits one reconcile in two: INSTALL (taps, upgrades, installs, Mac App
     Store apps) and REMOVE (removals, cleanup, untaps), so a runtime brew removes is
     still there while other sections uninstall what they installed with it. None does
-    both.
+    both. Brews with `link` are linked after REMOVE (or the whole run), once an old
+    version it drops no longer owns the links.
     """
     if sys.platform != "darwin":
         return True
@@ -837,6 +853,63 @@ def install_brew_packages(
             log(f"brew: {err}", Color.RED)
         return False
 
+    success = _reconcile(spec, state, update, phase)
+    if phase != INSTALL and spec.link:
+        success &= _keep_linked(spec, update)
+    return success
+
+
+def _unlinked(brew: str, env: Dict, names) -> Tuple[Dict[str, bool], Optional[str]]:
+    """Names installed but not linked (-> keg-only), or an error; not installed ones are
+    skipped."""
+    out: Dict[str, bool] = {}
+    for name in names:
+        rc, stdout, stderr = run_command([brew, "info", "--json=v2", "--formula", name], env)
+        if rc != 0:
+            return {}, f"brew info {name}: {stderr.strip()}"
+        try:
+            formulae = json.loads(stdout).get("formulae") or [{}]
+        except (ValueError, AttributeError):
+            return {}, f"brew info {name}: unreadable output"
+        if formulae[0].get("installed") and not formulae[0].get("linked_keg"):
+            out[name] = bool(formulae[0].get("keg_only"))
+    return out, None
+
+
+def _keep_linked(spec: BrewSpec, update: bool) -> bool:
+    """Link brews with `link` left unlinked, e.g. a new Python major that came in as a
+    dependency while the old one still owned bin/python3."""
+    brew = _brew_bin()
+    if not brew:
+        return True
+    env = _brew_env(brew, spec, update)
+    unlinked, err = _unlinked(brew, env, spec.link)
+    if err:
+        log(f"brew link skipped: {err}", Color.RED)
+        return False
+    if unlinked and (refusal := _nix_managed_error()):
+        log(f"brew: {refusal}", Color.RED)
+        return False
+    success = True
+    for name in unlinked:
+        log(f"Linking {name}", Color.GREEN)
+        # Like brew bundle: keg-only needs --force.
+        flags = ["--force"] if unlinked[name] else []
+        flags += ["--overwrite"] if spec.link[name] == "overwrite" else []
+        rc, _, stderr = run_command([brew, "link", *flags, name], env)
+        if rc != 0:
+            log(f"Failed to link {name}: {stderr}", Color.RED)
+            success = False
+    # brew link skips some keg-only formulae with a warning and still exits 0.
+    still, err = _unlinked(brew, env, unlinked) if unlinked else ({}, None)
+    for name in still:
+        log(f"Failed to link {name}: still not linked", Color.RED)
+    if err:
+        log(f"brew link check failed: {err}", Color.RED)
+    return success and not still and not err
+
+
+def _reconcile(spec: BrewSpec, state: dict, update: bool, phase: str | None) -> bool:
     prev = _resolve_renames(spec, state.get("brew", {}))
     if "brew" in state:
         for key in ("brews", "casks"):
@@ -1197,11 +1270,17 @@ def diff_brew(brew_config, state: Dict, update: bool = False) -> List[Tuple[str,
 
     prev = _resolve_renames(spec, state.get("brew", {}))
     plan = _plan(spec, prev)
-    if (any(plan.values()) or spec.cleanup) and (refusal := _nix_managed_error()):
+    brew = _brew_bin()
+    notes = []
+    link_notes = []
+    unlinked: Dict[str, bool] = {}
+    if spec.link and brew:
+        unlinked, err = _unlinked(brew, _brew_env(brew, spec, update), spec.link)
+        if err:
+            link_notes.append(f"    ? cannot check links: {err}")
+    if (any(plan.values()) or spec.cleanup or unlinked) and (refusal := _nix_managed_error()):
         return [("errors", [f"    ! {refusal}"])]
     clean = _no_cleanup()
-    notes = []
-    brew = _brew_bin()
     cleanup_planned = False
     if spec.cleanup and brew:
         live, err = query_installed(brew, _brew_env(brew, spec), spec, _moving(plan))
@@ -1245,6 +1324,8 @@ def diff_brew(brew_config, state: Dict, update: bool = False) -> List[Tuple[str,
     if (plan["brews_remove"] or plan["casks_remove"]) and not cleanup_planned:
         brews.append("    - autoremove dependencies nothing else needs")
     brews += [f"    ~ upgrade {f}" for f in upgrade["brews"]]
+    brews += [f"    ~ link {f} (installed, not linked)" for f in unlinked]
+    brews += link_notes
     casks = [
         row
         for c in plan["casks_install"]
