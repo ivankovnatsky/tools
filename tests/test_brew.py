@@ -25,6 +25,16 @@ def tearDownModule():
     _prefix_patch.clear()
 
 
+def _streaming(fake_run):
+    """run_streaming stand-in backed by a run_command fake."""
+
+    def run(cmd, env=None, cwd=None):
+        rc, _, stderr = fake_run(cmd, env, cwd)
+        return rc, stderr
+
+    return run
+
+
 class BrewBootstrapTest(unittest.TestCase):
     """The installer must be fetched first, then handed to bash as the -c
     script body. Passing the literal `$(curl ...)` makes bash substitute and
@@ -36,6 +46,7 @@ class BrewBootstrapTest(unittest.TestCase):
             mock.patch.object(brew.sys, "platform", "darwin"),
             mock.patch.object(brew, "system_bin", side_effect=lambda n: f"/usr/bin/{n}"),
             mock.patch.object(brew, "run_command", fake_run),
+            mock.patch.object(brew, "run_streaming", _streaming(fake_run)),
             mock.patch.object(brew, "_brew_bin", return_value="/opt/homebrew/bin/brew"),
             mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
         ):
@@ -61,6 +72,7 @@ class BrewBootstrapTest(unittest.TestCase):
             mock.patch.object(brew.sys, "platform", "darwin"),
             mock.patch.object(brew, "system_bin", side_effect=lambda n: f"/usr/bin/{n}"),
             mock.patch.object(brew, "run_command", self._ok_run),
+            mock.patch.object(brew, "run_streaming", _streaming(self._ok_run)),
             mock.patch.object(brew, "_brew_bin", return_value=None),
             mock.patch.object(brew.os, "access", lambda p, m: p == "/opt/homebrew/bin/brew"),
             mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
@@ -116,6 +128,35 @@ class BrewBootstrapTest(unittest.TestCase):
         result = self._bootstrap(fake_run)
 
         self.assertIsNone(result)
+
+    def test_installer_runs_streamed_and_failure_names_its_error(self):
+        # Captured output showed nothing during the clone; the reason must still be logged.
+        progress = "".join(f"Receiving objects: {n}%\r" for n in range(100))
+        error = "Insufficient permissions to install Homebrew to /opt/homebrew"
+
+        def fake_run(cmd, env=None, cwd=None):
+            if cmd[0] == "/usr/bin/curl":
+                return 0, "#!/bin/bash\n", ""
+            raise AssertionError("installer must not run captured")
+
+        def fake_stream(cmd, env=None, cwd=None):
+            self.assertEqual(cmd[:2], ["/usr/bin/bash", "-c"])
+            self.assertEqual(env["NONINTERACTIVE"], "1")
+            return 1, f"{progress}\n==> Checking for `sudo` access\n{error}\n"
+
+        with (
+            mock.patch.object(brew.sys, "platform", "darwin"),
+            mock.patch.object(brew, "system_bin", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(brew, "run_command", fake_run),
+            mock.patch.object(brew, "run_streaming", fake_stream),
+            mock.patch.object(brew, "log") as log,
+        ):
+            self.assertIsNone(brew._bootstrap_brew())
+
+        message = log.call_args.args[0]
+        self.assertIn("exit 1", message)
+        self.assertTrue(message.endswith(error), message)
+        self.assertNotIn("Receiving objects: 0%", message)
 
 
 class BrewReconcileTest(unittest.TestCase):

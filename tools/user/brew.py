@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from tools.log import Color, debug, log
 from tools.system_paths import system_bin, system_bin_optional, system_path
 from tools.user import secrets_flow
-from tools.util import run_command
+from tools.util import run_command, run_streaming
 
 _BREW_INSTALL_URL = "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh"
 _BREW_PATH = "/opt/homebrew/bin/brew"
@@ -85,12 +85,15 @@ def _bootstrap_brew() -> str | None:
         log(f"Failed to download Homebrew installer: {stderr}", Color.RED)
         return None
 
-    rc, stdout, stderr = run_command(
+    # Streamed: the clone takes minutes and a captured run shows nothing meanwhile.
+    rc, stderr = run_streaming(
         [bash, "-c", script],
         {**os.environ.copy(), "NONINTERACTIVE": "1"},
     )
     if rc != 0:
-        log(f"Failed to install Homebrew: {stderr}", Color.RED)
+        # The full stderr was just streamed (progress included); repeat only its end.
+        reason = "\n".join([line for line in stderr.splitlines() if line.strip()][-10:])
+        log(f"Failed to install Homebrew (exit {rc}): {reason}", Color.RED)
         return None
 
     log("Homebrew installed successfully", Color.GREEN)

@@ -1,8 +1,10 @@
+import codecs
 import difflib
 import os
 import re
 import shutil
 import subprocess
+import sys
 from typing import Dict, List, Optional
 
 from tools.log import Color, log
@@ -28,6 +30,32 @@ def run_command(cmd: List[str], env: Dict = None, cwd: str = None) -> tuple[int,
     except OSError as exc:
         return 127, "", f"{exc.filename or cmd[0]}: {exc.strerror or exc}"
     return result.returncode, result.stdout, result.stderr
+
+
+def run_streaming(cmd: List[str], env: Dict = None, cwd: str = None) -> tuple[int, str]:
+    """(returncode, stderr): stdout goes straight to ours and stderr is copied to ours
+    as it arrives, so long commands show progress; exit 127 if it cannot start."""
+    # Our own buffered lines must land before the child's output.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        proc = subprocess.Popen(cmd, stderr=subprocess.PIPE, env=env or os.environ.copy(), cwd=cwd)
+    except OSError as exc:
+        return 127, f"{exc.filename or cmd[0]}: {exc.strerror or exc}"
+    # Raw chunks, not lines: git and curl redraw progress with \r.
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    captured = []
+    # Popen's exit closes the pipe and waits, so the child is reaped even if a write fails.
+    with proc:
+        while True:
+            chunk = os.read(proc.stderr.fileno(), 65536)
+            text = decoder.decode(chunk, final=not chunk)
+            sys.stderr.write(text)
+            sys.stderr.flush()
+            captured.append(text)
+            if not chunk:
+                break
+    return proc.returncode, "".join(captured)
 
 
 def run_hooks(

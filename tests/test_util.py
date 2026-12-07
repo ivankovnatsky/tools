@@ -55,6 +55,41 @@ class RunCommandTest(unittest.TestCase):
         self.assertEqual(err, "/nonexistent/tools-test/npm: No such file or directory")
 
 
+class RunStreamingTest(unittest.TestCase):
+    def test_passes_output_through_and_returns_stderr(self):
+        import io
+        import os
+        import tempfile
+        from unittest import mock
+
+        from tools.util import run_streaming
+
+        script = "printf out; printf 'a\\rb\\n' >&2; printf 'no access\\n' >&2; exit 3"
+        err = io.StringIO()
+        with tempfile.TemporaryFile() as out:
+            saved = os.dup(1)
+            os.dup2(out.fileno(), 1)
+            try:
+                with mock.patch("sys.stderr", err):
+                    rc, captured = run_streaming(["/bin/sh", "-c", script])
+            finally:
+                os.dup2(saved, 1)
+                os.close(saved)
+            out.seek(0)
+            self.assertEqual(out.read(), b"out")
+        self.assertEqual(rc, 3)
+        # \r kept: progress redraws stay intact on the terminal.
+        self.assertEqual(captured, "a\rb\nno access\n")
+        self.assertEqual(err.getvalue(), captured)
+
+    def test_missing_binary_is_exit_127_not_an_exception(self):
+        from tools.util import run_streaming
+
+        rc, err = run_streaming(["/nonexistent/tools-test/npm", "-v"])
+        self.assertEqual(rc, 127)
+        self.assertEqual(err, "/nonexistent/tools-test/npm: No such file or directory")
+
+
 class PackageEntriesTest(unittest.TestCase):
     def test_bare_key_means_defaults(self):
         from tools.util import package_entries
