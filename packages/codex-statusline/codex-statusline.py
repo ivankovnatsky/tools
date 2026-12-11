@@ -85,23 +85,18 @@ def render(state):
     if cwd and (branch := git_branch(cwd)):
         fields.append(text(branch, "status-branch"))
     fields.extend(usage_limits(state.get("account") or {}))
+    if cwd:
+        home = str(Path.home())
+        if cwd == home or cwd.startswith(f"{home}/"):
+            cwd = "~" + cwd[len(home):]
+        fields.append(text(f"cwd: {cwd}", "status-path"))
 
     items = []
     for field in fields:
         if items:
             items.append(text("|", "status-metadata"))
         items.append(field)
-    footer = {"type": "row", "props": {"gap": 1, "wrap": "wrap"}, "children": items}
-    if not cwd:
-        return footer
-    home = str(Path.home())
-    if cwd == home or cwd.startswith(f"{home}/"):
-        cwd = "~" + cwd[len(home):]
-    return {
-        "type": "col",
-        "props": {"gap": 0},
-        "children": [footer, text(f"cwd: {cwd}", "status-path")],
-    }
+    return {"type": "row", "props": {"gap": 1, "wrap": "wrap"}, "children": items}
 
 
 def respond(method, params):
