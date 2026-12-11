@@ -507,7 +507,7 @@ def is_system_entry(entry) -> bool:
     inv = privilege.invoker()
     path, st, reached = _decision_dir(target, entry.get("directory") is True, inv)
     if reached:
-        return st.st_uid != inv.uid
+        return not privilege.owned_by_invoker(st, inv)
     return not _user_mode(path, st, inv) & 2
 
 

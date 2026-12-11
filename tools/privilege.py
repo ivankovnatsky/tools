@@ -283,10 +283,20 @@ def existing_ancestor(path: str) -> str:
     return current
 
 
-def user_mode(st: os.stat_result, inv: Invoker) -> int:
+# macOS reports this owner (_unknown) to root on a volume with "ignore ownership" on,
+# where every other user sees themselves as the owner.
+DARWIN_UNKNOWN_UID = 99
+
+
+def owned_by_invoker(st: os.stat_result, inv: Invoker, platform: Optional[str] = None) -> bool:
+    darwin = (platform or sys.platform) == "darwin"
+    return st.st_uid == inv.uid or (darwin and st.st_uid == DARWIN_UNKNOWN_UID)
+
+
+def user_mode(st: os.stat_result, inv: Invoker, platform: Optional[str] = None) -> int:
     """The rwx bits (0-7) of st that apply to the invoking user (SUDO_USER under sudo,
     not root), by uid and groups."""
-    if st.st_uid == inv.uid:
+    if owned_by_invoker(st, inv, platform):
         return (st.st_mode >> 6) & 7
     try:
         pw = pwd.getpwuid(inv.uid)

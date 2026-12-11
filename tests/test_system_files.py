@@ -1112,5 +1112,22 @@ class RootSectionsTest(SystemFilesBase):
         self.assertEqual(cli._system_scope(("files", "brew")), ("files",))
 
 
+class IgnoreOwnershipVolumeTest(unittest.TestCase):
+    """Root sees uid 99 (_unknown) on a noowners volume; the entry stays the user's."""
+
+    INV = privilege.Invoker(True, 502, "/Users/u", "u", 20)
+
+    def test_existing_directory_owned_by_unknown_is_users_on_darwin(self):
+        st = os.stat_result((0o040755, 0, 0, 0, 99, 99, 0, 0, 0, 0))
+        entry = {"target": "/Volumes/External/Data/.cache", "directory": True}
+        with (
+            mock.patch.object(files, "unmounted_volume", return_value=None),
+            mock.patch.object(files.privilege, "invoker", return_value=self.INV),
+            mock.patch.object(files, "_decision_dir", return_value=(entry["target"], st, True)),
+            mock.patch.object(files.privilege.sys, "platform", "darwin"),
+        ):
+            self.assertFalse(files.is_system_entry(entry))
+
+
 if __name__ == "__main__":
     unittest.main()

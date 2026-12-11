@@ -396,5 +396,29 @@ class SudoDeployStateWriteTest(gating.RootInvocation, unittest.TestCase):
         self.assertNotIn("root", state)
 
 
+class UserModeTest(unittest.TestCase):
+    INV = privilege.Invoker(True, 502, "/Users/u", "u", 20)
+
+    def st(self, uid, mode=0o700, gid=99):
+        return os.stat_result((0o040000 | mode, 0, 0, 0, uid, gid, 0, 0, 0, 0))
+
+    def test_owner_bits_for_the_invoker(self):
+        self.assertEqual(privilege.user_mode(self.st(502), self.INV, "darwin"), 7)
+
+    def test_ignore_ownership_volume_is_the_invokers_on_darwin(self):
+        # Root sees _unknown (99) as owner there; the user sees themselves.
+        self.assertEqual(privilege.user_mode(self.st(99), self.INV, "darwin"), 7)
+
+    def test_uid_99_is_not_special_off_darwin(self):
+        with mock.patch.object(privilege.os, "getgrouplist", return_value=[20]):
+            self.assertEqual(privilege.user_mode(self.st(99), self.INV, "linux"), 0)
+
+    def test_owned_by_invoker(self):
+        self.assertTrue(privilege.owned_by_invoker(self.st(99), self.INV, "darwin"))
+        self.assertFalse(privilege.owned_by_invoker(self.st(99), self.INV, "linux"))
+        self.assertFalse(privilege.owned_by_invoker(self.st(0), self.INV, "darwin"))
+
+
 if __name__ == "__main__":
     unittest.main()
+
