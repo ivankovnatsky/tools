@@ -20,6 +20,9 @@ tools validate CONFIG... [--platform darwin|linux] [--config-dir DIR]          #
 - `tools deploy` previews, asks for confirmation when there is anything to
   approve, then reconciles. `--approve` skips the prompt. A clean preview still
   deploys (state housekeeping, `--update` upgrades).
+- `uv` and `go` run their package installs concurrently, at most `TOOLS_JOBS`
+  at a time (default: CPU count); output, state and restartUnits
+  still follow config order.
 - A plain deploy never upgrades anything already installed: it installs what is
   missing, removes what was dropped, reinstalls what changed in config (a new
   version, source, commit or ref) or whose declared `binary:` is missing (`npm`,

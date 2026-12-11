@@ -1,4 +1,8 @@
+import contextlib
+import io
+import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -406,3 +410,64 @@ class GoRestartUnitsTest(unittest.TestCase):
         ):
             self.assertFalse(install_go_packages(packages, {"goBin": "/gobin"}, state))
         self.assertNotIn("restartUnits", state)
+
+
+class GoParallelTest(unittest.TestCase):
+    def run_deploy(self, packages, jobs):
+        lock, peak, running, full = threading.Lock(), [0], [0], threading.Event()
+
+        def runner(cmd, env=None, cwd=None):
+            with lock:
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+                if running[0] >= len(packages):
+                    full.set()
+            full.wait(0.2)
+            with lock:
+                running[0] -= 1
+            return (1, "", "boom") if "bad" in cmd[2] else (0, "", "")
+
+        state = {}
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": str(jobs)}),
+            mock.patch("tools.user.go.run_command", runner),
+            mock.patch("tools.user.go.shutil.which", return_value="/go"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ok = install_go_packages(packages, {"goBin": "/gobin"}, state)
+        return ok, state, peak[0]
+
+    def test_installs_run_concurrently_and_apply_in_order(self):
+        packages = {n: {"source": f"example.com/{n}"} for n in ("z", "bad", "a")}
+        ok, state, peak = self.run_deploy(packages, jobs=3)
+        self.assertFalse(ok)
+        self.assertEqual(peak, 3)
+        self.assertEqual(list(state["go"]["packages"]), ["z", "a"])
+
+    def test_shared_binary_installs_sequentially(self):
+        packages = {
+            "one": {"source": "example.com/one/tool"},
+            "two": {"source": "example.com/two/tool"},
+        }
+        ok, state, peak = self.run_deploy(packages, jobs=4)
+        self.assertTrue(ok)
+        self.assertEqual(peak, 1)
+
+    def test_concurrent_builds_split_the_cpus(self):
+        packages = {n: {"source": f"example.com/{n}"} for n in ("a", "b")}
+        # `go env GOFLAGS` reports what `go env -w` set; an env GOFLAGS hides it.
+        runner = mock.Mock(
+            side_effect=lambda cmd, env=None: (
+                (0, "-mod=mod\n", "") if cmd[1] == "env" else (0, "", "")
+            )
+        )
+        env = {"TOOLS_JOBS": "2"}
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch("tools.user.go.os.cpu_count", return_value=8),
+            mock.patch("tools.user.go.run_command", runner),
+            mock.patch("tools.user.go.shutil.which", return_value="/go"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertTrue(install_go_packages(packages, {"goBin": "/gobin"}, {}))
+        self.assertEqual(runner.call_args.args[1]["GOFLAGS"], "-mod=mod -p=4")

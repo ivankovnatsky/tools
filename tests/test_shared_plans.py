@@ -122,7 +122,10 @@ class SharedPlanTest(unittest.TestCase):
             ],
         )
         acted = [c[3] for c in rec.calls]
-        self.assertEqual(acted, ["old", "keep", "bumped@2", "new", "loose"])
+        # Installs run concurrently, so only their set is fixed.
+        self.assertEqual(acted[0], "old")
+        self.assertCountEqual(acted[1:4], ["keep", "bumped@2", "new"])
+        self.assertEqual(acted[4:], ["loose"])
         self.assertEqual(
             rows,
             [
@@ -180,7 +183,8 @@ class SharedPlanTest(unittest.TestCase):
         )
         self.assertEqual(p["removals"], [("old", "remove", old)])
         trash.assert_called_once_with(old)
-        self.assertEqual([c[2].split("@")[0] for c in rec.calls], self.acted_on(p))
+        installs = [c for c in rec.calls if c[1] == "install"]
+        self.assertCountEqual([c[2].split("@")[0] for c in installs], self.acted_on(p))
         self.assertIn("  - remove old", rows)
 
     def test_cargo(self):

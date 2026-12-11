@@ -1,6 +1,40 @@
+import os
+import threading
 import unittest
+from unittest import mock
 
-from tools.util import sh_quote, version_changed
+from tools.util import install_jobs, run_parallel, sh_quote, version_changed
+
+
+class RunParallelTest(unittest.TestCase):
+    def test_results_keep_command_order(self):
+        def run(cmd, env):
+            if cmd[0] == "slow":
+                threading.Event().wait(0.05)
+            return 0, cmd[0], ""
+
+        results = run_parallel(run, [["slow"], ["fast"]], {}, 2)
+        self.assertEqual([r[1] for r in results], ["slow", "fast"])
+
+    def test_results_arrive_before_the_batch_ends(self):
+        def run(cmd, env):
+            if cmd[0] == "boom":
+                raise KeyboardInterrupt
+            return 0, cmd[0], ""
+
+        for jobs in (1, 2):
+            seen = []
+            with self.assertRaises(KeyboardInterrupt):
+                for result in run_parallel(run, [["a"], ["b"], ["boom"]], {}, jobs):
+                    seen.append(result[1])
+            self.assertEqual(seen, ["a", "b"])
+
+    def test_install_jobs_reads_env(self):
+        with mock.patch.dict(os.environ, {"TOOLS_JOBS": "3"}):
+            self.assertEqual(install_jobs(), 3)
+        for bad in ("0", "x", ""):
+            with mock.patch.dict(os.environ, {"TOOLS_JOBS": bad}):
+                self.assertEqual(install_jobs(), os.cpu_count() or 1)
 
 
 class VersionChangedTest(unittest.TestCase):

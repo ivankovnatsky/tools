@@ -2,7 +2,10 @@ import contextlib
 import io
 import json
 import os
+import re
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -401,7 +404,7 @@ class UvToolDirMovedTest(unittest.TestCase):
             paths = {"uv": "/uv", "uvBin": bin_dir, "uvToolDir": new}
             with mock.patch("tools.user.uv.run_command", return_value=(0, "", "")) as run:
                 self.assertTrue(install_uv_packages(packages, paths, state))
-        self.assertEqual(
+        self.assertCountEqual(
             [c.args[0] for c in run.call_args_list],
             [
                 ["/uv/uv", "tool", "install", "ruff", "--force", "--managed-python"],
@@ -460,6 +463,124 @@ class UvToolDirMovedTest(unittest.TestCase):
             run.call_args.args[0], ["/uv/uv", "tool", "install", "ruff", "--managed-python"]
         )
         self.assertNotIn("oldToolDirs", state["uv"])
+
+
+class FakeRunner:
+    """Holds each command until ``jobs`` of them run at once (or 0.2s),
+    so a sequential deploy shows a peak of 1. ``delays`` finish earlier commands later."""
+
+    def __init__(self, jobs, fail=(), delays=None):
+        self.jobs, self.fail, self.delays = jobs, set(fail), delays or {}
+        self.lock = threading.Lock()
+        self.full = threading.Event()
+        self.running = self.peak = 0
+        self.finished = []
+
+    def __call__(self, cmd, env=None, cwd=None):
+        pkg = cmd[3]
+        with self.lock:
+            self.running += 1
+            self.peak = max(self.peak, self.running)
+            if self.running >= self.jobs:
+                self.full.set()
+        self.full.wait(0.2)
+        time.sleep(self.delays.get(pkg, 0))
+        with self.lock:
+            self.running -= 1
+            self.finished.append(pkg)
+        return (1, "", f"{pkg} broke") if pkg in self.fail else (0, "", "")
+
+
+class UvParallelTest(unittest.TestCase):
+    UNITS = {"restartUnits": ["launchd:org.example.svc"]}
+    NAMES = ["a", "b", "c", "d", "e"]
+
+    def deploy(self, runner, jobs, state=None):
+        packages = {name: dict(self.UNITS) for name in self.NAMES}
+        state = {} if state is None else state
+        out = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": str(jobs)}),
+            mock.patch("tools.user.uv.run_command", runner),
+            contextlib.redirect_stdout(out),
+        ):
+            ok = install_uv_packages(packages, PATHS, state)
+        return ok, state, out.getvalue()
+
+    def test_installs_run_concurrently_up_to_the_bound(self):
+        runner = FakeRunner(jobs=5)
+        ok, state, _ = self.deploy(runner, jobs=2)
+        self.assertTrue(ok)
+        self.assertEqual(runner.peak, 2)
+        self.assertEqual(list(state["uv"]["packages"]), self.NAMES)
+
+    def test_one_job_runs_sequentially(self):
+        runner = FakeRunner(jobs=2)
+        self.assertTrue(self.deploy(runner, jobs=1)[0])
+        self.assertEqual(runner.peak, 1)
+
+    def test_results_apply_in_declared_order(self):
+        # "a" finishes last, yet logs, state and restart sources follow config order.
+        runner = FakeRunner(jobs=5, delays={"a": 0.1})
+        ok, state, out = self.deploy(runner, jobs=5)
+        self.assertTrue(ok)
+        self.assertEqual(runner.finished[-1], "a")
+        installed = [line.split(": ")[1] for line in out.splitlines() if "Installed:" in line]
+        self.assertEqual([re.sub(r"\x1b\[[0-9;]*m", "", n) for n in installed], self.NAMES)
+        self.assertEqual(list(state["uv"]["packages"]), self.NAMES)
+        owed = state["restartUnits"]["launchd:org.example.svc"]
+        self.assertEqual(owed["sources"], [f"uv/{n}" for n in self.NAMES])
+
+    def test_failed_install_does_not_stop_others(self):
+        runner = FakeRunner(jobs=3, fail={"b", "d"})
+        ok, state, out = self.deploy(runner, jobs=3)
+        self.assertFalse(ok)
+        self.assertCountEqual(runner.finished, self.NAMES)
+        self.assertEqual(list(state["uv"]["packages"]), ["a", "c", "e"])
+        owed = state["restartUnits"]["launchd:org.example.svc"]
+        self.assertEqual(owed["sources"], ["uv/a", "uv/c", "uv/e"])
+        self.assertIn("b broke", out)
+        self.assertIn("d broke", out)
+
+    def test_shared_executable_installs_in_config_order(self):
+        # "b" and "d" both expose `shared`: the batch runs one at a time.
+        packages = {name: dict(self.UNITS) for name in self.NAMES}
+        packages["b"]["binary"] = packages["d"]["binary"] = "shared"
+        runner = FakeRunner(jobs=5)
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": "5"}),
+            mock.patch("tools.user.uv.run_command", runner),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertTrue(install_uv_packages(packages, PATHS, {}))
+        self.assertEqual(runner.peak, 1)
+        self.assertEqual(runner.finished, self.NAMES)
+
+    def test_interrupt_keeps_finished_installs(self):
+        def runner(cmd, env=None, cwd=None):
+            if cmd[3] == "c":
+                raise KeyboardInterrupt
+            return 0, "", ""
+
+        for jobs in (1, 2):
+            state = {}
+            with self.assertRaises(KeyboardInterrupt):
+                self.deploy(runner, jobs=jobs, state=state)
+            owed = state["restartUnits"]["launchd:org.example.svc"]
+            self.assertEqual(owed["sources"], ["uv/a", "uv/b"])
+            self.assertEqual(list(state["uv"]["packages"]), ["a", "b"])
+
+    def test_uv_lock_timeout_is_raised_unless_set(self):
+        runner = mock.Mock(return_value=(0, "", ""))
+        with mock.patch("tools.user.uv.run_command", runner):
+            install_uv_packages({"ruff": {}}, PATHS, {})
+        self.assertEqual(runner.call_args.args[1]["UV_LOCK_TIMEOUT"], "3600")
+        with (
+            mock.patch.dict(os.environ, {"UV_LOCK_TIMEOUT": "60"}),
+            mock.patch("tools.user.uv.run_command", runner),
+        ):
+            install_uv_packages({"ruff": {}}, PATHS, {})
+        self.assertEqual(runner.call_args.args[1]["UV_LOCK_TIMEOUT"], "60")
 
 
 if __name__ == "__main__":

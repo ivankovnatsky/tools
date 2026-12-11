@@ -5,7 +5,8 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Dict, List, Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Dict, Iterator, List, Optional, Sequence
 
 from tools.log import Color, log
 
@@ -30,6 +31,33 @@ def run_command(cmd: List[str], env: Dict = None, cwd: str = None) -> tuple[int,
     except OSError as exc:
         return 127, "", f"{exc.filename or cmd[0]}: {exc.strerror or exc}"
     return result.returncode, result.stdout, result.stderr
+
+
+def install_jobs() -> int:
+    """Concurrent package installs: ``TOOLS_JOBS`` if a positive int, else the CPU count."""
+    value = os.environ.get("TOOLS_JOBS", "")
+    if value.isdigit() and int(value) > 0:
+        return int(value)
+    return os.cpu_count() or 1
+
+
+def run_parallel(
+    run: Callable[..., tuple], cmds: Sequence[List[str]], env: Dict, jobs: int
+) -> Iterator[tuple]:
+    """``run(cmd, env)`` for each of ``cmds`` on at most ``jobs`` threads, yielding
+    results in ``cmds`` order as each is ready. Callers log and update state per
+    result on their own thread, so an interrupt keeps what already finished."""
+    if jobs <= 1 or len(cmds) <= 1:
+        for cmd in cmds:
+            yield run(cmd, env)
+        return
+    pool = ThreadPoolExecutor(max_workers=min(jobs, len(cmds)))
+    try:
+        futures = [pool.submit(run, cmd, env) for cmd in cmds]
+        for future in futures:
+            yield future.result()
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def run_streaming(cmd: List[str], env: Dict = None, cwd: str = None) -> tuple[int, str]:

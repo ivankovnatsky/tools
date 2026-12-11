@@ -11,10 +11,12 @@ from tools.util import (
     get_pkg_commit,
     get_pkg_source,
     get_pkg_version,
+    install_jobs,
     pkg_install_spec,
     pkg_state_entry,
     pkg_unpinned,
     run_command,
+    run_parallel,
     version_changed,
 )
 
@@ -217,6 +219,9 @@ def install_uv_packages(
     # uv exits 2 when --managed-python meets UV_PYTHON_PREFERENCE.
     for var in ("UV_PYTHON_PREFERENCE", "UV_NO_MANAGED_PYTHON"):
         env.pop(var, None)
+    # uv serializes tool installs on a tool-dir lock and gives up after 5 min by
+    # default; concurrent installs queue on it.
+    env.setdefault("UV_LOCK_TIMEOUT", "3600")
 
     # CLEANUP: uv tool uninstall is keyed by package name. Keep failed removals
     # tracked so the next run retries them.
@@ -244,6 +249,9 @@ def install_uv_packages(
         success = False
     if to_install:
         log(f"Installing UV packages: {', '.join(to_install)}", Color.GREEN)
+        # Commands run concurrently; logging, state and restartUnits stay on this
+        # thread in declared order.
+        batch = []
         for pkg in to_install:
             if pkg not in units:
                 continue
@@ -270,13 +278,21 @@ def install_uv_packages(
                 cmd.append("--force")
             # The nix-built tools wrapper puts its /nix/store python first on PATH.
             cmd.append("--managed-python")
-            returncode, _, stderr = run_command(cmd, env)
+            batch.append((pkg, spec, cmd))
+        # Two packages exposing one executable must install in config order, so the
+        # later one owns it as before; the name is `binary`, else the package name.
+        names = [packages[pkg].get("binary") or pkg for pkg, _, _ in batch]
+        jobs = install_jobs() if len(set(names)) == len(names) else 1
+        results = run_parallel(run_command, [cmd for _, _, cmd in batch], env, jobs)
+        for (pkg, spec, _), (returncode, _, stderr) in zip(batch, results):
             if returncode != 0:
                 log(f"Failed to install UV package {spec}: {stderr}", Color.RED)
                 success = False
                 continue
             log(f"Installed: {spec}", Color.GREEN)
-            tracked[pkg] = pkg_state_entry(pkg_info)
+            tracked[pkg] = pkg_state_entry(packages[pkg])
+            # Persisted now, so an interrupt later in the batch keeps the record.
+            state.setdefault("uv", {})["packages"] = tracked
             secrets_flow.owe_restarts(state, units[pkg], f"uv/{pkg}")
     elif not to_remove:
         debug("All UV packages already installed", Color.BLUE)

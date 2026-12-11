@@ -11,9 +11,11 @@ from tools.util import (
     get_pkg_commit,
     get_pkg_source,
     get_pkg_version,
+    install_jobs,
     pkg_state_entry,
     pkg_unpinned,
     run_command,
+    run_parallel,
     version_changed,
 )
 
@@ -248,6 +250,9 @@ def install_go_packages(packages: Dict, paths: Dict, state: Dict, update: bool =
         # so `go install` lands where we expect.
         go_env.setdefault("GOBIN", go_bin)
         log(f"Installing Go packages: {', '.join(to_install)}", Color.GREEN)
+        # Commands run concurrently; logging, state and restartUnits stay on this
+        # thread in declared order.
+        batch = []
         for pkg in to_install:
             if pkg not in units:
                 continue
@@ -266,8 +271,22 @@ def install_go_packages(packages: Dict, paths: Dict, state: Dict, update: bool =
                     continue
                 # Gone now: if the install below fails, the next run retries it.
                 tracked.pop(pkg, None)
-            cmd = [go_cmd, "install", spec]
-            returncode, _, stderr = run_command(cmd, env=go_env)
+            batch.append((pkg, spec, new_path, [go_cmd, "install", spec]))
+        # Two packages writing one binary must keep declared order: last one wins.
+        targets = [fsutil.canonical_path(new_path) for _, _, new_path, _ in batch]
+        jobs = install_jobs() if len(set(targets)) == len(targets) else 1
+        # Each go build already runs one compiler per CPU: split the CPUs between
+        # the concurrent installs unless GOFLAGS sets its own -p. The effective
+        # value includes `go env -w`, which an env GOFLAGS would otherwise hide.
+        workers = min(jobs, len(batch))
+        if workers > 1:
+            rc, out, _ = run_command([go_cmd, "env", "GOFLAGS"], go_env)
+            flags = out.strip() if rc == 0 else go_env.get("GOFLAGS", "")
+            if not any(f == "-p" or f.startswith("-p=") for f in flags.split()):
+                per_job = max(1, (os.cpu_count() or 1) // workers)
+                go_env["GOFLAGS"] = f"{flags} -p={per_job}".strip()
+        results = run_parallel(run_command, [cmd for *_, cmd in batch], go_env, jobs)
+        for (pkg, spec, new_path, _), (returncode, _, stderr) in zip(batch, results):
             if returncode != 0:
                 log(f"Failed to install Go package {spec}: {stderr}", Color.RED)
                 success = False
@@ -275,9 +294,12 @@ def install_go_packages(packages: Dict, paths: Dict, state: Dict, update: bool =
                 # it would mark the package installed here and never retry.
                 if context_changed:
                     tracked.pop(pkg, None)
+                    _save_packages(state, state_pkgs, tracked)
                 continue
             log(f"Installed: {spec}", Color.GREEN)
             tracked[pkg] = _go_entry(packages[pkg], new_path)
+            # Persisted now, so an interrupt later in the batch keeps the record.
+            _save_packages(state, state_pkgs, tracked)
             secrets_flow.owe_restarts(state, units[pkg], f"go/{pkg}")
     elif not orphaned:
         debug("All Go packages already installed", Color.BLUE)
