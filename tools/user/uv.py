@@ -1,6 +1,12 @@
+import glob
+import json
 import os
+import posixpath
 import re
-from typing import Dict, Optional
+import subprocess
+import tomllib
+from typing import Dict, List, Optional
+from urllib.parse import unquote, urlsplit
 
 from tools.log import Color, debug, log
 from tools.user import files as files_section
@@ -25,6 +31,211 @@ def _uv_commit_spec(source: str, commit: str) -> str:
     """Pin `source` to `commit`: the ref goes before any `#fragment`."""
     base, sep, fragment = source.partition("#")
     return f"{base}@{commit}{sep}{fragment}"
+
+
+def _git(args: List[str], cwd: Optional[str] = None) -> tuple[int, str]:
+    """(returncode, stdout) of a non-interactive git command; 127 if it cannot run."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    ssh = env.get("GIT_SSH_COMMAND")
+    if not ssh and not env.get("GIT_SSH"):
+        # GIT_SSH_COMMAND overrides core.sshCommand, so carry that over.
+        ssh = _git_output(["config", "--get", "core.sshCommand"], env, cwd) or "ssh"
+    if ssh:
+        env["GIT_SSH_COMMAND"] = f"{ssh} -o BatchMode=yes"
+    return _git_run(args, env, cwd)
+
+
+def _git_output(args: List[str], env: Dict, cwd: Optional[str]) -> str:
+    code, out = _git_run(args, env, cwd)
+    return out.strip() if code == 0 else ""
+
+
+def _git_run(args: List[str], env: Dict, cwd: Optional[str]) -> tuple[int, str]:
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            env=env,
+            cwd=cwd,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, ""
+    return result.returncode, result.stdout
+
+
+def _split_git_source(source: str):
+    """``git+<url>[@ref][#subdirectory=dir]`` -> (url, ref, subdirectory), or None."""
+    if not source.startswith("git+"):
+        return None
+    base, _, fragment = source[4:].partition("#")
+    subdirectory = ""
+    for part in fragment.split("&") if fragment else []:
+        key, _, value = part.partition("=")
+        if key == "subdirectory":
+            subdirectory = value.strip("/")
+    ref = ""
+    head, sep, tail = base.rpartition("@")
+    if sep and "/" not in tail and "://" in head and "/" in head.split("://", 1)[1]:
+        base, ref = head, tail
+    return base, ref, subdirectory
+
+
+def _same_url(a: str, b: str) -> bool:
+    def norm(url):
+        url = url.rstrip("/")
+        return url[:-4] if url.endswith(".git") else url
+
+    return norm(a) == norm(b)
+
+
+def _installed_commit(pkg: str, tool_dir: str, url: str, subdirectory: str) -> str:
+    """Commit uv installed ``pkg`` from, per the tool venv's direct_url.json."""
+    name = re.sub(r"[-_.]+", "-", pkg).lower()
+    pattern = os.path.join(
+        os.path.expanduser(tool_dir), name, "lib", "python*", "site-packages", "*.dist-info"
+    )
+    commits = set()
+    for dist_info in glob.glob(pattern):
+        try:
+            with open(os.path.join(dist_info, "direct_url.json")) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("vcs_info"), dict):
+            continue
+        if not _same_url(str(data.get("url", "")), url):
+            continue
+        if str(data.get("subdirectory", "")).strip("/") != subdirectory:
+            continue
+        commits.add(str(data["vcs_info"].get("commit_id", "")))
+    return commits.pop() if len(commits) == 1 else ""
+
+
+def _remote_commit(url: str, ref: str) -> str:
+    if re.fullmatch(r"[0-9a-f]{40}", ref):
+        return ref
+    ref = ref or "HEAD"
+    code, out = _git(["ls-remote", url, ref, f"{ref}^{{}}"])
+    if code != 0:
+        return ""
+    refs = {}
+    for line in out.splitlines():
+        sha, _, name = line.partition("\t")
+        refs[name] = sha
+    shas = {refs.get(f"{n}^{{}}", sha) for n, sha in refs.items() if not n.endswith("^{}")}
+    return shas.pop() if len(shas) == 1 else ""
+
+
+def _uv_table(pyproject: Dict):
+    tool = pyproject.get("tool", {})
+    return tool.get("uv", {}) if isinstance(tool, dict) else None
+
+
+def _uses_workspace(pyproject: Dict) -> bool:
+    uv = _uv_table(pyproject)
+    if not isinstance(uv, dict):
+        return True
+    sources = uv.get("sources", {})
+    if not isinstance(sources, dict):
+        return True
+    for spec in sources.values():
+        for entry in spec if isinstance(spec, list) else [spec]:
+            if isinstance(entry, dict) and entry.get("workspace"):
+                return True
+    return False
+
+
+def _ancestor_workspace(repo: str, commit: str, subdirectory: str) -> bool:
+    """A pyproject.toml above the package, up to the repo root, declares a uv
+    workspace or sources (members can then build from anywhere in it)."""
+    parent = subdirectory
+    while parent:
+        parent = posixpath.dirname(parent)
+        path = f"{parent}/pyproject.toml" if parent else "pyproject.toml"
+        code, out = _git(["show", f"{commit}:{path}"], cwd=repo)
+        if code != 0:
+            continue
+        try:
+            uv = _uv_table(tomllib.loads(out))
+        except tomllib.TOMLDecodeError:
+            return True
+        if not isinstance(uv, dict) or "workspace" in uv or "sources" in uv:
+            return True
+    return False
+
+
+def _build_paths(repo: str, commit: str, subdirectory: str) -> Optional[List[str]]:
+    """Repo paths a subdirectory package builds from: itself plus the ``../`` paths
+    its pyproject.toml names (hatch force-include, path sources); None when one
+    leaves the repo or the file cannot be read."""
+    code, out = _git(["show", f"{commit}:{subdirectory}/pyproject.toml"], cwd=repo)
+    if code != 0:
+        return None
+    try:
+        data = tomllib.loads(out)
+    except tomllib.TOMLDecodeError:
+        return None
+    found = set()
+
+    def walk(value):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                walk(k)
+                walk(v)
+        elif isinstance(value, list):
+            for v in value:
+                walk(v)
+        elif isinstance(value, str) and (
+            value == ".." or value.startswith("../") or "/../" in value or value.endswith("/..")
+        ):
+            found.add(value)
+
+    if _uses_workspace(data) or _ancestor_workspace(repo, commit, subdirectory):
+        return None
+    walk(data)
+    paths = [subdirectory]
+    for rel in sorted(found):
+        path = posixpath.normpath(posixpath.join(subdirectory, rel))
+        if path == ".." or path.startswith("../") or posixpath.isabs(path):
+            return None
+        paths.append(path)
+    return paths
+
+
+def _git_source_unchanged(pkg: str, pkg_info: Dict, tool_dir: str, cache: Dict) -> bool:
+    """The git source's commit (for a local checkout, the files its subdirectory
+    builds from) matches what uv installed; False whenever that is unknown.
+    uv builds git sources from a commit, so a dirty working tree does not count."""
+    parsed = _split_git_source(get_pkg_source(pkg_info))
+    if not parsed or not tool_dir:
+        return False
+    url, ref, subdirectory = parsed
+    installed = _installed_commit(pkg, tool_dir, url, subdirectory)
+    if not installed:
+        return False
+    if url.startswith("file://"):
+        repo = unquote(urlsplit(url).path)
+        key = ("file", repo, ref)
+        if key not in cache:
+            code, out = _git(["rev-parse", "--verify", f"{ref or 'HEAD'}^{{commit}}"], cwd=repo)
+            cache[key] = out.strip() if code == 0 else ""
+        target = cache[key]
+        if not target:
+            return False
+        if installed == target:
+            return True
+        paths = _build_paths(repo, target, subdirectory) if subdirectory else None
+        if paths is None:
+            return False
+        code, _ = _git(["diff", "--quiet", installed, target, "--", *paths], cwd=repo)
+        return code == 0
+    key = ("remote", url, ref)
+    if key not in cache:
+        cache[key] = _remote_commit(url, ref)
+    return cache[key] == installed
 
 
 def _context(paths: Dict, state: Dict):
@@ -136,6 +347,7 @@ def plan_installs(
     """Run after removals: a removal can take a binary another package declares."""
     _, _, state_packages = _context(paths, state)
     actions = []
+    git_cache: Dict = {}
     for pkg, pkg_info in packages.items():
         if pkg not in state_packages:
             actions.append((pkg, "install"))
@@ -145,7 +357,11 @@ def plan_installs(
             actions.append((pkg, "reinstall"))
         elif paths.get("uvToolDir") and _venv_python_stale(pkg, paths["uvToolDir"]):
             actions.append((pkg, "python"))
-        elif update and pkg_unpinned(pkg_info):
+        elif (
+            update
+            and pkg_unpinned(pkg_info)
+            and not _git_source_unchanged(pkg, pkg_info, paths.get("uvToolDir"), git_cache)
+        ):
             actions.append((pkg, "upgrade"))
     units, unit_errors = secrets_flow.parse_package_units("uv", packages)
     blocked = _blocked(packages, paths, state, files_declared)
@@ -297,6 +513,7 @@ def install_uv_packages(
     elif not to_remove:
         debug("All UV packages already installed", Color.BLUE)
 
+    # Sequential: `uv tool upgrade` takes the tool-dir lock before resolving.
     if update:
         for pkg in (pkg for pkg, kind in p["actions"] if kind == "upgrade"):
             if pkg in units:

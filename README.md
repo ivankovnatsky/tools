@@ -36,7 +36,16 @@ tools validate CONFIG... [--platform darwin|linux] [--config-dir DIR]          #
   - `skills`: git sources are fetched and moved to the newest commit of their
     ref.
   - `npm`, `bun`, `go`, `cargo`: packages without a version or commit pin are reinstalled
-    at the latest release; `uv` runs `uv tool upgrade` on them.
+    at the latest release; `uv` runs `uv tool upgrade` on them, one at a time
+    (it holds uv's tool-dir lock throughout). A `uv` package from a `git+`
+    source is skipped when uv already has its source's current commit: the
+    commit in the tool's `direct_url.json` against `git rev-parse` of the ref
+    (default `HEAD`) for `git+file://` checkouts and `git ls-remote` for
+    remotes. For a `git+file://` source with `#subdirectory=`, only commits
+    touching that directory or the `../` paths its `pyproject.toml` names
+    count. uv builds git sources from commits, so uncommitted edits do not.
+    When the commit cannot be determined, the package is upgraded. A skipped
+    package keeps its PyPI dependencies as they are.
   - `brew`: `brew upgrade` on tracked formulae and casks, `mas upgrade` on
     tracked App Store apps.
   - `ollamaModels`: tracked models are pulled again; `flatpak`: tracked apps get
@@ -1005,7 +1014,7 @@ templates:
 ```
 
 - A create, update or replace of the file (not a chmod) records the label as owed in the user's state; the launchd section then pays it. Content is compared in memory, so no hash of a secret is stored.
-- `uv`/`go` packages owe it after each successful `uv tool install`/`go install` (a new package, a changed version, source or commit, and with `--update` a reinstall of an unpinned go package) and each successful `uv tool upgrade` under `--update`; neither tells whether the upgrade changed anything, so an unpinned package restarts its jobs on every `--update`. `tools diff` shows the units under each `+ install`/`~ update` row as `notify: <unit>`.
+- `uv`/`go` packages owe it after each successful `uv tool install`/`go install` (a new package, a changed version, source or commit, and with `--update` a reinstall of an unpinned go package) and each successful `uv tool upgrade` under `--update`; neither tells whether the upgrade changed anything, so an unpinned package restarts its jobs on every `--update`, except a `uv` git source already at its source's commit, which is not upgraded (see `--update` above). `tools diff` shows the units under each `+ install`/`~ update` row as `notify: <unit>`.
 - `cargo` packages owe it after each successful `cargo install` and `npm`/`bun` packages after a successful `npm install -g`/`bun install -g` batch (a new package, a changed version, source or commit, and with `--update` a reinstall of an unpinned package, so those restart their jobs on every `--update`); a failed batch owes nothing. `tools diff` shows the units under each `+ install`/`~ update` row as `notify: <unit>`.
 
 ```yaml

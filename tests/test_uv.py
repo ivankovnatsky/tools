@@ -1,8 +1,10 @@
 import contextlib
+import copy
 import io
 import json
 import os
 import re
+import subprocess
 import tempfile
 import threading
 import time
@@ -13,7 +15,8 @@ from unittest import mock
 from tools import cli
 from tools.diff import _diff_uv, show_diff
 from tools.user import files
-from tools.user.uv import _uv_commit_spec, install_uv_packages
+from tools.user import uv as uv_section
+from tools.user.uv import _uv_commit_spec, install_uv_packages, plan_installs
 
 REPO = "git+https://github.com/ivankovnatsky/tools"
 PATHS = {"uv": "/uv", "uvBin": "/bin", "uvToolDir": "/tooldir"}
@@ -191,6 +194,238 @@ class UvUpdateTest(unittest.TestCase):
             with mock.patch("tools.user.uv.run_command", return_value=(0, "", "")) as run:
                 self.assertTrue(install_uv_packages(packages, PATHS, state, update))
             self.assertEqual([c.args[0] for c in run.call_args_list], expected)
+
+
+class UvUpgradeUnchangedGitTest(unittest.TestCase):
+    """--update upgrades a git source only when the commit uv installed is stale."""
+
+    UNIT = "launchd:org.example.svc"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        tmp = Path(os.path.realpath(self._tmp.name))
+        self.repo = tmp / "repo"
+        self.tool_dir = tmp / "tools"
+        self.paths = {**PATHS, "uvToolDir": str(self.tool_dir)}
+        self.write("packages/a/a.py", "a = 1\n")
+        self.write(
+            "packages/a/pyproject.toml",
+            '[tool.hatch.build.targets.wheel.force-include]\n"../shared/x.py" = "x.py"\n',
+        )
+        self.write("packages/b/b.py", "b = 1\n")
+        self.write("packages/shared/x.py", "x = 1\n")
+        self.write("packages/shared/y.py", "y = 1\n")
+        self.installed = self.commit()
+
+    def git(self, *args):
+        cmd = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        out = subprocess.run(
+            [*cmd, *args], cwd=self.repo, check=True, capture_output=True, text=True
+        )
+        return out.stdout.strip()
+
+    def write(self, rel, text):
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def commit(self):
+        if not (self.repo / ".git").exists():
+            self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "c")
+        return self.git("rev-parse", "HEAD")
+
+    def source(self, subdirectory="packages/a"):
+        base = f"git+file://{self.repo}"
+        return f"{base}#subdirectory={subdirectory}" if subdirectory else base
+
+    def record(self, pkg, commit, url=None, subdirectory="packages/a"):
+        dist = self.tool_dir / pkg / "lib" / "python3.14" / "site-packages" / f"{pkg}-0.1.dist-info"
+        dist.mkdir(parents=True)
+        data = {
+            "url": url or f"file://{self.repo}",
+            "vcs_info": {"vcs": "git", "commit_id": commit},
+        }
+        if subdirectory:
+            data["subdirectory"] = subdirectory
+        (dist / "direct_url.json").write_text(json.dumps(data))
+
+    def state(self, packages):
+        tracked = {
+            pkg: {"installed": True, "version": "latest", "source": info["source"]}
+            for pkg, info in packages.items()
+        }
+        return {"uv": {"context": f"/bin|{self.tool_dir}", "packages": tracked}}
+
+    def actions(self, packages):
+        return plan_installs(packages, self.paths, self.state(packages), True)["actions"]
+
+    def test_unchanged_commit_is_not_upgraded_and_owes_nothing(self):
+        self.record("a", self.installed)
+        packages = {"a": {"source": self.source(), "restartUnits": [self.UNIT]}}
+        state = self.state(packages)
+        self.assertEqual(_diff_uv(packages, self.paths, copy.deepcopy(state), True), [])
+        with mock.patch("tools.user.uv.run_command", return_value=(0, "", "")) as run:
+            self.assertTrue(install_uv_packages(packages, self.paths, state, True))
+        run.assert_not_called()
+        self.assertNotIn("restartUnits", state)
+
+    def test_commit_outside_the_package_is_not_an_upgrade(self):
+        self.record("a", self.installed)
+        self.write("packages/b/b.py", "b = 2\n")
+        self.write("packages/shared/y.py", "y = 2\n")
+        self.commit()
+        self.assertEqual(self.actions({"a": {"source": self.source()}}), [])
+
+    def test_dirty_working_tree_is_not_an_upgrade(self):
+        self.record("a", self.installed)
+        self.write("packages/a/a.py", "a = 2\n")
+        self.assertEqual(self.actions({"a": {"source": self.source()}}), [])
+
+    def test_changed_subdirectory_upgrades_and_owes_restart(self):
+        self.record("a", self.installed)
+        self.write("packages/a/a.py", "a = 2\n")
+        self.commit()
+        packages = {"a": {"source": self.source(), "restartUnits": [self.UNIT]}}
+        state = self.state(packages)
+        self.assertEqual(
+            _diff_uv(packages, self.paths, copy.deepcopy(state), True),
+            ["  ~ upgrade a", f"    notify: {self.UNIT}"],
+        )
+        with mock.patch("tools.user.uv.run_command", return_value=(0, "", "")) as run:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(install_uv_packages(packages, self.paths, state, True))
+        self.assertEqual(run.call_args.args[0], ["/uv/uv", "tool", "upgrade", "a"])
+        self.assertEqual(state["restartUnits"][self.UNIT]["sources"], ["uv/a"])
+
+    def test_changed_force_included_file_upgrades(self):
+        self.record("a", self.installed)
+        self.write("packages/shared/x.py", "x = 2\n")
+        self.commit()
+        self.assertEqual(self.actions({"a": {"source": self.source()}}), [("a", "upgrade")])
+
+    def test_whole_repo_source_upgrades_on_any_new_commit(self):
+        self.record("root", self.installed, subdirectory="")
+        source = self.source(subdirectory="")
+        self.assertEqual(self.actions({"root": {"source": source}}), [])
+        self.write("packages/b/b.py", "b = 2\n")
+        self.commit()
+        self.assertEqual(self.actions({"root": {"source": source}}), [("root", "upgrade")])
+
+    def test_unknown_installed_commit_upgrades(self):
+        cases = {
+            "missing": None,
+            "other-url": "file:///elsewhere",
+            "not-in-repo": "0" * 40,
+        }
+        for name, url in cases.items():
+            with self.subTest(name):
+                if name == "not-in-repo":
+                    self.record(name, url)
+                    self.write("packages/a/a.py", f"a = '{name}'\n")
+                    self.commit()
+                elif url:
+                    self.record(name, self.installed, url=url)
+                packages = {name: {"source": self.source()}}
+                self.assertEqual(self.actions(packages), [(name, "upgrade")])
+
+    def test_remote_source_compares_ls_remote(self):
+        url = "https://example.invalid/o/r"
+        self.record("r", "a" * 40, url=url, subdirectory="p")
+        packages = {"r": {"source": f"git+{url}@main#subdirectory=p"}}
+        for out, expected in (
+            ((0, f"{'a' * 40}\trefs/heads/main\n"), []),
+            ((0, f"{'b' * 40}\trefs/heads/main\n"), [("r", "upgrade")]),
+            ((128, ""), [("r", "upgrade")]),
+        ):
+            with mock.patch.object(uv_section, "_git", return_value=out) as git:
+                self.assertEqual(self.actions(packages), expected)
+            git.assert_called_once_with(["ls-remote", url, "main", "main^{}"])
+
+    def test_annotated_tag_uses_peeled_commit(self):
+        def ls_remote(args):
+            # Like git: the peeled line only shows when `<ref>^{}` is asked for.
+            lines = [f"{'b' * 40}\trefs/tags/v1"]
+            if "v1^{}" in args[2:]:
+                lines.append(f"{'a' * 40}\trefs/tags/v1^{{}}")
+            return 0, "\n".join(lines) + "\n"
+
+        with mock.patch.object(uv_section, "_git", side_effect=ls_remote):
+            self.assertEqual(uv_section._remote_commit("https://h/o/r", "v1"), "a" * 40)
+
+    def _sibling_change_actions(self):
+        self.record("a", self.installed)
+        self.write("packages/b/b.py", "b = 2\n")
+        self.commit()
+        return self.actions({"a": {"source": self.source()}})
+
+    def test_workspace_sibling_change_upgrades(self):
+        sources = "[tool.uv.sources]\nb = { workspace = true }\n"
+        cases = {
+            "member-source": ("packages/a/pyproject.toml", sources),
+            "root-workspace": ("pyproject.toml", '[tool.uv.workspace]\nmembers = ["packages/*"]\n'),
+            "root-sources": ("pyproject.toml", '[tool.uv.sources]\nb = { path = "packages/b" }\n'),
+            "ancestor-workspace": ("packages/pyproject.toml", "[tool.uv.workspace]\n"),
+        }
+        for name, (rel, text) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.write(rel, text)
+                self.installed = self.commit()
+                self.assertEqual(self._sibling_change_actions(), [("a", "upgrade")])
+
+    def test_unrelated_root_pyproject_still_skips(self):
+        self.write("pyproject.toml", '[project]\nname = "root"\n')
+        self.installed = self.commit()
+        self.assertEqual(self._sibling_change_actions(), [])
+
+    def test_bare_parent_path_covers_siblings(self):
+        for rel in ("..",):
+            with self.subTest(rel):
+                self.setUp()
+                self.write(
+                    "packages/a/pyproject.toml",
+                    f'[tool.hatch.build.targets.wheel.force-include]\n"{rel}" = "p"\n',
+                )
+                self.installed = self.commit()
+                self.assertEqual(self._sibling_change_actions(), [("a", "upgrade")])
+
+
+class UvGitEnvTest(unittest.TestCase):
+    def run_git(self, environ, ssh_config=""):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            out = ssh_config if cmd[1:3] == ["config", "--get"] else ""
+            return subprocess.CompletedProcess(cmd, 0 if out or cmd[1] != "config" else 1, out, "")
+
+        with mock.patch.dict(os.environ, environ, clear=True):
+            with mock.patch.object(uv_section.subprocess, "run", side_effect=fake_run):
+                uv_section._git(["ls-remote", "u", "HEAD"])
+        cmd, kwargs = calls[-1]
+        self.assertEqual(cmd, ["git", "ls-remote", "u", "HEAD"])
+        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+        return kwargs["env"]
+
+    def test_ssh_runs_in_batch_mode(self):
+        env = self.run_git({})
+        self.assertEqual(env["GIT_SSH_COMMAND"], "ssh -o BatchMode=yes")
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+
+    def test_existing_ssh_command_is_kept(self):
+        env = self.run_git({"GIT_SSH_COMMAND": "ssh -i key"})
+        self.assertEqual(env["GIT_SSH_COMMAND"], "ssh -i key -o BatchMode=yes")
+
+    def test_core_ssh_command_is_kept(self):
+        env = self.run_git({}, ssh_config="ssh -i cfgkey\n")
+        self.assertEqual(env["GIT_SSH_COMMAND"], "ssh -i cfgkey -o BatchMode=yes")
+
+    def test_git_ssh_is_left_alone(self):
+        env = self.run_git({"GIT_SSH": "/bin/myssh"})
+        self.assertNotIn("GIT_SSH_COMMAND", env)
 
 
 class UvDiffTest(unittest.TestCase):
