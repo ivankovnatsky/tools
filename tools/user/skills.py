@@ -43,7 +43,7 @@ from typing import Dict, List, Optional, Tuple
 from tools import fsutil
 from tools.log import Color, debug, log
 from tools.system_paths import system_bin, system_dir
-from tools.util import run_command
+from tools.util import install_jobs, map_ordered, run_command
 
 DEFAULT_CACHE_DIR = "~/.cache/tools/skills"
 
@@ -598,14 +598,18 @@ def install_skills(skills_config: Dict, config_dir: str, state: Dict, update: bo
     git_sources = {} if config_errors else _git_sources(skills_config)
 
     failed = set()
-    for name, source in sorted(git_sources.items()):
-        if (
-            not update
-            and cached.get(name) == _source_fingerprint(source)
-            and _is_checkout(os.path.join(cache_dir, name))
-        ):
-            continue
-        if sync_git_source(name, source, cache_dir):
+    stale = [
+        (name, source)
+        for name, source in sorted(git_sources.items())
+        if update
+        or cached.get(name) != _source_fingerprint(source)
+        or not _is_checkout(os.path.join(cache_dir, name))
+    ]
+    synced = map_ordered(
+        lambda item: sync_git_source(*item, cache_dir), stale, install_jobs(), prompts=False
+    )
+    for (name, source), ok in zip(stale, synced):
+        if ok:
             cached[name] = _source_fingerprint(source)
         else:
             failed.add(name)

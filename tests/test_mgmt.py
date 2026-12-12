@@ -1,5 +1,8 @@
+import contextlib
+import io
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -15,9 +18,10 @@ from tools import diff as diff_mod
 setUpModule = trash_fake.start
 tearDownModule = trash_fake.stop
 
-# Records argv and the --config-file payload, prints a line, exits $FAKE_EXIT_<SERVICE> (0).
+# Records argv and the --config-file payload, sleeps $FAKE_SLEEP_<SERVICE> (0), prints a
+# line, exits $FAKE_EXIT_<SERVICE> (0).
 FAKE = """#!{python}
-import json, os, sys
+import json, os, sys, time
 argv = sys.argv[1:]
 payload = None
 if "--config-file" in argv:
@@ -29,6 +33,7 @@ else:
 name = os.path.basename(sys.argv[0])
 with open(os.path.join(os.environ["FAKE_LOG"], name + ".jsonl"), "a") as f:
     f.write(json.dumps({{"argv": argv, "payload": payload, "mode": payload_mode}}) + "\\n")
+time.sleep(float(os.environ.get("FAKE_SLEEP_" + name.split("-")[0].upper(), "0")))
 print(f"  UPDATE: something in {{name}}")
 sys.exit(int(os.environ.get("FAKE_EXIT_" + name.split("-")[0].upper(), "0")))
 """
@@ -369,6 +374,32 @@ class RunTest(unittest.TestCase):
         self.assertIn("beszel: beszel-mgmt failed (exit 3)", logged)
         for service in SERVICES:
             self.assertTrue(self.calls(service), service)
+
+    def test_concurrent_jobs_print_grouped_in_config_order(self):
+        config = {
+            "jellyfin": {"baseUrl": "u"},
+            "syncthing": {"baseUrl": "u", "configDir": "/st"},
+            "beszel": {"baseUrl": "u", "systems": []},
+        }
+        env = {"TOOLS_JOBS": "3", "FAKE_SLEEP_JELLYFIN": "0.3", "FAKE_EXIT_SYNCTHING": "2"}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+            self.assertFalse(mgmt.install_mgmt(config, "/cfg", {}))
+        lines = [re.sub(r"\033\[\d+m", "", line) for line in out.getvalue().splitlines()]
+        self.assertEqual(
+            lines[:7],
+            [
+                "mgmt: jellyfin",
+                "  UPDATE: something in jellyfin-mgmt",
+                "mgmt: syncthing",
+                "  UPDATE: something in syncthing-mgmt",
+                "mgmt: syncthing: syncthing-mgmt failed (exit 2)",
+                "mgmt: beszel",
+                "  UPDATE: something in beszel-mgmt",
+            ],
+        )
+        for service in ("jellyfin", "syncthing", "beszel"):
+            self.assertEqual(len(self.calls(service)), 1, service)
 
     def test_config_error_fails_but_others_run(self):
         config = {"jellyfin": {"apiKey": "x"}, "syncthing": {"baseUrl": "u", "configDir": "/st"}}

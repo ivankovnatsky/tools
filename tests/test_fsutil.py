@@ -283,6 +283,13 @@ class RemoveManagedTest(TrashTest):
         self.assertEqual(len(self._in_trash()), 1)
 
 
+class AnyNestedTest(unittest.TestCase):
+    def test_detects_a_path_inside_another(self):
+        self.assertTrue(fsutil.any_nested(["/x/a", "/x/a-b", "/x/a/c"]))
+        self.assertFalse(fsutil.any_nested(["/x/a", "/x/a-b", "/x/b"]))
+        self.assertFalse(fsutil.any_nested([]))
+
+
 class UnmountedVolumeTest(unittest.TestCase):
     def test_only_paths_under_an_unmounted_volume(self):
         self.assertIsNone(fsutil.volume_of("/Users/x", "/Volumes"))

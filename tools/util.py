@@ -1,14 +1,19 @@
 import codecs
+import contextlib
 import difflib
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable, Dict, Iterator, List, Optional, Sequence
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, TypeVar
 
-from tools.log import Color, log
+from tools.log import Color, buffered, log, replay
+
+T = TypeVar("T")
+R = TypeVar("R")
 
 # Cap diff output to keep terminals readable when large config files
 # diverge. Anything past this is suppressed with a "(... N more lines)"
@@ -21,43 +26,89 @@ def sh_quote(value: str) -> str:
     return "'" + value.replace("'", "'\\''") + "'"
 
 
+_thread = threading.local()
+
+
+# An empty GIT_ASKPASS also overrides core.askPass.
+_NO_PROMPT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
+
+
+@contextlib.contextmanager
+def no_tty() -> Iterator[None]:
+    """Commands this thread runs through ``run_command`` get no stdin and no git
+    credential prompts, so they fail instead of asking. ssh can still ask for a
+    key passphrase on /dev/tty."""
+    previous = getattr(_thread, "no_tty", False)
+    _thread.no_tty = True
+    try:
+        yield
+    finally:
+        _thread.no_tty = previous
+
+
 def run_command(cmd: List[str], env: Dict = None, cwd: str = None) -> tuple[int, str, str]:
     """(returncode, stdout, stderr); a command that cannot start (e.g. its runtime is
     not installed yet) is exit 127 with the reason in stderr instead of an exception."""
+    env = env or os.environ.copy()
+    stdin = None
+    if getattr(_thread, "no_tty", False):
+        env, stdin = {**env, **_NO_PROMPT_ENV}, subprocess.DEVNULL
     try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, env=env or os.environ.copy(), cwd=cwd
-        )
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd, stdin=stdin)
     except OSError as exc:
         return 127, "", f"{exc.filename or cmd[0]}: {exc.strerror or exc}"
     return result.returncode, result.stdout, result.stderr
 
 
 def install_jobs() -> int:
-    """Concurrent package installs: ``TOOLS_JOBS`` if a positive int, else the CPU count."""
+    """Concurrent jobs: ``TOOLS_JOBS`` if a positive int, else the CPU count."""
     value = os.environ.get("TOOLS_JOBS", "")
     if value.isdigit() and int(value) > 0:
         return int(value)
     return os.cpu_count() or 1
 
 
+def map_ordered(
+    fn: Callable[[T], R], items: Iterable[T], jobs: int, prompts: bool = True
+) -> Iterator[R]:
+    """``fn(item)`` for each item on at most ``jobs`` threads, yielding results in
+    ``items`` order as each is ready. What ``fn`` logs is held back and printed
+    just before its result, so output reads as if the items ran one by one.
+    Callers update state per result on their own thread, so an interrupt keeps
+    what already finished. Without ``prompts``, concurrent items run their
+    commands under ``no_tty``; run one at a time they stay interactive."""
+    items = list(items)
+    if jobs <= 1 or len(items) <= 1:
+        for item in items:
+            yield fn(item)
+        return
+
+    def task(item):
+        lines: List[str] = []
+        try:
+            with buffered(lines), contextlib.nullcontext() if prompts else no_tty():
+                return lines, fn(item), None
+        except BaseException as exc:
+            return lines, None, exc
+
+    pool = ThreadPoolExecutor(max_workers=min(jobs, len(items)))
+    try:
+        futures = [pool.submit(task, item) for item in items]
+        for future in futures:
+            lines, result, exc = future.result()
+            replay(lines)
+            if exc is not None:
+                raise exc
+            yield result
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 def run_parallel(
     run: Callable[..., tuple], cmds: Sequence[List[str]], env: Dict, jobs: int
 ) -> Iterator[tuple]:
-    """``run(cmd, env)`` for each of ``cmds`` on at most ``jobs`` threads, yielding
-    results in ``cmds`` order as each is ready. Callers log and update state per
-    result on their own thread, so an interrupt keeps what already finished."""
-    if jobs <= 1 or len(cmds) <= 1:
-        for cmd in cmds:
-            yield run(cmd, env)
-        return
-    pool = ThreadPoolExecutor(max_workers=min(jobs, len(cmds)))
-    try:
-        futures = [pool.submit(run, cmd, env) for cmd in cmds]
-        for future in futures:
-            yield future.result()
-    finally:
-        pool.shutdown(wait=True, cancel_futures=True)
+    """``run(cmd, env)`` for each of ``cmds`` through ``map_ordered``."""
+    return map_ordered(lambda cmd: run(cmd, env), cmds, jobs)
 
 
 def run_streaming(cmd: List[str], env: Dict = None, cwd: str = None) -> tuple[int, str]:

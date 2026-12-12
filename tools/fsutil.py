@@ -354,6 +354,12 @@ def is_within(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
+def any_nested(paths) -> bool:
+    """True if one of ``paths`` is, or lies inside, another."""
+    real = [canonical_real(p) for p in paths]
+    return any(i != j and is_within(b, a) for i, a in enumerate(real) for j, b in enumerate(real))
+
+
 SECRETS_DIR_MODE = 0o751  # as sops-nix's /run/secrets
 
 

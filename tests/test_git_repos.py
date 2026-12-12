@@ -1,5 +1,9 @@
+import contextlib
+import io
 import os
+import subprocess
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -274,6 +278,118 @@ class GitReposUpdateTest(unittest.TestCase):
             self.assertTrue(self._reconcile({d: "u"}, state, fake))
 
             self.assertIn(["git", "clone", "u", d], fake.commands)
+
+    def test_concurrent_clones_keep_order_and_survive_a_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            dests = [os.path.join(root, n) for n in ("a", "b", "c")]
+            fake = FakeGit()
+
+            def run(cmd, env=None, cwd=None):
+                if cmd[1] == "clone" and cmd[-1] == dests[0]:
+                    threading.Event().wait(0.1)
+                if cmd[1] == "clone" and cmd[-1] == dests[1]:
+                    return 128, "", "boom"
+                return fake.run(cmd, env, cwd)
+
+            fake_run = mock.Mock(side_effect=run)
+            out = io.StringIO()
+            state = {}
+            with (
+                mock.patch.dict(os.environ, {"TOOLS_JOBS": "3"}),
+                mock.patch.object(git_repos, "system_bin", return_value="git"),
+                mock.patch.object(git_repos, "system_dir", return_value="/usr/bin"),
+                mock.patch.object(git_repos, "run_command", fake_run),
+                contextlib.redirect_stdout(out),
+            ):
+                ok = git_repos.install_git_repos({d: f"u{d}" for d in dests}, state)
+
+            self.assertFalse(ok)
+            self.assertEqual(state["gitRepos"]["installed"], [dests[0], dests[2]])
+            lines = [line.replace("\033[0m", "")[5:] for line in out.getvalue().splitlines()]
+            self.assertEqual(
+                lines,
+                [
+                    f"Cloning git repo: u{dests[0]} -> {dests[0]}",
+                    f"Cloning git repo: u{dests[1]} -> {dests[1]}",
+                    f"Failed to clone u{dests[1]}: boom",
+                    f"Cloning git repo: u{dests[2]} -> {dests[2]}",
+                ],
+            )
+
+    def test_concurrent_runs_never_prompt(self):
+        with tempfile.TemporaryDirectory() as root:
+            calls = {}
+
+            def fake_run(cmd, **kwargs):
+                calls[cmd[-1]] = kwargs
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            dests = [os.path.join(root, n) for n in ("a", "b")]
+            single = os.path.join(root, "single")
+            env = {"TOOLS_JOBS": "2", "GIT_SSH_COMMAND": "my-ssh"}
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(git_repos, "system_bin", return_value="git"),
+                mock.patch.object(git_repos, "system_dir", return_value="/usr/bin"),
+                mock.patch("tools.util.subprocess.run", fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                git_repos.install_git_repos({d: "u" for d in dests}, {})
+                git_repos.install_git_repos({single: "u"}, {})
+            for d in dests:
+                self.assertIs(calls[d]["stdin"], subprocess.DEVNULL)
+                self.assertEqual(calls[d]["env"]["GIT_TERMINAL_PROMPT"], "0")
+                self.assertEqual(calls[d]["env"]["GIT_ASKPASS"], "")
+                self.assertEqual(calls[d]["env"]["GIT_SSH_COMMAND"], "my-ssh")
+            self.assertIsNone(calls[single]["stdin"])
+            self.assertNotIn("GIT_TERMINAL_PROMPT", calls[single]["env"])
+
+    def test_nested_checkouts_run_one_at_a_time(self):
+        with tempfile.TemporaryDirectory() as root:
+            outer, inner = root + "/o", root + "/o/i"
+            jobs = []
+            real = git_repos.map_ordered
+
+            def spy(fn, items, n, **kwargs):
+                jobs.append(n)
+                return real(fn, items, n, **kwargs)
+
+            with mock.patch.object(git_repos, "map_ordered", spy):
+                self._reconcile({outer: "u", inner: "v"}, {}, FakeGit())
+            self.assertEqual(jobs, [1])
+
+    def test_worktrees_of_one_repo_pull_one_at_a_time(self):
+        with tempfile.TemporaryDirectory() as root:
+            main, linked, other = (os.path.join(root, n) for n in ("main", "linked", "other"))
+            for d in (main, linked, other):
+                os.makedirs(os.path.join(d, ".git"))
+            fake = FakeGit()
+            common = {main: f"{main}/.git", linked: f"{main}/.git", other: f"{other}/.git"}
+
+            def run(cmd, env=None, cwd=None):
+                if cmd[3:5] == ["rev-parse", "--path-format=absolute"]:
+                    return 0, common[cmd[2]] + "\n", ""
+                return fake.run(cmd, env, cwd)
+
+            jobs = []
+            real = git_repos.map_ordered
+
+            def spy(fn, items, n, **kwargs):
+                jobs.append(n)
+                return real(fn, items, n, **kwargs)
+
+            repos = {d: "u" for d in (main, linked, other)}
+            state = {"gitRepos": {"installed": sorted(repos)}}
+            with (
+                mock.patch.dict(os.environ, {"TOOLS_JOBS": "3"}),
+                mock.patch.object(git_repos, "map_ordered", spy),
+            ):
+                self.assertTrue(self._reconcile(repos, state, mock.Mock(run=run), update=True))
+                del common[linked]
+                self.assertTrue(
+                    self._reconcile({main: "u", other: "u"}, state, mock.Mock(run=run), update=True)
+                )
+            self.assertEqual(jobs, [1, 3])
 
 
 class GitReposSpellingTest(unittest.TestCase):

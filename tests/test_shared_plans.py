@@ -294,9 +294,10 @@ class SharedPlanTest(unittest.TestCase):
             rows,
             [f"  + clone {new}", f"  ~ pull {pulled}", f"  - remove {gone} (deletes the checkout)"],
         )
+        # Runs concurrently, so in any order.
         self.assertEqual(
-            rec.calls,
-            [["git", "clone", "u-new", new], ["git", "-C", pulled, "pull", "--ff-only"]],
+            sorted(rec.calls),
+            sorted([["git", "clone", "u-new", new], ["git", "-C", pulled, "pull", "--ff-only"]]),
         )
         trash.assert_called_once_with(gone)
 

@@ -1,9 +1,23 @@
+import contextlib
+import io
 import os
+import signal
+import subprocess
+import sys
 import threading
 import unittest
 from unittest import mock
 
-from tools.util import install_jobs, run_parallel, sh_quote, version_changed
+from tools.log import log
+from tools.util import (
+    install_jobs,
+    map_ordered,
+    no_tty,
+    run_command,
+    run_parallel,
+    sh_quote,
+    version_changed,
+)
 
 
 class RunParallelTest(unittest.TestCase):
@@ -28,6 +42,86 @@ class RunParallelTest(unittest.TestCase):
                 for result in run_parallel(run, [["a"], ["b"], ["boom"]], {}, jobs):
                     seen.append(result[1])
             self.assertEqual(seen, ["a", "b"])
+
+    def test_logs_print_with_their_item_in_order(self):
+        def work(item):
+            if item == "slow":
+                threading.Event().wait(0.05)
+            log(f"start {item}")
+            log(f"end {item}")
+            return item
+
+        for jobs in (1, 3):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                results = list(map_ordered(work, ["slow", "a", "b"], jobs))
+            self.assertEqual(results, ["slow", "a", "b"])
+            lines = [line.replace("\033[0m", "") for line in out.getvalue().splitlines()]
+            expected = [f"{w} {i}" for i in ("slow", "a", "b") for w in ("start", "end")]
+            self.assertEqual(lines, expected, jobs)
+
+    def test_failing_item_raises_at_its_turn_after_its_logs(self):
+        def work(item):
+            log(f"ran {item}")
+            if item == "bad":
+                raise ValueError(item)
+            return item
+
+        out = io.StringIO()
+        seen = []
+        with contextlib.redirect_stdout(out), self.assertRaises(ValueError):
+            for result in map_ordered(work, ["a", "bad", "c"], 3):
+                seen.append(result)
+        self.assertEqual(seen, ["a"])
+        self.assertIn("ran bad", out.getvalue())
+
+    def test_ctrl_c_stops_concurrent_commands(self):
+        script = (
+            "from tools.util import map_ordered, run_command\n"
+            "print('ready', flush=True)\n"
+            "list(map_ordered(lambda c: run_command(c), [['sleep', '30']] * 2, 2, prompts=False))\n"
+        )
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        child = subprocess.Popen(
+            [sys.executable, "-c", script],
+            cwd=root,
+            env={**os.environ, "PYTHONPATH": root},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            self.assertEqual(child.stdout.readline().strip(), b"ready")
+            threading.Event().wait(0.5)
+            os.killpg(child.pid, signal.SIGINT)
+            self.assertNotEqual(child.wait(timeout=10), 0)
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+            child.stdout.close()
+
+    def test_no_tty_commands_cannot_prompt(self):
+        seen = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(kwargs)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        env = {"GIT_ASKPASS": "helper", "SSH_ASKPASS": "helper", "GIT_SSH_COMMAND": "my-ssh"}
+        with mock.patch.dict(os.environ, env), mock.patch("tools.util.subprocess.run", fake_run):
+            run_command(["x"])
+            with no_tty():
+                run_command(["x"])
+        plain, quiet = seen
+        self.assertIsNone(plain["stdin"])
+        self.assertEqual(plain["env"]["GIT_ASKPASS"], "helper")
+        self.assertIs(quiet["stdin"], subprocess.DEVNULL)
+        self.assertNotIn("start_new_session", quiet)
+        self.assertEqual(quiet["env"]["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(quiet["env"]["GIT_ASKPASS"], "")
+        self.assertEqual(quiet["env"]["SSH_ASKPASS"], "")
+        self.assertEqual(quiet["env"]["GIT_SSH_COMMAND"], "my-ssh")
 
     def test_install_jobs_reads_env(self):
         with mock.patch.dict(os.environ, {"TOOLS_JOBS": "3"}):

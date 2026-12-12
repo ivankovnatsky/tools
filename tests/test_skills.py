@@ -349,6 +349,27 @@ class GitSourceTest(SkillsTestBase):
         self.assertTrue(self.deploy(self.git_config()))
         self.assertEqual(self.read_installed(), "v2")
 
+    def test_concurrent_syncs_run_without_a_terminal(self):
+        real, detached = subprocess.run, []
+
+        def spy(cmd, **kwargs):
+            if "clone" in cmd or "fetch" in cmd:
+                detached.append(kwargs.get("stdin") is subprocess.DEVNULL)
+            return real(cmd, **kwargs)
+
+        for sources, expected in ((("up", "up2"), True), (("up",), False)):
+            cfg = self.git_config()
+            cfg["sources"] = {n: {"url": self.repo, "subdir": "skills"} for n in sources}
+            cfg["enable"] = [f"{n}/pdf" for n in sources]
+            detached.clear()
+            with (
+                mock.patch.dict(os.environ, {"TOOLS_JOBS": "2"}),
+                mock.patch("tools.util.subprocess.run", spy),
+            ):
+                skills.install_skills(cfg, self.config_dir, {}, update=True)
+            self.assertTrue(detached)
+            self.assertEqual(set(detached), {expected}, sources)
+
     def test_clone_checks_out_only_subdir(self):
         _write(os.path.join(self.repo, "other", "big.bin"), "x")
         self._git("add", "-A")

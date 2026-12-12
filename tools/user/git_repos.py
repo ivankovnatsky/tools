@@ -4,7 +4,7 @@ from typing import Callable, Dict, Optional, Tuple
 from tools import fsutil
 from tools.log import Color, debug, log
 from tools.system_paths import system_bin, system_dir
-from tools.util import run_command
+from tools.util import install_jobs, map_ordered, run_command
 
 
 def is_checkout(path: str) -> bool:
@@ -46,6 +46,24 @@ def _has_local_work(git_bin: str, path: str, env: Dict[str, str]) -> bool:
     if rc != 0:
         return True
     return bool(stdout.strip())
+
+
+def _share_git_dir(git_bin: str, dests, env: Dict[str, str]) -> bool:
+    """True if two existing checkouts among ``dests`` share one git common dir."""
+    checkouts = [p for p in map(os.path.expanduser, dests) if is_checkout(p)]
+    if len(checkouts) < 2:
+        return False
+    seen = set()
+    for path in checkouts:
+        cmd = [git_bin, "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"]
+        rc, out, _ = run_command(cmd, env)
+        if rc != 0 or not out.strip():
+            continue
+        common = os.path.realpath(out.strip())
+        if common in seen:
+            return True
+        seen.add(common)
+    return False
 
 
 def _is_empty_dir(path: str) -> bool:
@@ -233,15 +251,17 @@ def install_git_repos(repos: Dict[str, str], state: Dict, update: bool = False):
             success = False
             unset.add(dest_path)
 
-    for dest_path in sorted(to_install | to_update):
+    known = frozenset(installed)
+
+    def sync(dest_path: str) -> Tuple[bool, bool]:
+        """(now a tracked checkout, no error) for one declared path."""
         repo_url = repos[dest_path]
         expanded_path = os.path.expanduser(dest_path)
-        action = checkout_action(dest_path, installed, update)
+        action = checkout_action(dest_path, known, update)
 
         if action == "not_repo":
             log(f"Not a git repo, skipping {dest_path}", Color.YELLOW)
-            success = False
-            continue
+            return False, False
         if action != "clone" and update and dest_path in unset:
             # Pulling would fetch from the old origin.
             log(f"Not updating {dest_path}: origin still has the old URL", Color.YELLOW)
@@ -251,7 +271,7 @@ def install_git_repos(repos: Dict[str, str], state: Dict, update: bool = False):
             returncode, stdout, stderr = run_command(cmd, env)
             if returncode != 0:
                 log(f"Failed to update {dest_path}: {stderr}", Color.YELLOW)
-                success = False
+                return True, False
         elif action != "clone":
             log(f"Tracking existing git repo: {dest_path}", Color.BLUE)
         else:
@@ -262,11 +282,20 @@ def install_git_repos(repos: Dict[str, str], state: Dict, update: bool = False):
             returncode, stdout, stderr = run_command(cmd, env)
             if returncode != 0:
                 log(f"Failed to clone {repo_url}: {stderr}", Color.RED)
-                success = False
-                continue
+                return False, False
+        return True, True
 
-        installed.add(dest_path)
-        state_changed = True
+    dests = sorted(to_install | to_update)
+    # A checkout inside another depends on the outer one existing first, and
+    # worktrees of one repo share its refs, so pulling them at once races on ref locks.
+    serial = fsutil.any_nested(dests) or (update and _share_git_dir(git_bin, dests, env))
+    jobs = 1 if serial else install_jobs()
+    results = map_ordered(sync, dests, jobs, prompts=False)
+    for dest_path, (tracked, ok) in zip(dests, results):
+        success = success and ok
+        if tracked:
+            installed.add(dest_path)
+            state_changed = True
 
     if state_changed or installed != stored:
         state.setdefault("gitRepos", {})["installed"] = sorted(installed)

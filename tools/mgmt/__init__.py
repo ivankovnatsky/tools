@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
 from tools.log import Color, log
+from tools.util import install_jobs, map_ordered
 
 INLINE_SECRET_KEYS = {"apiKey", "password", "token", "webhook", "discordWebhook"}
 _PATH_KEYS = {"configDir"}
@@ -272,8 +273,9 @@ def binary(service: str) -> Optional[str]:
     return sibling if os.path.isfile(sibling) and os.access(sibling, os.X_OK) else None
 
 
-def _run(job: Job, dry_run: bool) -> Tuple[int, str]:
-    """(exit code, output). Output is captured for a dry run, streamed otherwise."""
+def _run(job: Job, dry_run: bool, capture: bool = False) -> Tuple[int, str]:
+    """(exit code, output). Output is captured for a dry run or with ``capture``,
+    streamed otherwise."""
     exe = binary(job.service)
     if exe is None:
         return 127, f"{job.service}-mgmt not found on PATH or next to tools"
@@ -287,6 +289,7 @@ def _run(job: Job, dry_run: bool) -> Tuple[int, str]:
             argv += ["--config-file", payload_file]
         if dry_run:
             argv.append("--dry-run")
+        if dry_run or capture:
             result = subprocess.run(
                 argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
             )
@@ -303,8 +306,8 @@ def diff_mgmt(config: Dict, config_dir: str) -> List[Tuple[str, List[str]]]:
     """Dry-run output of each service with pending changes; converged ones are left out."""
     jobs, errors = plan(config, config_dir)
     out = [(name, [f"    ! {msg}"]) for name, msg in errors]
-    for job in jobs:
-        code, output = _run(job, dry_run=True)
+    results = map_ordered(lambda job: _run(job, dry_run=True), jobs, install_jobs())
+    for job, (code, output) in zip(jobs, results):
         if code == 0:
             continue
         rows = [f"    {line}" for line in output.splitlines() if line.strip()]
@@ -322,14 +325,21 @@ def install_mgmt(config: Dict, config_dir: str, state: Dict) -> bool:
     ok = not errors
     for name, msg in errors:
         log(f"mgmt: {name}: {msg}", Color.RED)
-    for job in jobs:
+    workers = install_jobs()
+    # Concurrent jobs capture their output so it prints whole, in config order.
+    capture = workers > 1 and len(jobs) > 1
+
+    def run(job: Job) -> int:
         log(f"mgmt: {job.label}", Color.BLUE)
-        code, output = _run(job, dry_run=False)
-        if output:
-            log(output, Color.RED)
+        code, output = _run(job, dry_run=False, capture=capture)
+        if output.strip():
+            log(output.rstrip("\n"), Color.RED if code else "")
         if code != 0:
             log(f"mgmt: {job.label}: {job.service}-mgmt failed (exit {code})", Color.RED)
-            ok = False
+        return code
+
+    for code in map_ordered(run, jobs, workers):
+        ok = ok and code == 0
     if not ok:
         log("mgmt: one or more services failed (see above)", Color.RED)
     return ok

@@ -12,7 +12,7 @@ import shutil
 from typing import Dict, List, Optional, Set
 
 from tools.log import Color, log
-from tools.util import run_command
+from tools.util import install_jobs, map_ordered, run_command
 
 _OLLAMA_PATH_FALLBACKS = ["/opt/homebrew/bin", "/usr/bin"]
 
@@ -149,11 +149,16 @@ def install_ollama_models(config: Dict, state: Dict, update: bool = False) -> bo
     success = True
     newly_pulled: Set[str] = set()
 
-    for model in sorted(set(p["pull"]) | set(p["refresh"])):
+    def pull(model: str) -> bool:
         log(f"Pulling {model} ...", Color.GREEN)
         rc, _, stderr = run_command([ollama, "pull", model], env=env)
         if rc != 0:
             log(f"Failed to pull {model}: {stderr.strip()}", Color.RED)
+        return rc == 0
+
+    to_pull = sorted(set(p["pull"]) | set(p["refresh"]))
+    for model, ok in zip(to_pull, map_ordered(pull, to_pull, install_jobs())):
+        if not ok:
             success = False
             continue
         tracked.add(model)
