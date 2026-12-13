@@ -10,7 +10,7 @@ Config shape::
       loginItems: [Hammerspoon, LosslessSwitcher]  # settings login add / remove
       appearanceInit: true                       # settings appearance --init, once
       scalingInit: true                          # settings scaling --init, every run
-      locationInit: true                         # settings location --init, every run
+      locationInit: true                         # settings location --init, while off
       defaultBrowser: firefox                    # settings defaultbrowser set
       # root only (sudo tools deploy):
       hostName: my-mac                           # settings hostname set --host-name
@@ -35,9 +35,9 @@ an apply confirms them. Names whose revoke failed stay recorded. An unreadable l
 list fails the section.
 
 `appearanceInit` runs `settings appearance --init` once and records it. `scalingInit`
-and `locationInit` run `settings scaling --init` and `settings location --init` on every
-deploy, like an activation script; both commands check first and skip when there is
-nothing to do (location only reports when Location Services is off). Every other
+runs `settings scaling --init` on every deploy, like an activation script; it checks
+first and skips when there is nothing to do. `locationInit` runs `settings location
+--init` (which only reports) while `settings location --status` is not enabled. Every other
 key is read first (`settings ... get --json`) and set only when it differs. Root keys
 run in the sudo phase; as the user they are read and reported in a note. The first set
 of a scalar key records its prior value under `settingsctl.previous` (root's records for
@@ -598,6 +598,11 @@ def plan_user(
     return [(step.row, step.args) for step in steps] + todo, list_errors + errors
 
 
+def _location_on(runner: Runner) -> bool:
+    rc, stdout, _stderr = runner.call("location", "--status")
+    return rc == 0 and stdout.strip() == "Location Services: enabled"
+
+
 def plan_other(
     spec: Dict,
     runner: Optional[Runner],
@@ -613,7 +618,7 @@ def plan_other(
     if spec.get("appearanceInit") and not inited:
         todo.append((f"  ~ settings {_shown(APPEARANCE_INIT)}", APPEARANCE_INIT))
     for key, cmd in EVERY_RUN.items():
-        if spec.get(key):
+        if spec.get(key) and not (key == "locationInit" and runner and _location_on(runner)):
             todo.append((f"  ~ settings {_shown(cmd)}", cmd))
     if "defaultBrowser" in spec and runner:
         want = spec["defaultBrowser"]

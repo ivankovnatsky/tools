@@ -32,6 +32,7 @@ class FakeCli:
         self.old_login = False
         self.unreadable = set()
         self.stuck = set()
+        self.location = False
         self.calls = []
         self.envs = []
 
@@ -55,6 +56,8 @@ class FakeCli:
             rows = [{"name": n, "enabled": on} for n, on in self.panes[verb].items()]
             return 0, json.dumps({"items": rows}), ""
         assert "set" not in args[1:2], args
+        if args == ["location", "--status"]:
+            return 0, f"Location Services: {'enabled' if self.location else 'disabled'}\n", ""
         if verb in ("appearance", "scaling", "location"):
             return (1 if "--init" in self.stuck else 0), "", ""
         ok = True
@@ -85,7 +88,7 @@ class FakeCli:
         return (0 if ok else 1), "", ""
 
     def changes(self):
-        return [c for c in self.calls if c[1:2] != ["list"]]
+        return [c for c in self.calls if c[1:2] not in (["list"], ["--status"])]
 
 
 class SettingsctlCase(unittest.TestCase):
@@ -685,6 +688,11 @@ class EveryRunInitTest(SettingsctlCase):
             self.assertTrue(ok)
             self.assertEqual(commands, expected)
         self.assertEqual(state, {})
+
+    def test_location_on_is_a_no_op(self):
+        self.fake.location = True
+        self.assert_preview_matches({"locationInit": True}, {}, [])
+        self.assertEqual(self._install({"locationInit": True}, state={}), (True, []))
 
     def test_false_does_nothing(self):
         self.assertEqual(self.diff({"scalingInit": False, "locationInit": False}), [])
