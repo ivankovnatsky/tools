@@ -200,7 +200,7 @@ class FilesManagedLinkRemovalTest(unittest.TestCase):
         self.tracked = os.path.join(self.link, "init.lua")
         self.state = {
             "files": {self.tracked: {"hash": h}},
-            "links": {"installed": {self.link: {"source": self.repo}}},
+            "links": {self.link: {"source": self.repo}},
         }
 
     def tearDown(self):

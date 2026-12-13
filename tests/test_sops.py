@@ -707,7 +707,7 @@ class OwnershipTest(SopsTestBase):
         with open(path, "w") as f:
             f.write("v")
         self.state["sops"] = {"installed": {path: {"name": "tok", **fsutil.fingerprint(path)}}}
-        self.state["links"] = {"installed": {link: {"source": repo}}}
+        self.state["links"] = {link: {"source": repo}}
         raw = self.config({})
         conflicts = secrets_flow.ownership_conflicts(sops_raw=raw, state=self.state)
         rows = secrets_flow.diff_sops(raw, self.state, self.decryptor(raw), conflicts)

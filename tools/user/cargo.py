@@ -90,7 +90,7 @@ def plan(packages: Dict, paths: Dict, state: Dict, update: bool = False) -> Dict
             actions.append((pkg, "install"))
         elif context_changed:
             actions.append((pkg, "relocate"))
-        elif version_changed(pkg, pkg_info, state, "cargo"):
+        elif version_changed(pkg, pkg_info, state.get("cargo", {}).get("packages", {})):
             actions.append((pkg, "update"))
         elif update and pkg_unpinned(pkg_info):
             actions.append((pkg, "upgrade"))

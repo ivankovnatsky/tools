@@ -78,7 +78,7 @@ class StateSchemaTest(unittest.TestCase):
 
     def test_removed_dotfile_flags_are_forgotten(self):
         state = {
-            "version": STATE_VERSION,
+            "version": 2,
             "npm": {"npmrc_created": True, "packages": {"x": {}}},
             "bun": {"bunfig_created": True},
         }
@@ -87,6 +87,151 @@ class StateSchemaTest(unittest.TestCase):
 
         self.assertEqual(state["npm"], {"packages": {"x": {}}})
         self.assertEqual(state["bun"], {})
+
+
+V2_WRAPPED = {
+    "version": 2,
+    "links": {"installed": {"/h/.l": {"source": "/s"}}},
+    "fetch": {"installed": {"/h/f": {"url": "u"}}},
+    "gitRepos": {"installed": ["/h/repo"]},
+    "launchd": {"services": {"org.x.a": {"domain": "user"}}},
+    "pi": {"packages": {"p": {"version": "latest"}}},
+    "plist": {"managed": {"/h/a.plist": {"k": {}}}},
+    "ini": {"managed": {"/h/kwinrc": {"[G]": {"k": {}}}}},
+    "templates": {"installed": {"/h/t": {}}, "awaitingRoot": ["t"]},
+    "npm": {"packages": {"n": {}}, "prefix": "/p"},
+    "root": {
+        "launchd": {"services": {"org.x.d": {"domain": "system"}}},
+        "templates": {"installed": {"/etc/t": {}}},
+        "files": {"/etc/f": {}},
+    },
+}
+
+V3_FLAT = {
+    "version": STATE_VERSION,
+    "links": {"/h/.l": {"source": "/s"}},
+    "fetch": {"/h/f": {"url": "u"}},
+    "gitRepos": ["/h/repo"],
+    "launchd": {"org.x.a": {"domain": "user"}},
+    "pi": {"p": {"version": "latest"}},
+    "plist": {"/h/a.plist": {"k": {}}},
+    "ini": {"/h/kwinrc": {"[G]": {"k": {}}}},
+    "templates": {"installed": {"/h/t": {}}, "awaitingRoot": ["t"]},
+    "npm": {"packages": {"n": {}}, "prefix": "/p"},
+    "system": {
+        "launchd": {"org.x.d": {"domain": "system"}},
+        "templates": {"installed": {"/etc/t": {}}},
+        "files": {"/etc/f": {}},
+    },
+}
+
+
+class FlattenMigrationTest(unittest.TestCase):
+    def test_wrapped_sections_are_flattened(self):
+        state = json.loads(json.dumps(V2_WRAPPED))
+
+        migrate_state_schema(state)
+
+        self.assertEqual(state, V3_FLAT)
+
+    def test_flattening_is_idempotent(self):
+        state = migrate_state_schema(json.loads(json.dumps(V2_WRAPPED)))
+        again = migrate_state_schema(json.loads(json.dumps(state)))
+        # Even a flat state still labelled v2 is left as it is.
+        relabelled = migrate_state_schema({**json.loads(json.dumps(state)), "version": 2})
+
+        self.assertEqual(again, V3_FLAT)
+        self.assertEqual(relabelled, V3_FLAT)
+
+    def test_round_trip_through_the_state_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "state.json")
+            save_json(path, V2_WRAPPED)
+            state = migrate_state_schema(load_json(path))
+            save_json(path, state)
+
+            self.assertEqual(migrate_state_schema(load_json(path)), V3_FLAT)
+
+    def test_empty_and_null_wrappers_become_empty_sections(self):
+        state = {
+            "version": 2,
+            "links": {"installed": None},
+            "gitRepos": {"installed": None},
+            "launchd": {},
+        }
+
+        migrate_state_schema(state)
+
+        self.assertEqual(state["links"], {})
+        self.assertEqual(state["gitRepos"], [])
+        self.assertEqual(state["launchd"], {})
+
+    def test_v1_state_is_released_then_flattened(self):
+        state = {"ollamaModels": {"installed": ["m"]}, "links": {"installed": {"/l": {}}}}
+
+        migrate_state_schema(state)
+
+        self.assertEqual(state["ollamaModels"]["installed"], [])
+        self.assertEqual(state["links"], {"/l": {}})
+        self.assertEqual(state["version"], STATE_VERSION)
+
+    def test_root_section_is_renamed_to_system(self):
+        state = {"version": 2, "root": {"files": {"/etc/f": {}}}}
+
+        migrate_state_schema(state)
+
+        self.assertNotIn("root", state)
+        self.assertEqual(state["system"], {"files": {"/etc/f": {}}})
+
+    def test_sections_inside_root_are_flattened_under_system(self):
+        state = {"version": 2, "root": {"launchd": {"services": {"d": {}}}}}
+
+        migrate_state_schema(state)
+
+        self.assertEqual(state, {"version": STATE_VERSION, "system": {"launchd": {"d": {}}}})
+
+    def test_system_section_from_v2_is_flattened(self):
+        state = {"version": 2, "system": {"links": {"installed": {"/l": {}}}}}
+
+        migrate_state_schema(state)
+
+        self.assertEqual(state, {"version": STATE_VERSION, "system": {"links": {"/l": {}}}})
+
+    def test_root_and_system_both_present_is_refused_unchanged(self):
+        state = {
+            "version": 2,
+            "links": {"installed": {"/l": {}}},
+            "root": {"files": {"/a": {}}},
+            "system": {"files": {"/b": {}}},
+        }
+        before = json.loads(json.dumps(state))
+
+        with self.assertRaises(StateFileError) as caught:
+            migrate_state_schema(state)
+
+        self.assertIn("'root'", str(caught.exception))
+        self.assertIn("'system'", str(caught.exception))
+        self.assertEqual(state, before)
+
+    def test_root_key_in_v3_state_is_left_alone(self):
+        state = {"version": STATE_VERSION, "system": {"files": {}}, "root": {"x": 1}}
+        before = json.loads(json.dumps(state))
+
+        self.assertEqual(migrate_state_schema(state), before)
+
+    def test_unknown_key_beside_wrapper_is_refused_unchanged(self):
+        state = {
+            "version": 2,
+            "links": {"installed": {"/l": {}}},
+            "root": {"launchd": {"services": {}, "extra": 1}},
+        }
+        before = json.loads(json.dumps(state))
+
+        with self.assertRaises(StateFileError) as caught:
+            migrate_state_schema(state)
+
+        self.assertIn("launchd", str(caught.exception))
+        self.assertEqual(state, before)
 
 
 class StateWriteTest(unittest.TestCase):

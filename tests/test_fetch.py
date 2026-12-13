@@ -77,7 +77,7 @@ class FetchTest(unittest.TestCase):
         self.assertTrue(self.deploy(raw))
         self.assertEqual(self.read(), b"v1")
         self.assertEqual(stat.S_IMODE(os.stat(self.target).st_mode), 0o644)
-        record = self.state["fetch"]["installed"][self.target]
+        record = self.state["fetch"][self.target]
         self.assertEqual((record["hash"], record["url"]), (sha(b"v1"), URL))
         self.assertEqual(self.diff(raw), [])
         self.assertEqual(
@@ -102,7 +102,7 @@ class FetchTest(unittest.TestCase):
         self.opener.body = b"v2"
         self.assertTrue(self.deploy(raw, update=True))
         self.assertEqual(self.read(), b"v2")
-        self.assertEqual(self.state["fetch"]["installed"][self.target]["hash"], sha(b"v2"))
+        self.assertEqual(self.state["fetch"][self.target]["hash"], sha(b"v2"))
 
     def test_url_change_redownloads(self):
         self.deploy({self.target: URL})
@@ -119,7 +119,7 @@ class FetchTest(unittest.TestCase):
         self.assertFalse(self.deploy(raw))
         self.assertFalse(os.path.exists(self.target))
         self.assertEqual(os.listdir(os.path.dirname(self.target)), [])
-        self.assertNotIn(self.target, self.state["fetch"]["installed"])
+        self.assertNotIn(self.target, self.state["fetch"])
 
     def test_sha_change_redownloads(self):
         self.deploy({self.target: {"url": URL, "sha256": sha(b"v1")}})
@@ -154,7 +154,7 @@ class FetchTest(unittest.TestCase):
         )
         self.assertTrue(self.deploy({}))
         self.assertEqual(self.read(), b"edited")
-        self.assertIn(self.target, self.state["fetch"]["installed"])
+        self.assertIn(self.target, self.state["fetch"])
 
     def test_renamed_over_file_is_replaced_not_untracked(self):
         raw = {self.target: URL}
@@ -233,7 +233,7 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(self.diff(raw), [f"  ~ adopt {self.target} (matches sha256)"])
         self.assertTrue(self.deploy(raw))
         self.assertEqual(self.opener.calls, [])
-        self.assertIn(self.target, self.state["fetch"]["installed"])
+        self.assertIn(self.target, self.state["fetch"])
         self.assertEqual(self.diff(raw), [])
 
     def test_truncated_download_refused(self):
@@ -244,7 +244,7 @@ class FetchTest(unittest.TestCase):
         self.assertFalse(self.deploy({self.target: URL}))
         self.assertFalse(os.path.exists(self.target))
         self.assertEqual(os.listdir(os.path.dirname(self.target)), [])
-        self.assertNotIn(self.target, self.state["fetch"]["installed"])
+        self.assertNotIn(self.target, self.state["fetch"])
 
     def test_complete_download_with_length_accepted(self):
         class Full(io.BytesIO):
@@ -259,7 +259,7 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(self.diff({}), [f"  - remove {self.target}"])
         self.assertTrue(self.deploy({}))
         self.assertFalse(os.path.exists(self.target))
-        self.assertEqual(self.state["fetch"]["installed"], {})
+        self.assertEqual(self.state["fetch"], {})
 
     def test_config_error_holds_removals(self):
         self.deploy({self.target: URL})
@@ -345,7 +345,7 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(self.diff(raw), [f"  ~ fetch {self.target} <- {URL} (new url)"])
         self.assertTrue(self.deploy(raw))
         self.assertEqual(self.read(), b"v1")
-        self.assertEqual(self.state["fetch"]["installed"][self.target]["url"], URL)
+        self.assertEqual(self.state["fetch"][self.target]["url"], URL)
 
     def test_move_secret_template_to_fetch_stores_no_hash_and_replaces(self):
         from tools import fsutil
@@ -354,9 +354,9 @@ class FetchTest(unittest.TestCase):
         rec = {"name": "app", "secret": True, **fsutil.fingerprint(self.target)}
         self.state["templates"] = {"installed": {self.target: rec}}
         secrets_flow.move_between_sections(self.state, fetch_raw={self.target: URL})
-        self.assertNotIn("hash", self.state["fetch"]["installed"][self.target])
+        self.assertNotIn("hash", self.state["fetch"][self.target])
         raw = {self.target: URL}
-        (change,) = fetch.plan(raw, self.state["fetch"]["installed"]).changes
+        (change,) = fetch.plan(raw, self.state["fetch"]).changes
         self.assertEqual(change.action, "replace")
         self.assertTrue(self.deploy(raw))
         self.assertEqual(self.read(), b"v1")
@@ -377,7 +377,7 @@ class FetchTest(unittest.TestCase):
         self.opener = opener
         self.assertFalse(self.deploy({target: URL}))
         self.assertEqual(self.read(), b"user")
-        self.assertNotIn(target, self.state["fetch"]["installed"])
+        self.assertNotIn(target, self.state["fetch"])
 
     def test_edit_during_update_is_kept(self):
         raw = {self.target: URL}
@@ -404,7 +404,7 @@ class FetchTest(unittest.TestCase):
         self.opener = opener
         with self.assertRaises(KeyboardInterrupt):
             self.deploy({self.target: URL, other: "https://example.com/b"})
-        self.assertIn(self.target, self.state["fetch"]["installed"])
+        self.assertIn(self.target, self.state["fetch"])
 
     def test_pinned_url_change_keeps_file_and_records_url(self):
         pin = sha(b"v1")
@@ -414,7 +414,7 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(self.diff(raw), [])
         self.assertTrue(self.deploy(raw))
         self.assertEqual(len(self.opener.calls), 1)
-        self.assertEqual(self.state["fetch"]["installed"][self.target]["url"], other)
+        self.assertEqual(self.state["fetch"][self.target]["url"], other)
         # Dropping the pin later is not a url change.
         self.assertEqual(self.diff({self.target: other}), [])
 
@@ -432,7 +432,7 @@ class FetchTest(unittest.TestCase):
         self.deploy({self.target: {"url": URL, "sha256": pin}})
         other = "https://example.com/mirror.spl"
         self.assertTrue(self.deploy({self.target: {"url": other, "sha256": pin, "mode": "0755"}}))
-        self.assertEqual(self.state["fetch"]["installed"][self.target]["url"], other)
+        self.assertEqual(self.state["fetch"][self.target]["url"], other)
 
     def test_tracked_file_already_holding_new_pin_is_adopted(self):
         self.deploy({self.target: {"url": URL, "sha256": sha(b"v1")}})
@@ -441,7 +441,7 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(self.diff(raw), [f"  ~ adopt {self.target} (matches sha256)"])
         self.assertTrue(self.deploy(raw))
         self.assertEqual(len(self.opener.calls), 1)
-        self.assertEqual(self.state["fetch"]["installed"][self.target]["hash"], sha(b"v2"))
+        self.assertEqual(self.state["fetch"][self.target]["hash"], sha(b"v2"))
         self.assertEqual(self.diff(raw), [])
 
     def test_edit_during_other_download_blocks_removal(self):
@@ -459,7 +459,7 @@ class FetchTest(unittest.TestCase):
         self.deploy({kept: URL})
         with open(dropped, "rb") as f:
             self.assertEqual(f.read(), b"edited")
-        self.assertIn(dropped, self.state["fetch"]["installed"])
+        self.assertIn(dropped, self.state["fetch"])
 
     def test_mode_out_of_range_is_config_error(self):
         for bad in ("77777", "-1"):
@@ -560,7 +560,7 @@ class FetchInstallTest(unittest.TestCase):
         self.assertTrue(self.deploy(raw))
         self.assertEqual(self.read(self.bin), b"t1")
         self.assertEqual(stat.S_IMODE(os.stat(self.bin).st_mode), 0o700)
-        record = self.state["fetch"]["installed"][self.bin]
+        record = self.state["fetch"][self.bin]
         self.assertEqual(
             {k: v for k, v in record.items() if k not in ("dev", "ino", "mtime_ns", "birthtime")},
             {"url": URL, "sha256": sha(self.opener.body), "install": BIN_SCRIPT, "type": "file"},
@@ -589,7 +589,7 @@ class FetchInstallTest(unittest.TestCase):
         exe = os.path.join(self.app, "Contents", "MacOS", "App")
         self.assertEqual(self.read(exe), b"bin")
         self.assertEqual(stat.S_IMODE(os.stat(exe).st_mode), 0o755)
-        record = self.state["fetch"]["installed"][self.app]
+        record = self.state["fetch"][self.app]
         self.assertEqual(
             {k: v for k, v in record.items() if k not in ("dev", "ino", "mtime_ns", "birthtime")},
             {"url": URL, "sha256": raw[self.app]["sha256"], "install": APP_SCRIPT, "type": "dir"},
@@ -753,11 +753,11 @@ class FetchInstallTest(unittest.TestCase):
 
     def test_reused_inode_is_not_the_installed_directory(self):
         self.deploy(self.app_raw())
-        record = self.state["fetch"]["installed"][self.app]
+        record = self.state["fetch"][self.app]
         fake = {**record, "ino": record["ino"], "mtime_ns": record["mtime_ns"] + 1}
         if "birthtime" in record:
             fake["birthtime"] = record["birthtime"] + 1
-        self.state["fetch"]["installed"][self.app] = fake
+        self.state["fetch"][self.app] = fake
         self.assertEqual(
             self.diff({}), [f"  ~ keep {self.app} (no longer the dir tools installed; not removed)"]
         )
@@ -766,7 +766,7 @@ class FetchInstallTest(unittest.TestCase):
 
     def test_directory_without_birthtime_matches_on_mtime(self):
         self.deploy(self.app_raw())
-        record = dict(self.state["fetch"]["installed"][self.app])
+        record = dict(self.state["fetch"][self.app])
         record.pop("birthtime", None)
         self.assertTrue(fetch._same_result(self.app, record))
         self.assertFalse(fetch._same_result(self.app, {**record, "mtime_ns": 0}))
@@ -832,7 +832,7 @@ class FetchInstallTest(unittest.TestCase):
         self.assertEqual(self.diff({}), [f"  - remove {self.app}"])
         self.assertTrue(self.deploy({}))
         self.assertFalse(os.path.exists(self.app))
-        self.assertEqual(self.state["fetch"]["installed"], {})
+        self.assertEqual(self.state["fetch"], {})
 
     def test_read_only_directory_removed(self):
         self.deploy(self.app_raw(script=APP_SCRIPT + 'chmod 0500 "$out/Contents"\n'))
@@ -853,7 +853,7 @@ class FetchInstallTest(unittest.TestCase):
             f.write(b"x")
         self.assertTrue(self.deploy({}))
         self.assertFalse(os.path.lexists(self.app))
-        self.assertEqual(self.state["fetch"]["installed"], {})
+        self.assertEqual(self.state["fetch"], {})
 
     @contextlib.contextmanager
     def linux_stat(self, out):
@@ -881,39 +881,39 @@ class FetchInstallTest(unittest.TestCase):
     def test_linux_edited_directory_removed_when_dropped(self):
         with self.linux_stat("1756057663") as calls:
             self.deploy(self.app_raw())
-            self.assertEqual(self.state["fetch"]["installed"][self.app]["birthtime"], 1756057663.0)
+            self.assertEqual(self.state["fetch"][self.app]["birthtime"], 1756057663.0)
             self.assertIn(["/fake/stat", "-c", "%W", "--", self.app], calls)
             self.edit_app()
             self.assertEqual(self.diff({}), [f"  - remove {self.app}"])
             self.assertTrue(self.deploy({}), self.output)
         self.assertFalse(os.path.lexists(self.app))
-        self.assertEqual(self.state["fetch"]["installed"], {})
+        self.assertEqual(self.state["fetch"], {})
 
     def test_linux_mtime_only_record_unchanged(self):
         keep = [f"  ~ keep {self.app} (no longer the dir tools installed; not removed)"]
         with self.linux_stat("1756057663"):
             self.deploy(self.app_raw())
-            record = self.state["fetch"]["installed"][self.app]
+            record = self.state["fetch"][self.app]
             record.pop("birthtime")
             self.assertEqual(self.diff({}), [f"  - remove {self.app}"])
             self.edit_app()
             self.assertEqual(self.diff({}), keep)
             self.assertTrue(self.deploy({}))
         self.assertTrue(os.path.isdir(self.app))
-        self.assertNotIn("birthtime", self.state["fetch"]["installed"][self.app])
+        self.assertNotIn("birthtime", self.state["fetch"][self.app])
 
     def test_linux_unknown_birthtime_falls_back_to_mtime(self):
         keep = [f"  ~ keep {self.app} (no longer the dir tools installed; not removed)"]
         for out in ("0", "-"):
             with self.subTest(out=out), self.linux_stat(out):
                 self.deploy(self.app_raw())
-                self.assertNotIn("birthtime", self.state["fetch"]["installed"][self.app])
+                self.assertNotIn("birthtime", self.state["fetch"][self.app])
                 self.edit_app()
                 self.assertEqual(self.diff({}), keep)
                 self.assertTrue(self.deploy({}))
                 self.assertTrue(os.path.isdir(self.app))
                 fsutil.force_rmtree(self.app)
-                self.state["fetch"]["installed"].clear()
+                self.state["fetch"].clear()
 
     def test_diff_never_runs_script_or_downloads(self):
         marker = os.path.join(self.tmp, "ran")

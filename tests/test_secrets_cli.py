@@ -220,7 +220,7 @@ class GitReposDestinationTest(GitReposFixture):
         self.assertTrue(ok, out)
         self.assertEqual([c[1] for c in self.git], ["clone"])
         self.assertNotIn("Not a git repo", out)
-        self.assertEqual(state["gitRepos"]["installed"], [self.repo])
+        self.assertEqual(state["gitRepos"], [self.repo])
         with open(self.secret) as f:
             self.assertEqual(f.read(), "tok-value")
         self.assertTrue(os.path.exists(self.rendered))

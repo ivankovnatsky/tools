@@ -256,7 +256,7 @@ class KdeTest(Base):
         self.assertTrue(self.deploy(self.raw, state))
         self.assertEqual(self.value(), "FocusFollowsMouse")
         self.assertEqual(
-            state["ini"]["managed"][self.kwinrc]["[Windows]"]["FocusPolicy"],
+            state["ini"][self.kwinrc]["[Windows]"]["FocusPolicy"],
             {"prior": "ClickToFocus", "written": "FocusFollowsMouse",
              "confirmed": "FocusFollowsMouse", "backend": "kconfig"},
         )  # fmt: skip
@@ -368,7 +368,7 @@ class KdeTest(Base):
                     self.assertEqual(state, {})
                     continue
                 # Exit 0 but nothing landed: kept, prior unset, so removal forgets it.
-                slot = state["ini"]["managed"][path]["[Containments][1][General]"]["k"]
+                slot = state["ini"][path]["[Containments][1][General]"]["k"]
                 self.assertIsNone(slot["prior"])
                 self.assertTrue(self.deploy(None, state))
                 self.assertEqual(state, {})
@@ -388,7 +388,7 @@ class KdeTest(Base):
         raw = {"kdeglobals": {"General": {"ColorScheme": "BreezeDark"}}}
         state = {}
         self.assertTrue(self.deploy(raw, state))
-        self.assertIsNone(state["ini"]["managed"][path]["[General]"]["ColorScheme"]["prior"])
+        self.assertIsNone(state["ini"][path]["[General]"]["ColorScheme"]["prior"])
         self.assertTrue(self.deploy(None, state))
         self.assertIs(self.kde.get(path, ("General",), "ColorScheme"), MISSING)
         self.assertEqual(state, {})
@@ -426,7 +426,7 @@ class KdeTest(Base):
         self.assertTrue(self.deploy(self.raw, state))
         self.assertEqual(self.kde.get(target, ("Windows",), "FocusPolicy"), "FocusFollowsMouse")
         self.assertTrue(os.path.islink(self.kwinrc))
-        self.assertEqual(list(state["ini"]["managed"]), [target])
+        self.assertEqual(list(state["ini"]), [target])
         self.assertTrue(self.deploy(None, state))
         self.assertEqual(self.kde.get(target, ("Windows",), "FocusPolicy"), "ClickToFocus")
         self.assertEqual(state, {})
@@ -458,7 +458,7 @@ class KdeTest(Base):
         state = {}
         self.assertFalse(self.deploy(self.raw, state))
         self.assertEqual(self.value(), "FocusFollowsMouse")
-        slot = state["ini"]["managed"][self.kwinrc]["[Windows]"]["FocusPolicy"]
+        slot = state["ini"][self.kwinrc]["[Windows]"]["FocusPolicy"]
         self.assertEqual(slot["prior"], "ClickToFocus")
         self.assertEqual(slot["written"], "FocusFollowsMouse")
         self.cli.run = real
@@ -495,7 +495,7 @@ class KdeTest(Base):
         self.kde.set(self.kwinrc, ("Windows",), "FocusPolicy", "ClickToFocus")
         state = {}
         self.assertFalse(self.deploy(self.raw, state))
-        slot = state["ini"]["managed"][self.kwinrc]["[Windows]"]["FocusPolicy"]
+        slot = state["ini"][self.kwinrc]["[Windows]"]["FocusPolicy"]
         self.assertEqual(slot["prior"], "ClickToFocus")
         self.cli.run = real
         self.assertTrue(self.deploy(None, state))
@@ -528,7 +528,7 @@ class KdeTest(Base):
         raw = {"kwinrc": {"_backend": "kconfig", "Windows": {"FocusPolicy": "X"}}}
         state = {}
         self.assertTrue(self.deploy(raw, state))
-        slot = state["ini"]["managed"][self.kwinrc]["[Windows]"]["FocusPolicy"]
+        slot = state["ini"][self.kwinrc]["[Windows]"]["FocusPolicy"]
         self.assertEqual(slot["backend"], "kconfig")
         self.assertEqual(self.value(), "X")
         self.assertTrue(self.deploy(None, state))
@@ -541,7 +541,7 @@ class KdeTest(Base):
             [f"  ? {self.kwinrc}: backend kconfig not available: {kbackend.MISSING_TOOLS}"],
         )
         self.assertFalse(ini.install_ini(raw, {}, backends={}))
-        state = {"ini": {"managed": {self.kwinrc: {"[G]": {"k": {"backend": "kconfig"}}}}}}
+        state = {"ini": {self.kwinrc: {"[G]": {"k": {"backend": "kconfig"}}}}}
         self.assertFalse(ini.install_ini(None, state, backends={}))
         self.assertTrue(ini.has_work(None, state))
 
@@ -577,7 +577,7 @@ class WiringTest(unittest.TestCase):
         self.assertEqual(inst.call_args.args[0], raw)
 
     def test_deploy_runs_on_state_alone(self):
-        state = {"ini": {"managed": {"/x/kwinrc": {"[G]": {"k": {"prior": None}}}}}}
+        state = {"ini": {"/x/kwinrc": {"[G]": {"k": {"prior": None}}}}}
         inst = self._deploy({}, state)
         inst.assert_called_once()
         self.assertIsNone(inst.call_args.args[0])

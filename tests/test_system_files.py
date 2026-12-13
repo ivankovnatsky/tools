@@ -896,7 +896,7 @@ class UnmountedVolumeTest(SystemFilesBase):
         self.assertEqual(p.keep[0][0], self.target)
 
     def test_declared_fetch_and_template_write_nothing(self):
-        state = {"fetch": {"installed": {self.target: {"hash": "h"}}}}
+        state = {"fetch": {self.target: {"hash": "h"}}}
         raw = {self.target: "https://example.com/f"}
         rows = fetch.diff_fetch(raw, state)
         self.assertEqual(len(rows), 1)
@@ -905,7 +905,7 @@ class UnmountedVolumeTest(SystemFilesBase):
         ok, out = _quiet(fetch.install_fetch, raw, state, None, False, opener)
         self.assertTrue(ok, out)
         self.assertIn("volume not mounted", out)
-        self.assertEqual(state["fetch"]["installed"], {self.target: {"hash": "h"}})
+        self.assertEqual(state["fetch"], {self.target: {"hash": "h"}})
 
         t = templates.Template("t", self.target, "json", {"a": 1})
         installed = {self.target: {"name": "t"}}

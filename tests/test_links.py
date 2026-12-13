@@ -32,7 +32,7 @@ class LinksTestBase(unittest.TestCase):
         return links.diff_links(entries, self.state)
 
     def installed(self):
-        return self.state["links"]["installed"]
+        return self.state["links"]
 
 
 class LinkTest(LinksTestBase):
@@ -193,7 +193,7 @@ class OwnershipTest(LinksTestBase):
     def test_malformed_state_entry_is_not_trusted(self):
         os.makedirs(os.path.dirname(self.target))
         os.symlink(self.src2, self.target)
-        self.state = {"links": {"installed": {self.target: self.src2}}}
+        self.state = {"links": {self.target: self.src2}}
 
         self.assertIn("not managed by tools", self.diff([self.entry()])[0])
         self.assertTrue(self.deploy([]))
@@ -246,7 +246,7 @@ class GatingTest(unittest.TestCase):
         self._deploy({}, {}).assert_not_called()
 
     def test_runs_when_only_state_remains(self):
-        state = {"links": {"installed": {"/x/jira": {"source": "/y/jira"}}}}
+        state = {"links": {"/x/jira": {"source": "/y/jira"}}}
         self._deploy({}, state).assert_called_once()
 
 

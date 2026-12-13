@@ -41,12 +41,13 @@ def build_pi_env(paths: Dict) -> Dict[str, str]:
 
 def plan(packages: Dict, state: Dict) -> Dict:
     """What deploy does with pi packages; the preview renders the same plan."""
-    state_packages = set(state.get("pi", {}).get("packages", {}).keys())
+    tracked = state.get("pi") or {}
+    state_packages = set(tracked)
     actions = []
     for pkg, pkg_info in packages.items():
         if pkg not in state_packages:
             actions.append((pkg, "install"))
-        elif version_changed(pkg, pkg_info, state, "pi"):
+        elif version_changed(pkg, pkg_info, tracked):
             actions.append((pkg, "update"))
     return {"remove": sorted(state_packages - set(packages)), "actions": actions}
 
@@ -60,7 +61,7 @@ def install_pi_packages(packages: Dict, paths: Dict, state: Dict) -> bool:
     if not ok:
         return False
     desired = set(packages.keys())
-    state_pkgs = state.get("pi", {}).get("packages", {})
+    state_pkgs = state.get("pi") or {}
     state_packages = set(state_pkgs.keys())
 
     if not desired and not state_packages:
@@ -118,6 +119,6 @@ def install_pi_packages(packages: Dict, paths: Dict, state: Dict) -> bool:
             tracked[pkg] = pkg_state_entry(pkg_info)
 
     if tracked != state_pkgs:
-        state.setdefault("pi", {})["packages"] = tracked
+        state["pi"] = tracked
 
     return success

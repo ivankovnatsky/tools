@@ -539,11 +539,11 @@ def _owe_restarts(state: Dict, e: Entry) -> None:
 def install_fetch(
     raw, state: Dict, conflicts=None, update: bool = False, opener: Optional[Callable] = None
 ) -> bool:
-    installed: Dict[str, Dict] = dict(state.get("fetch", {}).get("installed", {}) or {})
+    installed: Dict[str, Dict] = dict(state.get("fetch") or {})
     p = plan(raw, installed, conflicts, update)
     fsutil.respell(installed, [ch.entry.target for ch in p.changes])
     # Shared with state up front so records survive an interrupted run.
-    state.setdefault("fetch", {})["installed"] = installed
+    state["fetch"] = installed
     opener = opener or _open
     success = not p.errors
     changed = False
@@ -635,7 +635,7 @@ def install_fetch(
 
 
 def diff_fetch(raw, state: Dict, conflicts=None, update: bool = False) -> List[str]:
-    p = plan(raw, state.get("fetch", {}).get("installed", {}) or {}, conflicts, update)
+    p = plan(raw, state.get("fetch") or {}, conflicts, update)
     rows = [f"  ! {err}" for err in p.errors]
     for ch in p.changes:
         e = ch.entry
@@ -667,4 +667,4 @@ def targets(raw) -> List[str]:
 def has_work(raw, state: Dict) -> bool:
     if raw is not None and not isinstance(raw, Mapping):
         return True
-    return bool(raw or state.get("fetch", {}).get("installed"))
+    return bool(raw or state.get("fetch"))

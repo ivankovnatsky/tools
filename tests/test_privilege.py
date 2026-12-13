@@ -252,7 +252,7 @@ class RootPhaseWriteTest(unittest.TestCase):
         inst.assert_called_once()
         with open(self.path) as f:
             saved = json.load(f)
-        self.assertEqual(saved["root"]["defaults"]["managed"], {"system": {"/x": {"k": {}}}})
+        self.assertEqual(saved["system"]["defaults"]["managed"], {"system": {"/x": {"k": {}}}})
         self.assertEqual(saved["brew"], {"brews": ["a"]})
 
     def test_child_write_failures_fail_the_run_and_keep_state(self):
@@ -358,7 +358,7 @@ class SudoDeployStateWriteTest(gating.RootInvocation, unittest.TestCase):
         self.assertEqual(self.ran, [501, 0])
         state = self.read()
         self.assertEqual(state["defaults"]["managed"], {"x": 501})
-        self.assertEqual(state["root"]["defaults"]["managed"], {"x": 0})
+        self.assertEqual(state["system"]["defaults"]["managed"], {"x": 0})
 
     def test_root_state_write_failure_is_non_zero_and_keeps_user_records(self):
         # Fail every write once root's section has run: only root's save is left.
@@ -371,7 +371,7 @@ class SudoDeployStateWriteTest(gating.RootInvocation, unittest.TestCase):
         self.assertEqual(self.ran, [501, 0])
         state = self.read()
         self.assertEqual(state["defaults"]["managed"], {"x": 501})
-        self.assertNotIn("root", state)
+        self.assertNotIn("system", state)
         self.assertEqual([n for n in os.listdir(self.dir) if n.endswith(".tmp")], [])
 
     def test_user_state_write_failure_skips_root_and_keeps_state(self):
@@ -393,7 +393,7 @@ class SudoDeployStateWriteTest(gating.RootInvocation, unittest.TestCase):
         self.assertEqual(self.ran, [501, 0])
         state = self.read()
         self.assertEqual(state["defaults"]["managed"], {"x": 501})
-        self.assertNotIn("root", state)
+        self.assertNotIn("system", state)
 
 
 class UserModeTest(unittest.TestCase):

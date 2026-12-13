@@ -754,7 +754,7 @@ class WiringTest(unittest.TestCase):
     def test_root_deploy_runs_with_records_only(self):
         state = created_state(guest=GUEST_REC)
         with (
-            mock.patch.object(cli, "load_json", return_value={"root": state}),
+            mock.patch.object(cli, "load_json", return_value={"system": state}),
             mock.patch.object(cli, "migrate_state_schema", side_effect=lambda s: s),
             mock.patch.object(cli, "migrate_state_file"),
             mock.patch.object(cli, "save_state"),
@@ -767,7 +767,7 @@ class WiringTest(unittest.TestCase):
     def test_user_deploy_and_diff_see_root_records(self):
         state = created_state(guest=GUEST_REC)
         with (
-            mock.patch.object(cli, "load_json", return_value={"root": state}),
+            mock.patch.object(cli, "load_json", return_value={"system": state}),
             mock.patch.object(cli, "migrate_state_schema", side_effect=lambda s: s),
             mock.patch.object(cli, "migrate_state_file"),
             mock.patch.object(cli, "save_state"),
@@ -778,7 +778,7 @@ class WiringTest(unittest.TestCase):
         inst.assert_called_once_with(None, state)
         with tempfile.TemporaryDirectory() as d:
             state_file = os.path.join(d, "state.json")
-            save_json(state_file, {"version": STATE_VERSION, "root": state})
+            save_json(state_file, {"version": STATE_VERSION, "system": state})
             with (
                 mock.patch.object(diff, "diff_users", return_value=[]) as diff_users,
                 mock.patch.object(diff, "_print_sections", return_value=True),

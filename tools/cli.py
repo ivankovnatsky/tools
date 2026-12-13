@@ -981,9 +981,7 @@ def _run_sections(
     rendered = secrets(conflicts, secrets_flow.EARLY if inside else None)
     success &= rendered
 
-    if "gitRepos" in active and (
-        config.get("gitRepos") or state.get("gitRepos", {}).get("installed")
-    ):
+    if "gitRepos" in active and (config.get("gitRepos") or state.get("gitRepos")):
         success &= install_git_repos(config.get("gitRepos") or {}, state, update)
         # A fresh checkout can bring in symlinks that make paths collide.
         conflicts = registry()
@@ -1076,7 +1074,7 @@ def _run_sections(
 
     if "pi" in active and "pi" not in bad:
         pi_packages = config.get("pi", {}).get("packages", {})
-        if pi_packages or state.get("pi", {}).get("packages"):
+        if pi_packages or state.get("pi"):
             success &= install_pi_packages(pi_packages, paths, state)
 
     mcp_errors = config_errors(config.get("mcp", {})) if "mcp" in active else []

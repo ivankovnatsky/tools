@@ -207,7 +207,7 @@ class SharedPlanTest(unittest.TestCase):
         self.assertIn("  - remove old", rows)
 
     def test_pi(self):
-        state = {"pi": {"packages": self.tracked()}}
+        state = {"pi": self.tracked()}
         packages = {k: v for k, v in self.packages("pi").items() if k != "bad"}
         rows = diff_mod._diff_pi(packages, {}, copy.deepcopy(state))
         rec = self.patch(pi, "run_command", Recorder())
@@ -272,7 +272,7 @@ class SharedPlanTest(unittest.TestCase):
         for path in (pulled, gone):
             os.makedirs(os.path.join(path, ".git"))
         repos = {new: "u-new", pulled: "u-pulled"}
-        state = {"gitRepos": {"installed": [pulled, gone]}}
+        state = {"gitRepos": [pulled, gone]}
         self.patch(git_repos, "_has_local_work", return_value=False)
         self.patch(git_repos, "origin_url", return_value=None)
         self.patch(system_paths, "system_bin", return_value="git")

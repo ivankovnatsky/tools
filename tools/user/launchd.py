@@ -1527,7 +1527,7 @@ def _state_entries(state: Dict) -> Tuple[Dict[str, Dict], List[str]]:
     """(valid entries by label, labels of malformed entries). Malformed ones are never acted on."""
     if state_error(state):
         return {}, []
-    raw = (state.get("launchd") or {}).get("services") or {}
+    raw = state.get("launchd") or {}
     valid, malformed = {}, []
     for label, entry in raw.items():
         if isinstance(entry, dict) and _tracked_domain(label, entry)[1] is None:
@@ -1544,9 +1544,6 @@ def state_error(state: Dict) -> Optional[str]:
         return None
     if not isinstance(section, dict):
         return "state `launchd` is not a mapping; fix or delete it in the state file"
-    services = section.get("services")
-    if services is not None and not isinstance(services, dict):
-        return "state `launchd.services` is not a mapping; fix or delete it in the state file"
     return None
 
 
@@ -1838,7 +1835,7 @@ def _plan_removal(p: Plan, label: str, entry: Dict, settings: Settings, env: Env
         p.remove.append((label, entry))
 
 
-_FIX_STATE = "fix or delete this entry under launchd.services in the state file"
+_FIX_STATE = "fix or delete this entry under launchd in the state file"
 _FIX_UNREADABLE = "check its owner and permissions"
 
 
@@ -2060,13 +2057,12 @@ def apply(settings: Settings, p: Plan, state: Dict, env: Env) -> bool:
     if bad_state:
         log(f"launchd: {bad_state}; nothing done", Color.RED)
         return False
-    section = state.setdefault("launchd", {})
-    services = dict(section.get("services") or {})
+    services = dict(state.get("launchd") or {})
     try:
         return _apply(settings, p, env, services)
     finally:
         # Also on an unexpected error: jobs applied so far stay recorded.
-        section["services"] = services
+        state["launchd"] = services
 
 
 def _apply(settings: Settings, p: Plan, env: Env, services: Dict) -> bool:
@@ -2445,4 +2441,4 @@ def has_work(raw, state: Dict) -> bool:
     for key, _domain in _GROUPS:
         if raw.get(key) is not None and not isinstance(raw[key], dict):
             return True
-    return bool(raw.get("agents") or raw.get("daemons") or (section or {}).get("services"))
+    return bool(raw.get("agents") or raw.get("daemons") or section)

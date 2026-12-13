@@ -1034,7 +1034,7 @@ class RestoreTest(HostCase):
 
     def test_user_phase_hints_sudo_for_root_records(self):
         root = {"settingsctl": {"previous": {"timeZone": {"prior": "A", "written": "B"}}}}
-        state = {"root": root}
+        state = {"system": root}
         self.assertTrue(settingsctl.has_work(None, state))
         with mock.patch.object(settingsctl, "log") as log:
             self.assertEqual(self.diff(None, root=False, state=state), [])
@@ -1042,12 +1042,12 @@ class RestoreTest(HostCase):
         hints = [c.args[0] for c in log.call_args_list if settingsctl.ROOT_HINT in c.args[0]]
         self.assertEqual(len(hints), 2, log.call_args_list)
         self.assertIn("timeZone", hints[0])
-        self.assertEqual(state, {"root": root})
+        self.assertEqual(state, {"system": root})
         self.assertEqual(self.fake.calls, [])
 
     def test_no_sudo_hint_under_sudo_or_while_declared(self):
         root = {"settingsctl": {"previous": {"timeZone": {"prior": "A", "written": "B"}}}}
-        state = {"root": root}
+        state = {"system": root}
         with mock.patch.object(settingsctl, "log") as log:
             self.install({"timeZone": "B"}, root=False, state=state)
             with mock.patch.object(privilege, "UNDER_SUDO", True):
@@ -1247,7 +1247,7 @@ class WiringTest(unittest.TestCase):
             inst.assert_called_once_with(raw, paths, state={})
 
     def test_root_phase_runs_for_recorded_priors(self):
-        full = {"version": 2, "root": {"settingsctl": {"previous": {"timeZone": {"prior": "X"}}}}}
+        full = {"version": 3, "system": {"settingsctl": {"previous": {"timeZone": {"prior": "X"}}}}}
         with (
             mock.patch.object(cli, "load_json", return_value=full),
             mock.patch.object(cli, "save_state"),
@@ -1258,7 +1258,7 @@ class WiringTest(unittest.TestCase):
             self.assertTrue(cli._deploy({}, "/tmp", root=True))
         inst.assert_called_once()
         self.assertIsNone(inst.call_args.args[0])
-        self.assertEqual(inst.call_args.kwargs["state"], full["root"])
+        self.assertEqual(inst.call_args.kwargs["state"], full["system"])
 
     def test_root_section(self):
         self.assertIn("settingsctl", privilege.ROOT_SECTIONS)

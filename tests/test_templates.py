@@ -810,7 +810,7 @@ class LinkOwnershipTest(TemplatesTestBase):
         self.assertIn("a symlink managed by links", rows[0])
 
     def test_tracked_link_in_state_refused_without_config(self):
-        self.state["links"] = {"installed": {self.link: {"source": self.checkout}}}
+        self.state["links"] = {self.link: {"source": self.checkout}}
         raw = {"t": {"path": os.path.join(self.link, "x"), "format": "raw", "content": "x"}}
         ownership = self.ownership(raw, links_raw=[])
         self.assertIn("managed by links", ownership.get(raw["t"]["path"]))
@@ -909,7 +909,7 @@ class LinkOwnershipTest(TemplatesTestBase):
         self.state["templates"] = {
             "installed": {target: {"name": "t", **fsutil.fingerprint(target)}}
         }
-        self.state["links"] = {"installed": {self.link: {"source": self.checkout}}}
+        self.state["links"] = {self.link: {"source": self.checkout}}
         ownership = self.ownership({}, links_raw=[])
         rows = secrets_flow.diff_templates(
             {}, self.sops_raw, self.state, self.decryptor(), ownership

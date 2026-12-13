@@ -107,7 +107,7 @@ def resolve(entries) -> Tuple[Dict[str, str], List[str]]:
 
 
 def plan(entries, state: Dict) -> Dict[str, List]:
-    installed = state.get("links", {}).get("installed", {}) or {}
+    installed = state.get("links") or {}
     desired, errors = resolve(entries)
     installed = fsutil.respell(dict(installed), desired)
 
@@ -177,12 +177,11 @@ def _make_link(source: str, target: str) -> None:
 
 def install_links(entries, state: Dict) -> bool:
     entries = entries or []
-    section = state.setdefault("links", {})
-    installed: Dict[str, Dict] = dict(section.get("installed", {}) or {})
+    installed: Dict[str, Dict] = dict(state.get("links") or {})
     fsutil.respell(installed, resolve(entries)[0])
     success = True
 
-    p = plan(entries, {"links": {"installed": installed}})
+    p = plan(entries, {"links": installed})
     for err in p["errors"]:
         log(f"links: {err}", Color.RED)
         success = False
@@ -226,7 +225,7 @@ def install_links(entries, state: Dict) -> bool:
     if not any(p[k] for k in ("create", "update", "remove")):
         debug("All links up to date", Color.BLUE)
 
-    section["installed"] = installed
+    state["links"] = installed
     return success
 
 
@@ -250,4 +249,4 @@ def diff_links(entries, state: Dict) -> List[str]:
 
 
 def has_work(entries, state: Dict) -> bool:
-    return bool(entries or state.get("links", {}).get("installed"))
+    return bool(entries or state.get("links"))

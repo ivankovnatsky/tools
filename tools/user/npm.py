@@ -64,7 +64,7 @@ def plan_installs(
     for pkg, pkg_info in packages.items():
         if pkg not in state_packages:
             actions.append((pkg, "install"))
-        elif version_changed(pkg, pkg_info, state, js.section):
+        elif version_changed(pkg, pkg_info, state.get(js.section, {}).get("packages", {})):
             actions.append((pkg, "update"))
         elif (
             js.reinstall_missing

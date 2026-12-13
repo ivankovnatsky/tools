@@ -481,7 +481,7 @@ class RootSecretsTest(unittest.TestCase):
         marker = os.path.join(self.sys, "secrets", sops.RENDERED_MARKER)
         del config["sops"]["secrets"]["user"]
         root = {}
-        user_state = {"root": root}
+        user_state = {"system": root}
         with contextlib.redirect_stdout(io.StringIO()):
             secrets_flow.deploy_system(
                 config, self.tmp, root, {"sops", "templates"}, user_state, mark=False
@@ -689,10 +689,10 @@ class RootSecretsTest(unittest.TestCase):
         config["templates"] = {}
         root = {}
         # Not while a user secret is still missing.
-        ok, out = self.deploy_root(config, root, {"root": root})
+        ok, out = self.deploy_root(config, root, {"system": root})
         self.assertTrue(ok, out)
         self.assertFalse(os.path.exists(marker))
-        user_state = {"root": root}
+        user_state = {"system": root}
         with contextlib.redirect_stdout(io.StringIO()):
             secrets_flow.deploy_sops(config["sops"], user_state, secrets_flow.RunReport())
         ok, out = self.deploy_root(config, root, user_state)
@@ -707,8 +707,8 @@ class RootSecretsTest(unittest.TestCase):
             secrets_flow.deploy_sops(config["sops"], state, secrets_flow.RunReport())
         self.assertFalse(secrets_flow.system_rendered(config["sops"], {}, state))
         self.assertFalse(secrets_flow.rendered_in_state(config["sops"], {}, state))
-        state["root"] = {}
-        self.deploy_root(config, state["root"], state)
+        state["system"] = {}
+        self.deploy_root(config, state["system"], state)
         self.assertTrue(secrets_flow.system_rendered(config["sops"], {}, state))
         self.assertTrue(secrets_flow.rendered_in_state(config["sops"], {}, state))
 
@@ -758,7 +758,7 @@ class RootSecretsTest(unittest.TestCase):
         # Root's phase writes the secret; the user's pass after it renders the template.
         self.assertEqual(secrets_flow.late_user_pass(config, user_state), ("sops", "templates"))
         root = {}
-        user_state["root"] = root
+        user_state["system"] = root
         self.assertTrue(self.deploy_root(config, root, user_state)[0])
         with contextlib.redirect_stdout(io.StringIO()):
             ok = secrets_flow.deploy_templates(
@@ -791,7 +791,7 @@ class RootSecretsTest(unittest.TestCase):
         config["sops"]["secrets"]["token"].pop("path")
         marker = os.path.join(self.sys, "secrets", sops.RENDERED_MARKER)
         root, report = {}, secrets_flow.RunReport()
-        user_state = {"root": root}
+        user_state = {"system": root}
         with contextlib.redirect_stdout(io.StringIO()):
             secrets_flow.deploy_sops(config["sops"], user_state, report)
             secrets_flow.deploy_templates(config["templates"], config["sops"], user_state, report)
@@ -810,7 +810,7 @@ class RootSecretsTest(unittest.TestCase):
         config = self.user_template_on_system_secret()
         config["sops"]["secrets"]["gen"]["path"] = os.path.join(self.sys, "credstore", "gen")
         root = {}
-        user_state = {"root": root}
+        user_state = {"system": root}
         self.assertTrue(self.deploy_root(config, root, user_state)[0])
         credstore = os.path.join(self.sys, "credstore")
         os.chmod(credstore, 0)
@@ -828,7 +828,7 @@ class RootSecretsTest(unittest.TestCase):
     def test_user_template_on_a_recorded_system_secret_gone_missing_awaits_root(self):
         config = self.user_template_on_system_secret()
         root = {}
-        user_state = {"root": root}
+        user_state = {"system": root}
         self.assertTrue(self.deploy_root(config, root, user_state)[0])
         os.remove(os.path.join(self.sys, "gen"))
         report = secrets_flow.RunReport()

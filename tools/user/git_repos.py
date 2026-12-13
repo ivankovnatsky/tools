@@ -3,6 +3,7 @@ from typing import Callable, Dict, Optional, Tuple
 
 from tools import fsutil
 from tools.log import Color, debug, log
+from tools.state import StateFileError
 from tools.system_paths import system_bin, system_dir
 from tools.util import install_jobs, map_ordered, run_command
 
@@ -133,7 +134,13 @@ def plan(repos: Dict[str, str], state: Dict, update: bool = False) -> Dict:
     clone, a removal) are `checkout_action` and `removal_action`, which
     deploy calls right before acting on each path.
     """
-    stored = set(state.get("gitRepos", {}).get("installed", []))
+    tracked = state.get("gitRepos") or []
+    if not isinstance(tracked, list):
+        raise StateFileError(
+            "State section gitRepos is not a list; fix or delete it in the state "
+            "file, then run again."
+        )
+    stored = set(tracked)
     # State keys match declared paths by file identity, not spelling.
     installed = set(fsutil.respell(dict.fromkeys(stored), repos.keys()))
     desired = set(repos.keys())
@@ -198,7 +205,7 @@ def install_git_repos(repos: Dict[str, str], state: Dict, update: bool = False):
     if not to_install and not to_remove and not to_update and not stale:
         debug("All git repos already installed", Color.BLUE)
         if installed != stored:
-            state.setdefault("gitRepos", {})["installed"] = sorted(installed)
+            state["gitRepos"] = sorted(installed)
         return True
 
     git_bin = system_bin("git")
@@ -298,6 +305,6 @@ def install_git_repos(repos: Dict[str, str], state: Dict, update: bool = False):
             state_changed = True
 
     if state_changed or installed != stored:
-        state.setdefault("gitRepos", {})["installed"] = sorted(installed)
+        state["gitRepos"] = sorted(installed)
 
     return success

@@ -10,6 +10,7 @@ from unittest import mock
 import trash_fake
 
 from tools import diff as diff_mod
+from tools.state import StateFileError
 from tools.user import git_repos, secrets_flow
 
 setUpModule = trash_fake.start
@@ -58,6 +59,13 @@ class FakeGit:
         return 0, "", ""
 
 
+class PlanStateTest(unittest.TestCase):
+    def test_non_list_state_is_an_error_not_removals(self):
+        state = {"gitRepos": {"~/Sources/a": "x"}}
+        with self.assertRaises(StateFileError):
+            git_repos.plan({}, state)
+
+
 class CheckoutTest(unittest.TestCase):
     def test_git_file_counts_as_checkout(self):
         with tempfile.TemporaryDirectory() as d:
@@ -92,19 +100,19 @@ class GitReposRemovalTest(unittest.TestCase):
     def test_clean_repo_dropped_from_config_is_removed(self):
         with tempfile.TemporaryDirectory() as d:
             os.mkdir(os.path.join(d, ".git"))
-            state = {"gitRepos": {"installed": [d]}}
+            state = {"gitRepos": [d]}
             removed = []
 
             self._reconcile({}, state, FakeGit(), removed)
 
             self.assertEqual(removed, [d])
-            self.assertEqual(state["gitRepos"]["installed"], [])
+            self.assertEqual(state["gitRepos"], [])
 
     def test_repo_with_uncommitted_work_is_kept(self):
         # Uncommitted work must not be removed, even to the Trash.
         with tempfile.TemporaryDirectory() as d:
             os.mkdir(os.path.join(d, ".git"))
-            state = {"gitRepos": {"installed": [d]}}
+            state = {"gitRepos": [d]}
             removed = []
 
             self._reconcile({}, state, FakeGit(dirty=[d]), removed)
@@ -114,7 +122,7 @@ class GitReposRemovalTest(unittest.TestCase):
     def test_repo_with_unpushed_commits_is_kept(self):
         with tempfile.TemporaryDirectory() as d:
             os.mkdir(os.path.join(d, ".git"))
-            state = {"gitRepos": {"installed": [d]}}
+            state = {"gitRepos": [d]}
             removed = []
 
             self._reconcile({}, state, FakeGit(unpushed=[d]), removed)
@@ -126,7 +134,7 @@ class GitReposRemovalTest(unittest.TestCase):
         # would take them silently.
         with tempfile.TemporaryDirectory() as d:
             os.mkdir(os.path.join(d, ".git"))
-            state = {"gitRepos": {"installed": [d]}}
+            state = {"gitRepos": [d]}
             removed = []
 
             self._reconcile({}, state, FakeGit(stashed=[d]), removed)
@@ -138,7 +146,7 @@ class GitReposRemovalTest(unittest.TestCase):
         # or local-tag-only commit is local work too.
         with tempfile.TemporaryDirectory() as d:
             os.mkdir(os.path.join(d, ".git"))
-            state = {"gitRepos": {"installed": [d]}}
+            state = {"gitRepos": [d]}
             fake = FakeGit()
 
             self._reconcile({}, state, fake, [])
@@ -153,7 +161,7 @@ class GitReposRemovalTest(unittest.TestCase):
         # state so the next run retries.
         with tempfile.TemporaryDirectory() as d:
             os.mkdir(os.path.join(d, ".git"))
-            state = {"gitRepos": {"installed": [d]}}
+            state = {"gitRepos": [d]}
 
             def boom(path):
                 raise OSError("permission denied")
@@ -167,14 +175,14 @@ class GitReposRemovalTest(unittest.TestCase):
                 result = git_repos.install_git_repos({}, state)
 
             self.assertFalse(result)
-            self.assertIn(d, state["gitRepos"]["installed"])
+            self.assertIn(d, state["gitRepos"])
 
     def test_unreadable_repo_is_kept(self):
         # A path git cannot interrogate counts as having work: refusing to
         # delete costs a stale directory, deleting costs the work.
         with tempfile.TemporaryDirectory() as d:
             os.mkdir(os.path.join(d, ".git"))
-            state = {"gitRepos": {"installed": [d]}}
+            state = {"gitRepos": [d]}
             removed = []
 
             self._reconcile({}, state, FakeGit(failing_status=[d]), removed)
@@ -185,19 +193,19 @@ class GitReposRemovalTest(unittest.TestCase):
         # git -C on a dir without .git interrogates the enclosing repo, which
         # reads clean when its .gitignore is `**`.
         with tempfile.TemporaryDirectory() as d:
-            state = {"gitRepos": {"installed": [d]}}
+            state = {"gitRepos": [d]}
             removed = []
 
             self.assertTrue(self._reconcile({}, state, FakeGit(), removed))
 
             self.assertEqual(removed, [])
             self.assertTrue(os.path.isdir(d))
-            self.assertEqual(state["gitRepos"]["installed"], [])
+            self.assertEqual(state["gitRepos"], [])
 
     def test_untracked_directory_is_never_removed(self):
         with tempfile.TemporaryDirectory() as d:
             # Present on disk, absent from state: not ours.
-            state = {"gitRepos": {"installed": []}}
+            state = {"gitRepos": []}
             removed = []
 
             self._reconcile({}, state, FakeGit(), removed)
@@ -210,7 +218,7 @@ class GitReposRemovalTest(unittest.TestCase):
         # on an empty config while state still tracks something.
         with tempfile.TemporaryDirectory() as d:
             os.mkdir(os.path.join(d, ".git"))
-            state = {"gitRepos": {"installed": [d]}}
+            state = {"gitRepos": [d]}
             removed = []
 
             self._reconcile({}, state, FakeGit(), removed)
@@ -235,12 +243,12 @@ class GitReposUpdateTest(unittest.TestCase):
             for d in (tracked, found):
                 os.mkdir(os.path.join(d, ".git"))
             repos = {tracked: "u", found: "u"}
-            state = {"gitRepos": {"installed": [tracked]}}
+            state = {"gitRepos": [tracked]}
 
             fake = FakeGit()
             self.assertTrue(self._reconcile(repos, state, fake))
             self.assertEqual(self._pulls(fake), [])
-            self.assertEqual(state["gitRepos"]["installed"], sorted([tracked, found]))
+            self.assertEqual(state["gitRepos"], sorted([tracked, found]))
 
             fake = FakeGit()
             self.assertTrue(self._reconcile(repos, state, fake, update=True))
@@ -258,7 +266,7 @@ class GitReposUpdateTest(unittest.TestCase):
 
             self.assertFalse(self._reconcile({d: "https://example/r.git"}, state, fake))
 
-            self.assertNotIn(d, state.get("gitRepos", {}).get("installed", []))
+            self.assertNotIn(d, state.get("gitRepos", []))
 
     def test_empty_directory_is_cloned_into(self):
         with tempfile.TemporaryDirectory() as d:
@@ -268,11 +276,11 @@ class GitReposUpdateTest(unittest.TestCase):
             self.assertTrue(self._reconcile({d: "https://example/r.git"}, state, fake))
 
             self.assertIn(["git", "clone", "https://example/r.git", d], fake.commands)
-            self.assertEqual(state["gitRepos"]["installed"], [d])
+            self.assertEqual(state["gitRepos"], [d])
 
     def test_tracked_emptied_directory_is_cloned_again(self):
         with tempfile.TemporaryDirectory() as d:
-            state = {"gitRepos": {"installed": [d]}}
+            state = {"gitRepos": [d]}
             fake = FakeGit()
 
             self.assertTrue(self._reconcile({d: "u"}, state, fake))
@@ -304,7 +312,7 @@ class GitReposUpdateTest(unittest.TestCase):
                 ok = git_repos.install_git_repos({d: f"u{d}" for d in dests}, state)
 
             self.assertFalse(ok)
-            self.assertEqual(state["gitRepos"]["installed"], [dests[0], dests[2]])
+            self.assertEqual(state["gitRepos"], [dests[0], dests[2]])
             lines = [line.replace("\033[0m", "")[5:] for line in out.getvalue().splitlines()]
             self.assertEqual(
                 lines,
@@ -379,7 +387,7 @@ class GitReposUpdateTest(unittest.TestCase):
                 return real(fn, items, n, **kwargs)
 
             repos = {d: "u" for d in (main, linked, other)}
-            state = {"gitRepos": {"installed": sorted(repos)}}
+            state = {"gitRepos": sorted(repos)}
             with (
                 mock.patch.dict(os.environ, {"TOOLS_JOBS": "3"}),
                 mock.patch.object(git_repos, "map_ordered", spy),
@@ -398,7 +406,7 @@ class GitReposSpellingTest(unittest.TestCase):
             home = os.path.realpath(home)
             repo = os.path.join(home, "r")
             os.makedirs(os.path.join(repo, ".git"))
-            state = {"gitRepos": {"installed": [repo]}}
+            state = {"gitRepos": [repo]}
             fake, removed = FakeGit(), []
             with (
                 mock.patch.dict(os.environ, {"HOME": home}),
@@ -411,7 +419,7 @@ class GitReposSpellingTest(unittest.TestCase):
 
             self.assertEqual(removed, [])
             self.assertNotIn(["git", "clone", "u", repo], fake.commands)
-            self.assertEqual(state["gitRepos"]["installed"], ["~/r"])
+            self.assertEqual(state["gitRepos"], ["~/r"])
 
 
 class LocalWorkTest(unittest.TestCase):
@@ -438,7 +446,7 @@ class GitReposOriginTest(unittest.TestCase):
             mock.patch.object(git_repos, "run_command", fake.run),
         ):
             return git_repos.install_git_repos(
-                {self.repo: self.NEW}, {"gitRepos": {"installed": [self.repo]}}, update
+                {self.repo: self.NEW}, {"gitRepos": [self.repo]}, update
             )
 
     def setUp(self):
@@ -508,7 +516,7 @@ class GitReposOriginTest(unittest.TestCase):
             changes = diff_mod._diff_git_repos({self.repo: self.NEW}, {})
 
         self.assertEqual(self._writes(fake), [])
-        self.assertEqual(state["gitRepos"]["installed"], [self.repo])
+        self.assertEqual(state["gitRepos"], [self.repo])
         self.assertEqual(changes, [f"  + track {self.repo}"])
 
     def test_changed_url_is_previewed(self):
@@ -518,9 +526,7 @@ class GitReposOriginTest(unittest.TestCase):
             mock.patch.object(git_repos, "system_dir", return_value="/usr/bin"),
             mock.patch.object(git_repos, "run_command", fake.run),
         ):
-            changes = diff_mod._diff_git_repos(
-                {self.repo: self.NEW}, {"gitRepos": {"installed": [self.repo]}}
-            )
+            changes = diff_mod._diff_git_repos({self.repo: self.NEW}, {"gitRepos": [self.repo]})
 
         self.assertEqual(changes, [f"  ~ set origin {self.repo} -> {self.NEW}"])
 
@@ -537,7 +543,7 @@ class GitReposDiffTest(unittest.TestCase):
             repo = os.path.join(d, "repo")
             os.makedirs(repo)
             with open(state_file, "w") as f:
-                json.dump({"version": 2, "gitRepos": {"installed": [repo]}}, f)
+                json.dump({"version": 2, "gitRepos": [repo]}, f)
 
             clean = diff_mod.show_diff({"stateFile": state_file}, d)
 
@@ -546,20 +552,20 @@ class GitReposDiffTest(unittest.TestCase):
     def test_removal_is_previewed(self):
         # A removal with no preview line is the one missing diff entry that
         # costs data rather than clarity.
-        state = {"gitRepos": {"installed": ["~/repo"]}}
+        state = {"gitRepos": ["~/repo"]}
 
         changes = diff_mod._diff_git_repos({}, state)
 
         self.assertTrue(any(c.startswith("  - remove ~/repo") for c in changes), changes)
 
     def test_untracked_repo_is_not_previewed_for_removal(self):
-        changes = diff_mod._diff_git_repos({}, {"gitRepos": {"installed": []}})
+        changes = diff_mod._diff_git_repos({}, {"gitRepos": []})
 
         self.assertEqual(changes, [])
 
     def test_configured_repo_is_not_previewed_for_removal(self):
         with tempfile.TemporaryDirectory() as d:
-            state = {"gitRepos": {"installed": [d]}}
+            state = {"gitRepos": [d]}
 
             changes = diff_mod._diff_git_repos({d: "https://example/r.git"}, state)
 
@@ -567,7 +573,7 @@ class GitReposDiffTest(unittest.TestCase):
 
     def test_empty_directory_is_previewed_as_clone(self):
         with tempfile.TemporaryDirectory() as d:
-            changes = diff_mod._diff_git_repos({d: "u"}, {"gitRepos": {"installed": [d]}})
+            changes = diff_mod._diff_git_repos({d: "u"}, {"gitRepos": [d]})
 
         self.assertEqual(changes, [f"  + clone {d}"])
 
@@ -580,9 +586,7 @@ class GitReposDiffTest(unittest.TestCase):
                 mock.patch.dict(os.environ, {"HOME": home}),
                 mock.patch.object(git_repos, "origin_url", return_value=None),
             ):
-                changes = diff_mod._diff_git_repos(
-                    {"~/r": "u"}, {"gitRepos": {"installed": [repo]}}
-                )
+                changes = diff_mod._diff_git_repos({"~/r": "u"}, {"gitRepos": [repo]})
 
         self.assertEqual(changes, [])
 

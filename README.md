@@ -153,7 +153,7 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
   `pacman`, `files` entries the user cannot write, `users` login shells,
   `sops` secrets and `templates` the user cannot write, `settingsctl` host
   settings, then those files' and templates' `onChange` hooks, then
-  `launchd` daemons, `systemd` system units and `defaults` `system:` keys. Their records go under `root` in the user's state file, saved by a
+  `launchd` daemons, `systemd` system units and `defaults` `system:` keys. Their records go under `system` in the user's state file, saved by a
   child dropped to the user, so the file stays the user's. Root writes nothing else under the user's home:
   a daemon whose plist, log dir, log files or
   `workingDirectory` falls under it is an error (other daemons still deploy).
@@ -1311,7 +1311,7 @@ settingsctl:
 - Scalar keys (`hostName`, `localHostName`, `computerName`, `timeZone`, each
   `sleep` timer, `remoteLogin`, `defaultBrowser`) work like `defaults`: the
   first set records the value before it under `settingsctl.previous` (root's
-  records under `root` for the host keys). When the key leaves config, that
+  records under `system` for the host keys). When the key leaves config, that
   value is set again if the setting still holds what tools wrote. The record is
   forgotten when the setting already holds the prior value, was changed by
   hand, or the prior value cannot be set with `settings`: an unset host name,
@@ -1697,6 +1697,15 @@ installed, `cargo` runs `cargo uninstall` and keeps the record for the next
 deploy when `cargo` is not on `PATH`; `curlShell` entries without `uninstall`
 only release tracking). Git checkout removal refuses to
 delete repos with uncommitted, unpushed, stashed, or local-ref-only work.
+
+The state file is JSON with one top-level key per section (`system` holds
+root's records under sudo) and a `version`. A section that tracks one kind of
+record is that record map (or list) itself, e.g. `"links": {"<path>": {...}}`,
+`"launchd": {"<label>": {...}}`, `"gitRepos": ["<path>", ...]`; sections that
+track several things keep named keys (`brew.casks`, `npm.packages` and
+`npm.prefix`, `templates.installed` and `templates.awaitingRoot`). A state
+written by an older tools is upgraded on load and saved in the current layout
+by the next deploy; a state from a newer tools is refused.
 
 Like terraform's `terraform.tfstate.backup`, a deploy that changes the state
 first copies the state as it was before the deploy to `state.json.backup` next

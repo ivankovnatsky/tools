@@ -639,7 +639,7 @@ class LaunchdTest(LaunchdTestBase):
 
     def test_never_boots_out_or_forgets_unselected(self):
         self.assertTrue(self.deploy(self.cfg({"web": {"command": "a"}, "old": {"command": "b"}})))
-        before = copy.deepcopy(self.state["launchd"]["services"])
+        before = copy.deepcopy(self.state["launchd"])
         raw = self.cfg({"web": {"command": "changed"}, "new": {"command": "c"}})
         self.assertEqual(
             self.narrowed(raw, {"new"}, self.diff),
@@ -653,7 +653,7 @@ class LaunchdTest(LaunchdTestBase):
         self.assertTrue(os.path.exists(self.agent_path("old")))
         with open(self.agent_path("web"), "rb") as f:
             self.assertNotIn(b"changed", f.read())
-        services = self.state["launchd"]["services"]
+        services = self.state["launchd"]
         self.assertEqual(services["org.example.old"], before["org.example.old"])
         self.assertEqual(services["org.example.web"], before["org.example.web"])
         self.assertIn("org.example.new", services)

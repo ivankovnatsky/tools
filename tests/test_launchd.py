@@ -559,7 +559,7 @@ class AgentLifecycleTest(LaunchdTestBase):
         )
         self.assertIn("org.example.web", self.fake.loaded)
         self.assertTrue(os.path.exists(os.path.join(self.tmp, "logs", "web.log")))
-        entry = self.state["launchd"]["services"]["org.example.web"]
+        entry = self.state["launchd"]["org.example.web"]
         self.assertEqual((entry["domain"], entry["path"]), ("user", self.agent_path("web")))
 
         self.fake.calls.clear()
@@ -623,7 +623,7 @@ class AgentLifecycleTest(LaunchdTestBase):
 
         self.assertFalse(os.path.exists(self.agent_path("web")))
         self.assertNotIn("org.example.web", self.fake.loaded)
-        self.assertEqual(self.state["launchd"]["services"], {})
+        self.assertEqual(self.state["launchd"], {})
 
     def test_modified_plist_is_not_removed(self):
         self.deploy(self.cfg({"web": {"command": "srv"}}))
@@ -636,7 +636,7 @@ class AgentLifecycleTest(LaunchdTestBase):
         self.assertTrue(self.deploy(self.cfg({})))
         self.assertTrue(os.path.exists(self.agent_path("web")))
         self.assertIn("org.example.web", self.fake.loaded)
-        self.assertIn("org.example.web", self.state["launchd"]["services"])
+        self.assertIn("org.example.web", self.state["launchd"])
 
     def test_removal_held_while_config_has_errors(self):
         self.deploy(self.cfg({"web": {"command": "srv"}}))
@@ -653,7 +653,7 @@ class AgentLifecycleTest(LaunchdTestBase):
         self.fake.loaded.clear()
         self.assertEqual(self.diff(self.cfg({})), [])
         self.assertTrue(self.deploy(self.cfg({})))
-        self.assertEqual(self.state["launchd"]["services"], {})
+        self.assertEqual(self.state["launchd"], {})
 
 
 class OwnershipTest(LaunchdTestBase):
@@ -667,7 +667,7 @@ class OwnershipTest(LaunchdTestBase):
 
         self.assertEqual(self.read(self.agent_path("web"))["Program"], "/bin/other")
         self.assertEqual(self.fake.verbs("bootstrap"), [])
-        self.assertEqual(self.state["launchd"]["services"], {})
+        self.assertEqual(self.state["launchd"], {})
 
     def test_identical_plist_is_adopted(self):
         raw = self.cfg({"web": {"command": "srv"}})
@@ -675,7 +675,7 @@ class OwnershipTest(LaunchdTestBase):
         self.state = {}
         self.assertEqual(self.diff(raw), ["  ~ adopt user/org.example.web (identical plist)"])
         self.assertTrue(self.deploy(raw))
-        self.assertIn("org.example.web", self.state["launchd"]["services"])
+        self.assertIn("org.example.web", self.state["launchd"])
 
     def test_untracked_plists_are_never_removed(self):
         os.makedirs(self.env.agents_dir)
@@ -703,7 +703,7 @@ class LaunchctlEdgeTest(LaunchdTestBase):
         self.fake.script[("print", "org.example.web")] = [0] * 10
         self.assertFalse(self.deploy(self.cfg({"web": {"command": "srv2"}})))
         # The plist was written, so it is still tracked and retried next run.
-        self.assertIn("org.example.web", self.state["launchd"]["services"])
+        self.assertIn("org.example.web", self.state["launchd"])
 
     def test_bootstrap_retries_on_eio_and_ealready(self):
         for rc in (5, 37):
@@ -789,9 +789,7 @@ class RestartOnTest(LaunchdTestBase):
         watched = os.path.join(self.tmp, "secret")
         raw = self.cfg({"svc": {"command": "x", "restartOn": [watched]}})
         self.deploy(raw)
-        self.assertIsNone(
-            self.state["launchd"]["services"]["org.example.svc"]["restartOn"][watched]
-        )
+        self.assertIsNone(self.state["launchd"]["org.example.svc"]["restartOn"][watched])
         with open(watched, "w") as f:
             f.write("now here")
         self.assertEqual(self.diff(raw), [f"  ~ restart user/org.example.svc ({watched} changed)"])
@@ -822,7 +820,7 @@ class RestartOnTest(LaunchdTestBase):
         ):
             self.assertTrue(self.deploy(raw))
         self.assertTrue(any("unreadable" in c.args[0] for c in log.call_args_list))
-        self.assertEqual(self.state["launchd"]["services"]["org.example.d"]["restartOn"],
+        self.assertEqual(self.state["launchd"]["org.example.d"]["restartOn"],
                          {watched: None})  # fmt: skip
 
 
@@ -1007,7 +1005,7 @@ class SystemDomainTest(LaunchdTestBase):
         )
         self.assertFalse(os.path.exists(self.daemon_path("dns")))
         self.assertEqual(self.fake.system_calls, [])
-        self.assertEqual(self.state["launchd"]["services"], {})
+        self.assertEqual(self.state["launchd"], {})
 
     def test_sudo_skips_agents(self):
         raw = self.cfg({"web": {"command": "srv"}}, {"dns": {"command": "dnsmasq -k"}})
@@ -1016,7 +1014,7 @@ class SystemDomainTest(LaunchdTestBase):
         )
         self.assertTrue(self.deploy(raw))
         self.assertFalse(os.path.exists(self.agent_path("web")))
-        self.assertEqual(list(self.state["launchd"]["services"]), ["org.example.dns"])
+        self.assertEqual(list(self.state["launchd"]), ["org.example.dns"])
         self.assertFalse(any(f"gui/{UID}" in " ".join(c) for c in self.fake.calls))
 
     def test_root_without_sudo_user_refuses(self):
@@ -1062,13 +1060,13 @@ class SystemDomainTest(LaunchdTestBase):
                          ["  - remove user/org.example.dns"])  # fmt: skip
         self.assertTrue(launchd.install_launchd(moved, user_state, self.env))
         self.assertFalse(os.path.exists(self.agent_path("dns")))
-        self.assertEqual(user_state["launchd"]["services"], {})
+        self.assertEqual(user_state["launchd"], {})
 
         self.as_root()
         root_state = {}
         self.assertTrue(launchd.install_launchd(moved, root_state, self.env))
         self.assertTrue(os.path.exists(self.daemon_path("dns")))
-        self.assertEqual(root_state["launchd"]["services"]["org.example.dns"]["domain"], "system")
+        self.assertEqual(root_state["launchd"]["org.example.dns"]["domain"], "system")
 
     def test_other_domain_state_entries_are_left_alone(self):
         self.deploy(self.cfg({"dns": {"command": "dnsmasq -k"}}))
@@ -1078,7 +1076,7 @@ class SystemDomainTest(LaunchdTestBase):
                          ["  ? org.example.dns: user job in this state; left alone"])  # fmt: skip
         self.assertTrue(self.deploy(self.cfg({})))
         self.assertTrue(os.path.exists(self.agent_path("dns")))
-        self.assertIn("org.example.dns", self.state["launchd"]["services"])
+        self.assertIn("org.example.dns", self.state["launchd"])
         self.assertEqual(self.fake.system_calls, [])
 
     def test_daemon_temp_file_is_private_and_beside_the_plist(self):
@@ -1269,7 +1267,7 @@ class ReviewRegressionTest(LaunchdTestBase):
         self.fake.script[("disable", "org.example.web")] = [1]
 
         self.assertFalse(self.deploy(raw))
-        self.assertNotIn("org.example.web", self.state["launchd"]["services"])
+        self.assertNotIn("org.example.web", self.state["launchd"])
         self.assertEqual(self.diff(raw), ["  ~ disable user/org.example.web"])
 
     def test_daemon_not_adopted_as_user(self):
@@ -1279,7 +1277,7 @@ class ReviewRegressionTest(LaunchdTestBase):
         self.state = {}
         self.as_user()
         self.assertTrue(self.deploy(raw))
-        self.assertEqual(self.state["launchd"]["services"], {})
+        self.assertEqual(self.state["launchd"], {})
         self.assertNotIn("org.example.d", self.fake.disabled)
 
     # 9: restartOn still fires when restartOnChange is false and the plist changed too.
@@ -1305,14 +1303,14 @@ class ReviewRegressionTest(LaunchdTestBase):
         raw = self.cfg({"web": {"command": "srv"}})
         self.fake.script[("bootstrap", "org.example.web")] = [1]
         self.assertFalse(self.deploy(raw))
-        self.assertTrue(self.state["launchd"]["services"]["org.example.web"]["pending"])
+        self.assertTrue(self.state["launchd"]["org.example.web"]["pending"])
 
         self.assertEqual(
             self.diff(raw), ["  ~ retry user/org.example.web (last activation failed)"]
         )
         self.assertTrue(self.deploy(raw))
         self.assertIn("org.example.web", self.fake.loaded)
-        self.assertNotIn("pending", self.state["launchd"]["services"]["org.example.web"])
+        self.assertNotIn("pending", self.state["launchd"]["org.example.web"])
         self.assertEqual(self.diff(raw), [])
 
     def test_failed_disable_is_retried_next_run(self):
@@ -1320,7 +1318,7 @@ class ReviewRegressionTest(LaunchdTestBase):
         raw = self.cfg({"web": {"command": "srv2", "disabled": True}})
         self.fake.script[("disable", "org.example.web")] = [1]
         self.assertFalse(self.deploy(raw))
-        entry = self.state["launchd"]["services"]["org.example.web"]
+        entry = self.state["launchd"]["org.example.web"]
         self.assertEqual((entry["pending"], entry["disabled"]), ("activate", False))
 
         self.assertTrue(self.deploy(raw))
@@ -1349,7 +1347,7 @@ class RoundThreeTest(LaunchdTestBase):
     def test_unreadable_plist_is_unknown_and_untouched(self):
         raw = self.daemon_cfg(secrets=True)
         self.deploy(raw)
-        before = dict(self.state["launchd"]["services"])
+        before = dict(self.state["launchd"])
         self.lock(self.daemon_path("dns"))
         self.fake.calls.clear()
         self.fake.system_calls.clear()
@@ -1363,18 +1361,18 @@ class RoundThreeTest(LaunchdTestBase):
             ],
         )
         self.assertFalse(self.deploy(raw))
-        self.assertEqual(self.state["launchd"]["services"], before)
+        self.assertEqual(self.state["launchd"], before)
         self.assertEqual(self.fake.system_calls, [])
 
     # 12: unreadable is never "modified": removal holds, state stays.
     def test_unreadable_plist_removal_is_held(self):
         self.deploy(self.daemon_cfg(secrets=True))
-        before = dict(self.state["launchd"]["services"])
+        before = dict(self.state["launchd"])
         self.lock(self.daemon_path("dns"))
         raw = self.cfg({}, root=True)
         self.assertIn("unknown", self.diff(raw)[0])
         self.deploy(raw)
-        self.assertEqual(self.state["launchd"]["services"], before)
+        self.assertEqual(self.state["launchd"], before)
         self.assertIn("org.example.dns", self.fake.loaded)
 
     # 14: `~` in user-domain paths is the login user's home, not root's.
@@ -1439,7 +1437,7 @@ class RoundThreeTest(LaunchdTestBase):
         self.fake.disabled.add("org.example.web")
         self.assertTrue(self.deploy(self.cfg({"web": {"command": "srv"}})))
         self.assertIn("org.example.web", self.fake.loaded)
-        self.assertNotIn("pending", self.state["launchd"]["services"]["org.example.web"])
+        self.assertNotIn("pending", self.state["launchd"]["org.example.web"])
 
     def test_config_disabled_job_is_never_enabled(self):
         self.fake.disabled_rc = 5
@@ -1465,7 +1463,7 @@ class StepRecordingTest(LaunchdTestBase):
         )
         self.assertTrue(self.deploy(raw))
         self.assertEqual(os.stat(self.agent_path("web")).st_mode & 0o777, 0o600)
-        self.assertIn("org.example.web", self.state["launchd"]["services"])
+        self.assertIn("org.example.web", self.state["launchd"])
 
     def test_adopted_daemon_owner_and_mode_enforced(self):
         raw = self.cfg(daemons={"d": {"command": "x", "secrets": True}})
@@ -1496,7 +1494,7 @@ class StepRecordingTest(LaunchdTestBase):
         raw = self.cfg({"s": {"command": "srv2", "restartOn": [watched], "restartOnChange": False}})
         self.fake.script[("kickstart", "org.example.s")] = [1]
         self.assertFalse(self.deploy(raw))
-        self.assertNotIn("pending", self.state["launchd"]["services"]["org.example.s"])
+        self.assertNotIn("pending", self.state["launchd"]["org.example.s"])
 
         self.assertEqual(self.diff(raw), [f"  ~ restart user/org.example.s ({watched} changed)"])
         self.fake.calls.clear()
@@ -1522,7 +1520,7 @@ class StepRecordingTest(LaunchdTestBase):
         self.fake.script[("bootout", "org.example.web")] = [1]
         self.fake.script[("print", "org.example.web")] = [0]
         self.assertFalse(self.deploy(self.cfg({"web": {"command": "srv", "disabled": True}})))
-        entry = self.state["launchd"]["services"]["org.example.web"]
+        entry = self.state["launchd"]["org.example.web"]
         self.assertEqual((entry["disabled"], entry["pending"]), (True, "activate"))
 
         enabled = self.cfg({"web": {"command": "srv"}})
@@ -1538,7 +1536,7 @@ class StepRecordingTest(LaunchdTestBase):
         self.deploy(self.cfg({"web": {"command": "srv", "disabled": True}}))
         self.fake.script[("bootstrap", "org.example.web")] = [1]
         self.assertFalse(self.deploy(self.cfg({"web": {"command": "srv"}})))
-        entry = self.state["launchd"]["services"]["org.example.web"]
+        entry = self.state["launchd"]["org.example.web"]
         self.assertEqual((entry["disabled"], entry["pending"]), (False, "activate"))
         self.assertNotIn("org.example.web", self.fake.disabled)
 
@@ -1583,7 +1581,7 @@ class PrivilegedPathTest(LaunchdTestBase):
 
         self.assertFalse(self.deploy(raw))
         self.assertEqual(os.stat(real).st_mode & 0o777, 0o644)
-        self.assertNotIn("org.example.web", self.state["launchd"]["services"])
+        self.assertNotIn("org.example.web", self.state["launchd"])
 
     def test_fix_perms_as_root_refuses_symlink(self):
         item = launchd.Item(
@@ -1705,7 +1703,7 @@ class NoRootTest(LaunchdTestBase):
 
     def test_privileged_paths_come_from_label_not_state(self):
         self.deploy(self.daemon_cfg())
-        entry = self.state["launchd"]["services"]["org.example.dns"]
+        entry = self.state["launchd"]["org.example.dns"]
         entry["path"] = "/etc/passwd"
         self.assertEqual(self.diff(self.daemon_cfg()), [])
         self.fake.calls.clear()
@@ -1717,7 +1715,7 @@ class NoRootTest(LaunchdTestBase):
 
     def test_tampered_state_domain_never_reaches_daemon_paths(self):
         self.deploy(self.cfg({"web": {"command": "srv"}}))
-        entry = self.state["launchd"]["services"]["org.example.web"]
+        entry = self.state["launchd"]["org.example.web"]
         entry.update(domain="system", path="/etc/passwd")
         self.fake.calls.clear()
         self.deploy(self.cfg({}, root=True))
@@ -1732,17 +1730,17 @@ class NoRootTest(LaunchdTestBase):
             ("org.example.y", "not-a-mapping"),
         ):
             with self.subTest(label=label):
-                self.state = {"launchd": {"services": {label: bad}}}
+                self.state = {"launchd": {label: bad}}
                 self.fake.calls.clear()
                 self.assertIn("malformed state entry", self.diff(self.cfg({}, root=True))[0])
                 self.assertTrue(self.deploy(self.cfg({}, root=True)))
-                self.assertEqual(self.state["launchd"]["services"], {label: bad})
+                self.assertEqual(self.state["launchd"], {label: bad})
                 self.assertEqual(self.fake.calls, [])
 
     def test_malformed_state_entry_does_not_block_other_jobs(self):
         self.deploy(self.cfg({"old": {"command": "x"}}))
-        self.state["launchd"]["services"]["org.example.junk"] = {"domain": None}
-        self.state["launchd"]["services"]["org.example.web"] = "junk"
+        self.state["launchd"]["org.example.junk"] = {"domain": None}
+        self.state["launchd"]["org.example.web"] = "junk"
         raw = self.cfg({"new": {"command": "y"}, "web": {"command": "srv"}})
         changes = self.diff(raw)
         self.assertIn("  - remove user/org.example.old", changes)
@@ -1752,7 +1750,7 @@ class NoRootTest(LaunchdTestBase):
         with mock.patch.object(launchd, "log") as log:
             self.assertFalse(self.deploy(raw))
         self.assertTrue(any("fix or delete" in c.args[0] for c in log.call_args_list))
-        services = self.state["launchd"]["services"]
+        services = self.state["launchd"]
         self.assertFalse(os.path.exists(self.agent_path("old")))
         self.assertNotIn("org.example.old", services)
         self.assertIn("org.example.new", self.fake.loaded)
@@ -1831,7 +1829,7 @@ class NoRootTest(LaunchdTestBase):
         self.deploy(self.cfg({"web": {"command": "srv", "disabled": True}}))
         self.fake.script[("enable", "org.example.web")] = [1]
         self.assertFalse(self.deploy(self.cfg({})))
-        entry = self.state["launchd"]["services"]["org.example.web"]
+        entry = self.state["launchd"]["org.example.web"]
         self.assertEqual(entry["pending"], "enable")
         self.assertFalse(os.path.exists(self.agent_path("web")))
         self.assertIn("org.example.web", self.fake.disabled)
@@ -1839,14 +1837,14 @@ class NoRootTest(LaunchdTestBase):
         self.assertEqual(self.diff(self.cfg({})), ["  - remove user/org.example.web"])
         self.assertTrue(self.deploy(self.cfg({})))
         self.assertNotIn("org.example.web", self.fake.disabled)
-        self.assertEqual(self.state["launchd"]["services"], {})
+        self.assertEqual(self.state["launchd"], {})
 
     def test_logs_recorded_when_plist_write_fails(self):
         raw = self.cfg({"web": {"command": "srv"}})
         log_files = [os.path.join(self.tmp, "logs", n) for n in ("web.error.log", "web.log")]
         with mock.patch.object(launchd, "_write_plist", return_value=False):
             self.assertFalse(self.deploy(raw))
-        entry = self.state["launchd"]["services"]["org.example.web"]
+        entry = self.state["launchd"]["org.example.web"]
         self.assertEqual(
             (entry["logs"], entry["hash"], entry["pending"]), (log_files, None, "write")
         )
@@ -1861,24 +1859,24 @@ class NoRootTest(LaunchdTestBase):
 
         os.remove(self.agent_path("web"))
         self.assertTrue(self.deploy(raw))
-        entry = self.state["launchd"]["services"]["org.example.web"]
+        entry = self.state["launchd"]["org.example.web"]
         self.assertNotIn("pending", entry)
         self.assertEqual(entry["logs"], log_files)
 
     def test_logs_kept_in_tracked_entry_when_update_write_fails(self):
         self.deploy(self.cfg({"web": {"command": "srv"}}))
-        entry = self.state["launchd"]["services"]["org.example.web"]
+        entry = self.state["launchd"]["org.example.web"]
         entry["logs"] = []
         before_hash = entry["hash"]
         with mock.patch.object(launchd, "_write_plist", return_value=False):
             self.assertFalse(self.deploy(self.cfg({"web": {"command": "srv2"}})))
-        entry = self.state["launchd"]["services"]["org.example.web"]
+        entry = self.state["launchd"]["org.example.web"]
         self.assertEqual(entry["hash"], before_hash)
         self.assertEqual(len(entry["logs"]), 2)
 
     def test_daemon_changes_as_user_are_left_for_root(self):
         self.deploy(self.daemon_cfg())
-        before = dict(self.state["launchd"]["services"])
+        before = dict(self.state["launchd"])
         with open(self.daemon_path("dns"), "rb") as f:
             plist = f.read()
         self.fake.calls.clear()
@@ -1891,7 +1889,7 @@ class NoRootTest(LaunchdTestBase):
         self.assertTrue(self.deploy(raw))
         self.assertTrue(self.deploy(self.cfg({}, root=False)))
         self.assertEqual(self.fake.system_calls, [])
-        self.assertEqual(self.state["launchd"]["services"], before)
+        self.assertEqual(self.state["launchd"], before)
         with open(self.daemon_path("dns"), "rb") as f:
             self.assertEqual(f.read(), plist)
 
@@ -1917,7 +1915,7 @@ class NoRootTest(LaunchdTestBase):
         self.assertTrue(self.deploy(self.cfg({"web": {"command": "srv"}})))
         self.assertEqual(len(self.fake.verbs("enable")), 1)
         self.assertIn("org.example.web", self.fake.loaded)
-        self.assertNotIn("pending", self.state["launchd"]["services"]["org.example.web"])
+        self.assertNotIn("pending", self.state["launchd"]["org.example.web"])
 
     def test_bootstrap_rc5_on_enabled_job_does_not_enable(self):
         self.fake.script[("bootstrap", "org.example.web")] = [5]
@@ -1926,7 +1924,7 @@ class NoRootTest(LaunchdTestBase):
 
     def test_removal_reverifies_plist_right_before_deleting(self):
         self.deploy(self.cfg({"web": {"command": "srv"}}))
-        before = dict(self.state["launchd"]["services"])
+        before = dict(self.state["launchd"])
         settings = launchd.Settings()
         p = launchd.plan(settings, [], self.state, self.env)
         self.assertEqual([label for label, _e in p.remove], ["org.example.web"])
@@ -1937,11 +1935,11 @@ class NoRootTest(LaunchdTestBase):
         self.assertFalse(launchd.apply(settings, p, self.state, self.env))
         self.assertTrue(os.path.exists(self.agent_path("web")))
         self.assertEqual(self.fake.verbs("bootout"), [])
-        self.assertEqual(self.state["launchd"]["services"], before)
+        self.assertEqual(self.state["launchd"], before)
 
     def test_removal_keeps_plist_edited_during_bootout(self):
         self.deploy(self.cfg({"web": {"command": "srv"}}))
-        before = dict(self.state["launchd"]["services"])
+        before = dict(self.state["launchd"])
         settings = launchd.Settings()
         p = launchd.plan(settings, [], self.state, self.env)
         real_bootout = launchd.bootout
@@ -1954,7 +1952,7 @@ class NoRootTest(LaunchdTestBase):
         with mock.patch.object(launchd, "bootout", side_effect=bootout):
             self.assertFalse(launchd.apply(settings, p, self.state, self.env))
         self.assertEqual(self.read(self.agent_path("web"))["Program"], "/edited")
-        self.assertEqual(self.state["launchd"]["services"], before)
+        self.assertEqual(self.state["launchd"], before)
 
 
 class StateRobustnessTest(LaunchdTestBase):
@@ -1964,7 +1962,7 @@ class StateRobustnessTest(LaunchdTestBase):
 
     def test_non_mapping_launchd_state_is_left_alone(self):
         raw = self.cfg({"web": {"command": "srv"}})
-        for bad in ("junk", ["x"], {"services": ["x"]}):
+        for bad in ("junk", ["x"]):
             with self.subTest(bad=bad):
                 self.state = {"launchd": bad}
                 self.fake.calls.clear()
@@ -1994,7 +1992,7 @@ class StateRobustnessTest(LaunchdTestBase):
         raw = self.cfg({"web": {"command": "srv"}})
         with mock.patch.object(launchd, "_write_plist", return_value=False):
             self.deploy(raw)
-        self.assertEqual(self.state["launchd"]["services"]["org.example.web"]["pending"], "write")
+        self.assertEqual(self.state["launchd"]["org.example.web"]["pending"], "write")
         _s, svcs, _e = launchd.parse_launchd(raw, self.env.home)
         os.makedirs(self.env.agents_dir)
         with open(self.agent_path("web"), "wb") as f:
@@ -2006,7 +2004,7 @@ class StateRobustnessTest(LaunchdTestBase):
         self.assertTrue(self.deploy(raw))
         for verb in ("bootout", "bootstrap", "kickstart", "enable"):
             self.assertEqual(self.fake.verbs(verb), [], verb)
-        entry = self.state["launchd"]["services"]["org.example.web"]
+        entry = self.state["launchd"]["org.example.web"]
         self.assertNotIn("pending", entry)
         self.assertIsNotNone(entry["hash"])
 
@@ -2017,22 +2015,22 @@ class StateRobustnessTest(LaunchdTestBase):
             plistlib.dump(foreign, f)
         self.fake.loaded["org.example.web"] = self.agent_path("web")
         entry = {"domain": "user", "hash": None, "logs": [], "pending": "write"}
-        self.state = {"launchd": {"services": {"org.example.web": dict(entry)}}}
+        self.state = {"launchd": {"org.example.web": dict(entry)}}
 
         self.assertEqual(self.diff(self.cfg({})), [])
         self.assertTrue(self.deploy(self.cfg({})))
         self.assertEqual(self.fake.verbs("bootout"), [])
         self.assertEqual(self.read(self.agent_path("web")), foreign)
-        self.assertEqual(self.state["launchd"]["services"], {})
+        self.assertEqual(self.state["launchd"], {})
 
-        self.state = {"launchd": {"services": {"org.example.web": dict(entry)}}}
+        self.state = {"launchd": {"org.example.web": dict(entry)}}
         self.fake.calls.clear()
         raw = self.cfg(daemons={"web": {"command": "srv"}}, root=True)
         self.assertTrue(self.deploy(raw))
         self.assertNotIn([launchd.LAUNCHCTL, "bootout", f"gui/{UID}/org.example.web"],
                          self.fake.calls)  # fmt: skip
         self.assertEqual(self.read(self.agent_path("web")), foreign)
-        self.assertEqual(self.state["launchd"]["services"]["org.example.web"]["domain"], "system")
+        self.assertEqual(self.state["launchd"]["org.example.web"]["domain"], "system")
 
     def test_already_gone_disabled_job_is_reenabled_before_forgetting(self):
         self.deploy(self.cfg({"web": {"command": "srv", "disabled": True}}))
@@ -2041,7 +2039,7 @@ class StateRobustnessTest(LaunchdTestBase):
         self.assertEqual(self.diff(self.cfg({})), ["  - remove user/org.example.web"])
         self.assertTrue(self.deploy(self.cfg({})))
         self.assertNotIn("org.example.web", self.fake.disabled)
-        self.assertEqual(self.state["launchd"]["services"], {})
+        self.assertEqual(self.state["launchd"], {})
 
         self.deploy(self.cfg({"web": {"command": "srv", "disabled": True}}))
         os.remove(self.agent_path("web"))
@@ -2049,7 +2047,7 @@ class StateRobustnessTest(LaunchdTestBase):
         self.assertTrue(self.deploy(raw))
         self.assertIn([launchd.LAUNCHCTL, "enable", f"gui/{UID}/org.example.web"], self.fake.calls)
         self.assertNotIn("org.example.web", self.fake.disabled)
-        self.assertEqual(self.state["launchd"]["services"]["org.example.web"]["domain"], "system")
+        self.assertEqual(self.state["launchd"]["org.example.web"]["domain"], "system")
 
 
 class ParityReviewTest(LaunchdTestBase):
@@ -2175,12 +2173,12 @@ class ParityReviewTest(LaunchdTestBase):
         self.assertTrue(self.deploy(self.cfg({})))
         self.assertEqual(self.fake.verbs("bootout"), [])
         self.assertEqual(self.fake.loaded["org.example.web"], foreign)
-        self.assertEqual(self.state["launchd"]["services"], {})
+        self.assertEqual(self.state["launchd"], {})
 
         del self.fake.loaded["org.example.web"]
         self.deploy(self.cfg({"web": {"command": "srv"}}))
         self.fake.loaded["org.example.web"] = foreign
-        entry = self.state["launchd"]["services"]["org.example.web"]
+        entry = self.state["launchd"]["org.example.web"]
         self.fake.calls.clear()
         self.assertFalse(launchd._retire("org.example.web", entry, {}, self.env))
         self.assertEqual(self.fake.verbs("bootout"), [])
@@ -2276,13 +2274,11 @@ class SignOffTest(LaunchdTestBase):
                 self.tearDown()
                 self.setUp()
                 self.deploy(self.cfg({"web": {"command": "srv"}}))
-                self.state["launchd"]["services"]["org.example.web"][field_] = value
+                self.state["launchd"]["org.example.web"][field_] = value
                 raw = self.cfg({"web": {"command": "srv"}, "new": {"command": "y"}})
                 self.assertFalse(self.deploy(raw))
                 self.assertIn("org.example.new", self.fake.loaded)
-                self.assertEqual(
-                    self.state["launchd"]["services"]["org.example.web"][field_], value
-                )
+                self.assertEqual(self.state["launchd"]["org.example.web"][field_], value)
 
     def test_state_written_even_when_apply_raises(self):
         raw = self.cfg({"a": {"command": "x"}, "b": {"command": "y"}})
@@ -2296,7 +2292,7 @@ class SignOffTest(LaunchdTestBase):
         with mock.patch.object(launchd, "_converge", side_effect=converge):
             with self.assertRaises(RuntimeError):
                 self.deploy(raw)
-        self.assertIn("org.example.a", self.state["launchd"]["services"])
+        self.assertIn("org.example.a", self.state["launchd"])
 
     def test_live_disabled_override_is_corrected(self):
         raw = self.cfg({"web": {"command": "srv"}})
@@ -2478,7 +2474,7 @@ class OpenBugsTest(LaunchdTestBase):
                     self.assertFalse(any(c.startswith("  - remove") for c in changes), changes)
                     self.assertFalse(self.deploy(raw))
                     self.assertTrue(os.path.exists(self.agent_path("web")))
-                    self.assertIn("org.example.web", self.state["launchd"]["services"])
+                    self.assertIn("org.example.web", self.state["launchd"])
         self.assertEqual(self.fake.verbs("bootout"), [])
         self.assertTrue(self.deploy(self.cfg(None)))
         self.assertFalse(os.path.exists(self.agent_path("web")))
@@ -2495,7 +2491,7 @@ class OpenBugsTest(LaunchdTestBase):
         self.assertEqual(self.fake.verbs("bootout"), [])
 
     def test_cli_passes_non_mapping_section_through(self):
-        state = {"launchd": {"services": {"org.example.web": {"domain": "user"}}}}
+        state = {"launchd": {"org.example.web": {"domain": "user"}}}
         with (
             mock.patch.object(cli, "load_json", return_value=state),
             mock.patch.object(cli, "migrate_state_file"),
@@ -2640,7 +2636,7 @@ class OpenBugsTest(LaunchdTestBase):
         self.assertFalse(self.deploy(raw))
         self.assertFalse(os.path.exists(self.daemon_path("d")))
         self.assertEqual(self.fake.verbs("bootout") + self.fake.verbs("bootstrap"), [])
-        self.assertNotIn("hash", self.state["launchd"]["services"].get("org.example.d", {}) or {})
+        self.assertNotIn("hash", self.state["launchd"].get("org.example.d", {}) or {})
 
         self.fake.fail_tools.clear()
         self.assertTrue(self.deploy(self.daemon_cfg(workingDirectory=wd, disabled=True)))
@@ -2754,7 +2750,7 @@ class DisabledLogDirTest(LaunchdTestBase):
 
     def test_disabled_daemon_is_stopped_although_its_log_dir_is_not_root_only(self):
         self.running_daemon_with_user_owned_logs()
-        before = self.state["launchd"]["services"][self.LABEL]["hash"]
+        before = self.state["launchd"][self.LABEL]["hash"]
         raw = self.daemon_cfg(disabled=True)
         changes = self.diff(raw)
         self.assertIn("not root-only", " ".join(changes))
@@ -2763,7 +2759,7 @@ class DisabledLogDirTest(LaunchdTestBase):
         self.assertNotIn(self.LABEL, self.fake.loaded)
         self.assertIn(self.LABEL, self.fake.disabled)
         self.no_writes()
-        entry = self.state["launchd"]["services"][self.LABEL]
+        entry = self.state["launchd"][self.LABEL]
         self.assertEqual((entry["hash"], entry["disabled"]), (before, True))
         self.assertEqual(self.diff(raw), [c for c in changes if not c.startswith("  ~")])
         self.assertTrue(self.deploy(raw))
@@ -2777,7 +2773,7 @@ class DisabledLogDirTest(LaunchdTestBase):
         self.assertTrue(self.deploy(raw))
         self.assertNotIn("org.example.old", self.fake.loaded)
         self.assertFalse(os.path.exists(self.daemon_path("old")))
-        self.assertNotIn("org.example.old", self.state["launchd"]["services"])
+        self.assertNotIn("org.example.old", self.state["launchd"])
         changes = self.diff(raw)
         self.assertFalse([c for c in changes if c.startswith(("  ! held", "  ~", "  -"))], changes)
         self.assertTrue(self.deploy(raw))
@@ -2844,7 +2840,7 @@ class DisabledLogDirTest(LaunchdTestBase):
         self.assertEqual(self.fake.system_calls, [])
         self.assertIn(self.LABEL, self.fake.loaded)
         self.assertNotIn(self.LABEL, self.fake.disabled)
-        self.assertNotIn(self.LABEL, (self.state.get("launchd") or {}).get("services") or {})
+        self.assertNotIn(self.LABEL, self.state.get("launchd") or {})
 
     def test_identical_untracked_plist_is_stopped(self):
         raw = self.daemon_cfg(disabled=True)
@@ -2854,13 +2850,13 @@ class DisabledLogDirTest(LaunchdTestBase):
         self.assertNotIn(self.LABEL, self.fake.loaded)
         self.assertIn(self.LABEL, self.fake.disabled)
         self.no_writes()
-        entry = self.state["launchd"]["services"][self.LABEL]
+        entry = self.state["launchd"][self.LABEL]
         self.assertEqual(entry["disabled"], True)
         self.assertIsNotNone(entry["hash"])
         self.assertTrue(self.deploy(self.cfg(daemons={})))
         self.assertNotIn(self.LABEL, self.fake.disabled)
         self.assertFalse(os.path.exists(self.daemon_path("d")))
-        self.assertEqual(self.state["launchd"]["services"], {})
+        self.assertEqual(self.state["launchd"], {})
 
     def test_identical_plist_swapped_before_the_stop_is_left_alone(self):
         raw = self.daemon_cfg(disabled=True)
@@ -2874,7 +2870,7 @@ class DisabledLogDirTest(LaunchdTestBase):
         self.assertFalse(launchd.apply(settings, p, self.state, self.env))
         self.assertEqual(self.changing_launchctl(), [])
         self.assertIn(self.LABEL, self.fake.loaded)
-        self.assertNotIn(self.LABEL, self.state["launchd"]["services"])
+        self.assertNotIn(self.LABEL, self.state["launchd"])
 
     def test_plist_swapped_for_a_foreign_one_after_planning_is_not_stopped(self):
         raw = self.daemon_cfg(disabled=True)
@@ -2971,7 +2967,7 @@ class CliGatingTest(unittest.TestCase):
         self._deploy({}, {}).assert_not_called()
 
     def test_runs_when_only_state_remains(self):
-        state = {"launchd": {"services": {"org.example.web": {"domain": "user"}}}}
+        state = {"launchd": {"org.example.web": {"domain": "user"}}}
         self._deploy({}, state).assert_called_once()
 
     def test_runs_when_configured(self):
@@ -2999,13 +2995,13 @@ class CliStatusTest(unittest.TestCase):
         save.assert_not_called()
 
     def test_status_as_root_reads_only_the_root_records(self):
-        user = {"version": 2, "launchd": {"services": {"u": {}}}}
-        root = {"launchd": {"services": {"r": {}}}}
+        user = {"version": 3, "launchd": {"u": {}}}
+        root = {"launchd": {"r": {}}}
         with (
             mock.patch.object(cli, "_invoker", return_value=SimpleNamespace(root=True)),
             mock.patch.object(cli, "_load_merged_config", return_value={"stateFile": "/u/s.json"}),
             mock.patch("tools.state.os.path.isfile", return_value=True),
-            mock.patch.object(cli, "load_json", return_value={**user, "root": root}) as load,
+            mock.patch.object(cli, "load_json", return_value={**user, "system": root}) as load,
             mock.patch.object(cli, "status_rows", return_value=[]) as rows,
         ):
             result = CliRunner().invoke(cli.main, ["status"])

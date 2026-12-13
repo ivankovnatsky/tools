@@ -153,7 +153,7 @@ def plan_installs(packages: Dict, paths: Dict, state: Dict, update: bool = False
             actions.append((pkg, "install"))
         elif context_changed:
             actions.append((pkg, "relocate"))
-        elif version_changed(pkg, pkg_info, state, "go"):
+        elif version_changed(pkg, pkg_info, state.get("go", {}).get("packages", {})):
             actions.append((pkg, "update"))
         elif (
             go_bin

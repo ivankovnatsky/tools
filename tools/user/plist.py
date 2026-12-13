@@ -167,7 +167,7 @@ def _load(path: str) -> Tuple[dict, plistlib.PlistFormat]:
 
 
 def _managed(state: Dict) -> Dict:
-    return (state.get("plist") or {}).get("managed") or {}
+    return state.get("plist") or {}
 
 
 def plan(spec: Dict, state: Optional[Dict] = None) -> Dict[str, list]:
@@ -303,7 +303,7 @@ def install_plist(
         log(f"plist: {err}", Color.RED)
     for path in p["missing"]:
         log(f"plist: {path} does not exist yet; skipping", Color.YELLOW)
-    managed = state.setdefault("plist", {}).setdefault("managed", {})
+    managed = state.setdefault("plist", {})
 
     for path in sorted(set(p["set"]) | set(p["restore"])):
         changes = p["set"].get(path, [])

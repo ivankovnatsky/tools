@@ -255,7 +255,7 @@ class WiringTest(unittest.TestCase):
         self.assertIsInstance(inst.call_args.args[1], dict)
 
     def test_deploy_runs_on_state_alone(self):
-        state = {"plist": {"managed": {"/tmp/x.plist": {"k": {"prior": None}}}}}
+        state = {"plist": {"/tmp/x.plist": {"k": {"prior": None}}}}
         inst = self._deploy({}, state)
         inst.assert_called_once()
         self.assertIsNone(inst.call_args.args[0])

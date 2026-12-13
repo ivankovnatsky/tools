@@ -13,6 +13,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 from tools import fsutil, util
 from tools.log import Color, log
+from tools.state import ROOT_KEY
 from tools.user import git_repos, sops, templates
 
 
@@ -184,7 +185,7 @@ def _link_owned_paths(links_raw, skills_raw, state: Dict, config_dir: str):
     link_paths: Dict[str, str] = {}
     trees: Dict[str, str] = {}
     pointee = "the target of a symlink managed by links"
-    for path, record in (state.get("links", {}).get("installed", {}) or {}).items():
+    for path, record in (state.get("links") or {}).items():
         link_paths[_norm(path)] = "links"
         source = record.get("source") if isinstance(record, dict) else None
         if isinstance(source, str) and source:
@@ -223,7 +224,7 @@ def _movable():
 
     return {
         "files": (lambda st: st.setdefault("files", {}), files),
-        "fetch": (lambda st: st.setdefault("fetch", {}).setdefault("installed", {}), fetch),
+        "fetch": (lambda st: st.setdefault("fetch", {}), fetch),
         "sops": (lambda st: st.setdefault("sops", {}).setdefault("installed", {}), sops),
         "templates": (
             lambda st: st.setdefault("templates", {}).setdefault("installed", {}),
@@ -392,7 +393,7 @@ def ownership_conflicts(
 
     for path in fetch.targets(fetch_raw):
         claim(path, "fetch")
-    for path in state.get("fetch", {}).get("installed", {}) or {}:
+    for path in state.get("fetch") or {}:
         claim(path, "fetch")
     exact = {
         spelled[path]: "claimed by " + " and ".join(sorted(sections))
@@ -477,11 +478,11 @@ def paths_in_repos(git_repos_raw, sops_raw, templates_raw) -> Set[str]:
 
 def _lookup_records(state: Dict, system: bool, user_state: Optional[Dict]) -> Dict:
     """sops records that vouch for a generated secret a template reads from disk: this
-    run's, plus the other run's (root's live under `root` in the user's state)."""
+    run's, plus the other run's (root's live under `system` in the user's state)."""
     if system:
         other = user_state or {}
     else:
-        other = state.get("root") if isinstance(state.get("root"), dict) else {}
+        other = state.get(ROOT_KEY) if isinstance(state.get(ROOT_KEY), dict) else {}
     return {**_installed(other, "sops"), **_installed(state, "sops")}
 
 
@@ -1109,13 +1110,13 @@ def files_targets(entries, config_dir: str) -> List[str]:
 
 def rendered_in_state(sops_raw, templates_raw, state: Dict) -> bool:
     """Every configured secret and template is recorded as written and still exists;
-    system paths are judged by root's records (under `root` in the user's state), as
+    system paths are judged by root's records (under `system` in the user's state), as
     the user may not be able to see them."""
     parsed = sops.parse_sops(sops_raw)
     tmpls, errors = templates.parse_templates(templates_raw or {}, *parsed.secrets_dir())
     if parsed.errors or errors:
         return False
-    root = state.get("root") if isinstance(state.get("root"), dict) else {}
+    root = state.get(ROOT_KEY) if isinstance(state.get(ROOT_KEY), dict) else {}
     for section, paths in (
         ("sops", [s.path for s in parsed.secrets]),
         ("templates", [t.target for t in tmpls if not t.skip]),
@@ -1133,7 +1134,7 @@ def system_rendered(sops_raw, templates_raw, state: Dict) -> bool:
     """Root's records (in the user's ``state``) hold every declared system path."""
     parsed = sops.parse_sops(sops_raw)
     tmpls, _errors = templates.parse_templates(templates_raw or {}, *parsed.secrets_dir())
-    root = state.get("root") if isinstance(state.get("root"), dict) else {}
+    root = state.get(ROOT_KEY) if isinstance(state.get(ROOT_KEY), dict) else {}
     return all(
         p in _installed(root, section)
         for section, paths in (

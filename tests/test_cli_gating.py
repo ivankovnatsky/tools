@@ -97,7 +97,7 @@ class DeployGatingTest(unittest.TestCase):
         npm.assert_not_called()
 
     def test_pi_runs_when_state_has_packages(self):
-        state = {"pi": {"packages": {"x": {"installed": True}}}}
+        state = {"pi": {"x": {"installed": True}}}
         with mock.patch.object(cli, "install_pi_packages", return_value=True) as pi_mock:
             self._deploy({}, state)
 
@@ -112,7 +112,7 @@ class DeployGatingTest(unittest.TestCase):
     def test_git_repos_runs_when_only_state_remains(self):
         # Dropping the last entry from config must still reconcile, or the
         # state is orphaned and cleanup never happens.
-        state = {"gitRepos": {"installed": ["~/repo"]}}
+        state = {"gitRepos": ["~/repo"]}
         with mock.patch.object(cli, "install_git_repos", return_value=True) as repos:
             self._deploy({}, state)
 
@@ -170,7 +170,7 @@ class DeployGatingTest(unittest.TestCase):
         self.assertEqual(ld.call_args.kwargs["secrets_dir"], "/state/secrets")
 
     def test_section_failure_propagates(self):
-        state = {"gitRepos": {"installed": ["~/repo"]}}
+        state = {"gitRepos": ["~/repo"]}
         with mock.patch.object(cli, "install_git_repos", return_value=False):
             self.assertFalse(self._deploy({}, state))
 
@@ -264,11 +264,11 @@ class DeployGatingTest(unittest.TestCase):
         "uv": {"packages": {"zz": {"installed": True}}},
         "go": {"packages": {"zz": {"installed": True}}},
         "files": {"/tmp/zz": {"hash": "h"}},
-        "links": {"installed": {"/tmp/zz": {}}},
+        "links": {"/tmp/zz": {}},
         "skills": {"installed": {"zz": {}}},
-        "gitRepos": {"installed": ["/tmp/zz"]},
+        "gitRepos": ["/tmp/zz"],
         "brew": {"casks": ["zz"]},
-        "launchd": {"services": {"zz": {}}},
+        "launchd": {"zz": {}},
         "dock": {"sections": {"persistent-apps": {}}},
         "defaults": {"managed": {"user": {"zz": {"k": {}}}}},
         "mgmt": {"arr": {}},
@@ -980,7 +980,7 @@ class SudoDeployTest(RootInvocation, unittest.TestCase):
         self.assertEqual(
             self.ops[0].calls[:3], [("initgroups", "me", 20), ("setgid", 20), ("setuid", 501)]
         )
-        self.assertIn("root", cli.load_json(self.user_state))
+        self.assertIn("system", cli.load_json(self.user_state))
         self.assertTrue(os.path.exists(self.user_state))
         self.assertEqual({e[2] for e in self.events if e[0] == "load"}, {"/Users/me"})
 
@@ -1243,7 +1243,7 @@ class SudoDeployTest(RootInvocation, unittest.TestCase):
             self.steps(),
             [("drop", 501), ("install_brew_packages", 501), ("install_brew_packages", 501)],
         )
-        self.assertNotIn("root", cli.load_json(self.user_state))
+        self.assertNotIn("system", cli.load_json(self.user_state))
 
         self.events.clear()
         result = self.run_cli(["deploy", "--approve", "--scope", "launchd"])

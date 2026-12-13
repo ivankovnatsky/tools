@@ -171,7 +171,7 @@ class SectionMoveTest(unittest.TestCase):
         moved = secrets_flow.move_between_sections(state, fetch_raw={self.target: url})
         self.assertEqual(moved, [f"{self.target} (files -> fetch)"])
         self.assertNotIn(self.target, state["files"])
-        record = state["fetch"]["installed"][self.target]
+        record = state["fetch"][self.target]
         self.assertNotIn("hash", record)
         self.assertTrue(fsutil.matches_fingerprint(self.target, record))
         moved = self.move(state, templates=self.tmpl_cfg())

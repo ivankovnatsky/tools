@@ -12,6 +12,7 @@ from tools.log import Color, log
 from tools.mgmt import diff_mgmt
 from tools.mgmt import has_records as mgmt_has_records
 from tools.mgmt import has_work as mgmt_has_work
+from tools.state import ROOT_KEY
 from tools.user import bun as bun_section
 from tools.user import cargo as cargo_section
 from tools.user import git_repos as git_repos_section
@@ -636,7 +637,6 @@ def show_diff(
     With ``update``, also what `deploy --update` upgrades, pulls, refetches and reruns.
     """
     from tools.state import (
-        ROOT_KEY,
         load_json,
         migrate_state_schema,
         root_records,
@@ -764,7 +764,7 @@ def show_diff(
                 sections.append(("cargo", changes))
 
     if "pi" in active and not _bad_section("pi", config, sections):
-        if config.get("pi", {}).get("packages") or state.get("pi", {}).get("packages"):
+        if config.get("pi", {}).get("packages") or state.get("pi"):
             pi_packages = config.get("pi", {}).get("packages", {})
             changes = _bad_packages("pi", pi_packages) or _diff_pi(
                 package_entries("pi", pi_packages)[0], paths, state
@@ -852,9 +852,7 @@ def show_diff(
     # Gate on state too: dropping the whole gitRepos block is exactly the
     # case where deploy trashes every tracked checkout — that must never be
     # invisible in the preview.
-    if "gitRepos" in active and (
-        config.get("gitRepos") or state.get("gitRepos", {}).get("installed")
-    ):
+    if "gitRepos" in active and (config.get("gitRepos") or state.get("gitRepos")):
         changes = _diff_git_repos(config.get("gitRepos") or {}, state, update)
         if changes:
             sections.append(("gitRepos", changes))
@@ -914,7 +912,7 @@ def show_diff(
         if changes:
             sections.append(("settingsctl", changes))
 
-    root_state = state.get("root")
+    root_state = state.get(ROOT_KEY)
     if "users" in active and users_has_work(config.get("users"), root_state):
         changes = diff_users(config.get("users"), root_state)
         if changes:

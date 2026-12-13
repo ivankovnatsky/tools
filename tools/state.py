@@ -8,7 +8,7 @@ from typing import Dict, Iterator, Optional
 
 from tools.log import Color, log
 
-STATE_VERSION = 2
+STATE_VERSION = 3
 
 # Sections whose entries are deletion authority under the ownership model.
 # Before v2 they recorded the *desired config* (brew, flatpak) or adopted
@@ -19,6 +19,18 @@ _OWNERSHIP_SECTIONS = {
     "brew": ("brews", "casks", "taps", "masApps"),
     "flatpak": ("packages", "remotes"),
     "ollamaModels": ("installed",),
+}
+
+# Sections whose only key wrapped their records; from v3 the section is the
+# records themselves (a list for gitRepos, a mapping for the rest).
+_FLATTENED_SECTIONS = {
+    "fetch": "installed",
+    "gitRepos": "installed",
+    "ini": "managed",
+    "launchd": "services",
+    "links": "installed",
+    "pi": "packages",
+    "plist": "managed",
 }
 
 
@@ -181,7 +193,9 @@ DEFAULT_STATE_FILE = "~/.local/state/tools/state.json"
 
 # Under sudo, root's records (system files, daemons, system defaults) live under this key
 # of the user's state file.
-ROOT_KEY = "root"
+ROOT_KEY = "system"
+# Before v3 root's records lived under this key.
+_LEGACY_ROOT_KEY = "root"
 
 
 def state_file_path(config: Dict) -> str:
@@ -230,6 +244,8 @@ def migrate_state_schema(state: Dict) -> Dict:
     v1 -> v2: ownership sections are cleared rather than reinterpreted.
     Packages stay installed; they are simply no longer removal candidates
     until this tool installs them itself.
+    v2 -> v3: root's records move from "root" to ROOT_KEY, and single-wrapper
+    sections are flattened (_FLATTENED_SECTIONS), root's included.
     """
     found = state.get("version", 1)
     if found > STATE_VERSION:
@@ -239,13 +255,52 @@ def migrate_state_schema(state: Dict) -> Dict:
             f"State file is version {found} but this tools understands {STATE_VERSION}. "
             "Upgrade tools, or remove the state file to start fresh."
         )
+    if found == STATE_VERSION:
+        return state
+    if _LEGACY_ROOT_KEY in state and ROOT_KEY in state:
+        raise StateFileError(
+            f"State file holds both {_LEGACY_ROOT_KEY!r} and {ROOT_KEY!r}; merge or delete "
+            "one of them in the state file, then run again."
+        )
+    root_key = _LEGACY_ROOT_KEY if _LEGACY_ROOT_KEY in state else ROOT_KEY
+    levels = [state] + [r for r in (state.get(root_key),) if isinstance(r, dict)]
+    # All checked before anything is changed, so a refused state is left as it was.
+    unwrapped = [(r, _unwrapped_sections(r)) for r in levels]
     for section_name, flag in (("npm", "npmrc_created"), ("bun", "bunfig_created")):
         section = state.get(section_name)
         if isinstance(section, dict):
             section.pop(flag, None)
-    if found == STATE_VERSION:
-        return state
+    if found < 2:
+        _release_legacy_ownership(state)
+    for records, sections in unwrapped:
+        records.update(sections)
+    if root_key != ROOT_KEY:
+        state[ROOT_KEY] = state.pop(root_key)
+    state["version"] = STATE_VERSION
+    return state
 
+
+def _unwrapped_sections(records: Dict) -> Dict:
+    """v2 -> v3: `{"links": {"installed": X}}` becomes `{"links": X}`."""
+    unwrapped = {}
+    for name, wrapper in _FLATTENED_SECTIONS.items():
+        section = records.get(name)
+        if not isinstance(section, dict) or wrapper not in section:
+            continue  # already flat (or malformed, which the section reports)
+        extra = sorted(set(section) - {wrapper})
+        if extra:
+            raise StateFileError(
+                f"State section {name} holds {', '.join(map(repr, extra))} beside "
+                f"{wrapper!r}; fix or delete it in the state file, then run again."
+            )
+        value = section[wrapper]
+        if value is None:
+            value = [] if name == "gitRepos" else {}
+        unwrapped[name] = value
+    return unwrapped
+
+
+def _release_legacy_ownership(state: Dict) -> None:
     dropped = []
     for section_name, keys in _OWNERSHIP_SECTIONS.items():
         section = state.get(section_name)
@@ -264,8 +319,6 @@ def migrate_state_schema(state: Dict) -> Dict:
             f"nothing is removed on the strength of legacy data: {', '.join(sorted(dropped))}",
             Color.YELLOW,
         )
-    state["version"] = STATE_VERSION
-    return state
 
 
 def migrate_state_file(state_file: str):

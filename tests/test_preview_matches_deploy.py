@@ -53,7 +53,7 @@ class UpdatePreviewTest(unittest.TestCase):
     def test_pull_of_tracked_checkout(self):
         dest = os.path.join(self.tmp, "repo")
         os.makedirs(os.path.join(dest, ".git"))
-        state = {"gitRepos": {"installed": [dest]}}
+        state = {"gitRepos": [dest]}
         with mock.patch.object(git_repos, "origin_url", return_value="u"):
             self.assertEqual(diff_mod._diff_git_repos({dest: "u"}, state), [])
             self.assertEqual(
@@ -373,7 +373,7 @@ class GitReposTest(unittest.TestCase):
                     side_effect=lambda cmd, env: calls.append(cmd) or (0, "", ""),
                 ),
             ):
-                state = {"gitRepos": {"installed": [dest]}}
+                state = {"gitRepos": [dest]}
                 self.assertEqual(
                     diff_mod._diff_git_repos({dest: "u"}, state), [f"  + clone {dest}"]
                 )
@@ -410,7 +410,7 @@ class GitReposTest(unittest.TestCase):
     def test_tracked_non_checkout_is_reported_without_update(self):
         with tempfile.TemporaryDirectory() as dest:
             open(os.path.join(dest, "other"), "w").close()
-            state = {"gitRepos": {"installed": [dest]}}
+            state = {"gitRepos": [dest]}
             for update in (False, True):
                 with self.subTest(update=update):
                     rows = diff_mod._diff_git_repos({dest: "u"}, state, update)
@@ -422,7 +422,7 @@ class GitReposTest(unittest.TestCase):
 
     def test_tracked_non_checkout_is_released_not_removed(self):
         with tempfile.TemporaryDirectory() as d:
-            state = {"gitRepos": {"installed": [d]}}
+            state = {"gitRepos": [d]}
             self.assertEqual(
                 diff_mod._diff_git_repos({}, state),
                 [f"  ~ release {d} (not a git checkout, left in place)"],
@@ -441,7 +441,7 @@ class GitReposTest(unittest.TestCase):
             plain, unreadable = os.path.join(d, "plain"), os.path.join(d, "unreadable")
             os.makedirs(plain)
             os.makedirs(os.path.join(unreadable, ".git"))
-            state = {"gitRepos": {"installed": [plain, unreadable]}}
+            state = {"gitRepos": [plain, unreadable]}
             # git fails on the checkout: deploy keeps it, and so does the preview.
             failing = lambda cmd, env=None, cwd=None: (128, "", "fatal")  # noqa: E731
             with (
@@ -459,7 +459,7 @@ class GitReposTest(unittest.TestCase):
                     "read it; not removed)",
                 ],
             )
-            self.assertEqual(state["gitRepos"]["installed"], [unreadable])
+            self.assertEqual(state["gitRepos"], [unreadable])
             self.assertTrue(os.path.isdir(plain) and os.path.isdir(unreadable))
 
 

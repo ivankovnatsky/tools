@@ -45,8 +45,8 @@ class PiInstallTest(unittest.TestCase):
 
             self.assertTrue(result)
             self.assertEqual(commands_run, [[str(pi_bin), "install", "npm:pi-antigravity"]])
-            self.assertIn("npm:pi-antigravity", state["pi"]["packages"])
-            self.assertTrue(state["pi"]["packages"]["npm:pi-antigravity"]["installed"])
+            self.assertIn("npm:pi-antigravity", state["pi"])
+            self.assertTrue(state["pi"]["npm:pi-antigravity"]["installed"])
 
     def test_remove_unwanted_package(self):
         commands_run = []
@@ -61,9 +61,7 @@ class PiInstallTest(unittest.TestCase):
             paths = {"piCli": str(pi_bin)}
             state = {
                 "pi": {
-                    "packages": {
-                        "npm:old-pkg": {"installed": True, "version": "latest", "source": ""},
-                    }
+                    "npm:old-pkg": {"installed": True, "version": "latest", "source": ""},
                 }
             }
             packages = {}
@@ -73,7 +71,7 @@ class PiInstallTest(unittest.TestCase):
 
             self.assertTrue(result)
             self.assertEqual(commands_run, [[str(pi_bin), "remove", "npm:old-pkg"]])
-            self.assertNotIn("npm:old-pkg", state["pi"]["packages"])
+            self.assertNotIn("npm:old-pkg", state["pi"])
 
     def test_remove_uses_recorded_source(self):
         commands_run = []
@@ -87,9 +85,7 @@ class PiInstallTest(unittest.TestCase):
             pi_bin.touch()
             state = {
                 "pi": {
-                    "packages": {
-                        "mine": {"installed": True, "version": "latest", "source": "git:x/y"},
-                    }
+                    "mine": {"installed": True, "version": "latest", "source": "git:x/y"},
                 }
             }
             with mock.patch.object(pi_mod, "run_command", fake_run):
@@ -121,9 +117,7 @@ class PiInstallTest(unittest.TestCase):
             paths = {"piCli": str(pi_bin)}
             state = {
                 "pi": {
-                    "packages": {
-                        "npm:pkg": {"installed": True, "version": "1.0.0", "source": ""},
-                    }
+                    "npm:pkg": {"installed": True, "version": "1.0.0", "source": ""},
                 }
             }
             packages = {"npm:pkg": {"version": "2.0.0"}}
@@ -133,7 +127,7 @@ class PiInstallTest(unittest.TestCase):
 
             self.assertTrue(result)
             self.assertEqual(commands_run, [[str(pi_bin), "install", "npm:pkg@2.0.0"]])
-            self.assertEqual(state["pi"]["packages"]["npm:pkg"]["version"], "2.0.0")
+            self.assertEqual(state["pi"]["npm:pkg"]["version"], "2.0.0")
 
     def _failing(self, packages, state):
         commands_run = []
@@ -153,19 +147,19 @@ class PiInstallTest(unittest.TestCase):
     def test_failed_install_is_not_recorded(self):
         state = {}
         self.assertEqual(self._failing({"npm:pkg": {}}, state), [["install", "npm:pkg"]])
-        self.assertNotIn("npm:pkg", state.get("pi", {}).get("packages", {}))
+        self.assertNotIn("npm:pkg", state.get("pi", {}))
 
     def test_failed_update_keeps_old_version(self):
         old = {"installed": True, "version": "1.0.0", "source": ""}
-        state = {"pi": {"packages": {"npm:pkg": dict(old)}}}
+        state = {"pi": {"npm:pkg": dict(old)}}
         commands = self._failing({"npm:pkg": {"version": "2.0.0"}}, state)
         self.assertEqual(commands, [["install", "npm:pkg@2.0.0"]])
-        self.assertEqual(state["pi"]["packages"]["npm:pkg"], old)
+        self.assertEqual(state["pi"]["npm:pkg"], old)
 
     def test_failed_remove_stays_tracked(self):
-        state = {"pi": {"packages": {"npm:old": {"installed": True, "version": "latest"}}}}
+        state = {"pi": {"npm:old": {"installed": True, "version": "latest"}}}
         self.assertEqual(self._failing({}, state), [["remove", "npm:old"]])
-        self.assertIn("npm:old", state["pi"]["packages"])
+        self.assertIn("npm:old", state["pi"])
 
     def test_missing_pi_cli_fails_cleanly(self):
         paths = {"piCli": "/nonexistent/pi"}
@@ -181,12 +175,10 @@ class PiInstallTest(unittest.TestCase):
             paths = {"piCli": str(pi_bin)}
             state = {
                 "pi": {
-                    "packages": {
-                        "npm:pi-antigravity": {
-                            "installed": True,
-                            "version": "latest",
-                            "source": "",
-                        }
+                    "npm:pi-antigravity": {
+                        "installed": True,
+                        "version": "latest",
+                        "source": "",
                     }
                 }
             }
@@ -194,7 +186,7 @@ class PiInstallTest(unittest.TestCase):
             # No commands run because package is already installed and unchanged
             result = install_pi_packages(packages, paths, state)
             self.assertTrue(result)
-            self.assertTrue(state["pi"]["packages"]["npm:pi-antigravity"]["installed"])
+            self.assertTrue(state["pi"]["npm:pi-antigravity"]["installed"])
 
 
 if __name__ == "__main__":

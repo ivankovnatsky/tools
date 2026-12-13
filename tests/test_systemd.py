@@ -2308,7 +2308,7 @@ class WiringTest(unittest.TestCase):
                 mock.patch.object(diff.systemd_section, "diff_systemd", fake_systemd),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
-                save_json(f"{d}/s.json", {"root": {"restartUnits": request}})
+                save_json(f"{d}/s.json", {"system": {"restartUnits": request}})
                 config = {"stateFile": f"{d}/s.json", "systemd": {"user": {}}}
                 diff.show_diff(config, d, ("systemd",))
             if sudo:

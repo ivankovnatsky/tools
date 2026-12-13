@@ -485,20 +485,18 @@ class _Launchd:
         sec = state.get("launchd")
         if sec is None:
             return {}
-        if not isinstance(sec, dict) or not isinstance(sec.get("services", {}), (dict, type(None))):
+        if not isinstance(sec, dict):
             raise _bad_state("launchd")
         labels = {label for _g, _n, label in self._jobs(view)}
-        return {k: v for k, v in (sec.get("services") or {}).items() if k not in labels}
+        return {k: v for k, v in sec.items() if k not in labels}
 
     def hide(self, state, stash):
         if stash:
-            sec = state["launchd"]
-            sec["services"] = {k: v for k, v in sec["services"].items() if k not in stash}
+            state["launchd"] = {k: v for k, v in state["launchd"].items() if k not in stash}
 
     def restore(self, state, stash):
         if stash:
-            sec = state.setdefault("launchd", {})
-            sec["services"] = {**(sec.get("services") or {}), **stash}
+            state["launchd"] = {**(state.get("launchd") or {}), **stash}
 
 
 class _Defaults:

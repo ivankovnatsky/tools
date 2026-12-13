@@ -351,7 +351,7 @@ def plan_installs(
     for pkg, pkg_info in packages.items():
         if pkg not in state_packages:
             actions.append((pkg, "install"))
-        elif version_changed(pkg, pkg_info, state, "uv"):
+        elif version_changed(pkg, pkg_info, state.get("uv", {}).get("packages", {})):
             actions.append((pkg, "update"))
         elif paths.get("uvBin") and binary_missing(pkg_info, paths["uvBin"]):
             actions.append((pkg, "reinstall"))

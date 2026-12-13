@@ -381,9 +381,9 @@ def binary_missing(pkg_info: Dict, bin_dir: str) -> bool:
     return bool(binary) and not os.path.exists(os.path.join(os.path.expanduser(bin_dir), binary))
 
 
-def version_changed(pkg: str, pkg_info, state: Dict, manager: str) -> bool:
-    """Check if declared version, source, or commit differs from state."""
-    pkg_state = state.get(manager, {}).get("packages", {}).get(pkg, {})
+def version_changed(pkg: str, pkg_info, tracked: Dict) -> bool:
+    """Check if declared version, source, or commit differs from its tracked entry."""
+    pkg_state = tracked.get(pkg, {})
     declared_version = get_pkg_version(pkg_info)
     stored_version = pkg_state.get("version", "latest")
     declared_source = get_pkg_source(pkg_info)

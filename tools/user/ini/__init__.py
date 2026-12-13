@@ -224,7 +224,7 @@ def _resolve(name: Optional[str], backends: Dict[str, Backend]):
 
 
 def _managed(state: Dict) -> Dict:
-    return (state.get(SECTION) or {}).get("managed") or {}
+    return state.get(SECTION) or {}
 
 
 def _tracked(managed: Dict):
@@ -368,7 +368,7 @@ def apply(
     success = not p["errors"]
     for err in p["errors"]:
         log(f"{SECTION}: {err}", Color.RED)
-    managed = state.setdefault(SECTION, {}).setdefault("managed", {})
+    managed = state.setdefault(SECTION, {})
     changed = False
 
     for e, name, cur in p["set"]:
