@@ -12,7 +12,7 @@ from unittest import mock
 
 import trash_fake
 
-from tools import cli, mgmt
+from tools import cli, mgmt, selection
 from tools import diff as diff_mod
 
 setUpModule = trash_fake.start
@@ -308,6 +308,23 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(jobs, [])
                 self.assertIn(msg, errors[0][1])
 
+    def test_only_selected_service_is_left_out_but_checked(self):
+        config = {
+            "jellyfin": {"baseUrl": "u", "onlySelected": True},
+            "syncthing": {"baseUrl": "u", "configDir": "/st", "onlySelected": False},
+        }
+        jobs, errors = mgmt.plan(config, "/cfg")
+        self.assertEqual([j.service for j in jobs], ["syncthing"])
+        self.assertEqual(errors, [])
+        for raw, msg in (
+            ({"apiKey": "x", "onlySelected": True}, "inline secret"),
+            ({"baseUrl": "u", "onlySelected": "yes"}, "jellyfin.onlySelected must be"),
+        ):
+            with self.subTest(msg):
+                jobs, errors = mgmt.plan({"jellyfin": raw}, "/cfg")
+                self.assertEqual(jobs, [])
+                self.assertIn(msg, errors[0][1])
+
     def test_malformed_section(self):
         self.assertEqual(mgmt.plan(["x"], "/cfg"), ([], [("mgmt", "mgmt must be a mapping")]))
 
@@ -478,6 +495,72 @@ class RunTest(unittest.TestCase):
         logged = " ".join(str(c.args[0]) for c in log.call_args_list)
         self.assertIn("jellyfin-mgmt: No space left on device", logged)
         self.assertEqual(len(self.calls("syncthing")), 1)
+
+
+class OnlyTest(unittest.TestCase):
+    setUp = RunTest.setUp
+    calls = RunTest.calls
+
+    def config(self):
+        return {
+            "stateFile": f"{self.tmp}/state.json",
+            "mgmt": {
+                "jellyfin": {"baseUrl": "u"},
+                "nextdns": {
+                    "onlySelected": True,
+                    "profiles": {"a": {"profileFile": "/p"}, "b": {"profileFile": "/p"}},
+                },
+            },
+        }
+
+    def deploy(self, *only):
+        parsed = selection.parse(only)
+        config = self.config()
+        self.assertEqual(selection.unmatched(parsed, config, self.tmp), [])
+        with mock.patch("tools.mgmt.log"):
+            scope = selection.combine(() if parsed else ("mgmt",), parsed)
+            return cli._deploy(config, self.tmp, scope, only=parsed)
+
+    def test_whole_section_skips_only_selected_service(self):
+        self.assertTrue(self.deploy())
+        self.assertEqual(len(self.calls("jellyfin")), 1)
+        self.assertEqual(self.calls("nextdns"), [])
+
+    def test_only_runs_the_selected_service(self):
+        self.assertTrue(self.deploy("mgmt:nextdns"))
+        self.assertEqual(len(self.calls("nextdns")), 2)
+        self.assertEqual(self.calls("jellyfin"), [])
+        self.assertTrue(self.deploy("mgmt:jellyfin"))
+        self.assertEqual(len(self.calls("jellyfin")), 1)
+        self.assertEqual(len(self.calls("nextdns")), 2)
+
+    def test_diff_with_only(self):
+        parsed = selection.parse(["mgmt:nextdns"])
+        with mock.patch.dict(os.environ, {"FAKE_EXIT_NEXTDNS": "10"}):
+            with mock.patch.object(diff_mod, "log"):
+                self.assertFalse(
+                    diff_mod.show_diff(self.config(), self.tmp, ("mgmt",), only=parsed)
+                )
+        self.assertEqual(len(self.calls("nextdns")), 2)
+        self.assertEqual(self.calls("jellyfin"), [])
+
+    def test_null_service_refuses_any_narrowed_mgmt_run(self):
+        config = self.config()
+        config["mgmt"]["syncthing"] = None
+        for name in ("syncthing", "nextdns"):
+            with self.subTest(name):
+                errors = selection.unmatched({"mgmt": frozenset({name})}, config, self.tmp)
+                self.assertEqual(len(errors), 1)
+                self.assertIn("fix the mgmt config first: mgmt.syncthing", errors[0])
+
+    def test_unknown_service_is_unmatched(self):
+        config = self.config()
+        for name, cfg in (("arr", config), ("nextdns", {})):
+            with self.subTest(name):
+                self.assertEqual(
+                    selection.unmatched({"mgmt": frozenset({name})}, cfg, self.tmp),
+                    [f"--only mgmt:{name}: no such item in the mgmt config"],
+                )
 
 
 class GatingTest(unittest.TestCase):

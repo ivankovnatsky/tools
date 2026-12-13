@@ -25,6 +25,9 @@ _EXPAND_KEYS = {"workPath", "forgejoBin"}
 
 ARR_APPS = ("radarr", "sonarr", "lidarr", "prowlarr")
 
+# A service with `onlySelected: true` runs only when named with `--only mgmt:<service>`.
+ONLY_SELECTED = "onlySelected"
+
 
 class MgmtError(Exception):
     """A service's config cannot be turned into a package run."""
@@ -242,7 +245,8 @@ def has_work(config) -> bool:
 
 
 def plan(config, base_dir: Optional[str]) -> Tuple[List[Job], List[Tuple[str, str]]]:
-    """Jobs for every configured service, and (service, error) for those that can't run."""
+    """Jobs for every configured service but `onlySelected` ones, and (service, error)
+    for those that can't run, `onlySelected` ones included."""
     if not isinstance(config, dict):
         return [], [("mgmt", "mgmt must be a mapping")]
     jobs: List[Job] = []
@@ -254,7 +258,13 @@ def plan(config, base_dir: Optional[str]) -> Tuple[List[Job], List[Tuple[str, st
             errors.append((str(name), f"unknown service {name!r}"))
             continue
         try:
-            jobs += SERVICES[name](_mapping(raw, name), base_dir)
+            raw = dict(_mapping(raw, name))
+            only_selected = raw.pop(ONLY_SELECTED, False)
+            if not isinstance(only_selected, bool):
+                raise MgmtError(f"{name}.{ONLY_SELECTED} must be true or false")
+            service_jobs = SERVICES[name](raw, base_dir)
+            if not only_selected:
+                jobs += service_jobs
         except (MgmtError, KeyError, TypeError, AttributeError) as e:
             errors.append((name, str(e) if isinstance(e, MgmtError) else f"bad config: {e!r}"))
     return jobs, errors

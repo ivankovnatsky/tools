@@ -106,12 +106,15 @@ directory.
 | `templates` | a template name |
 | `launchd` | an agent or daemon name, or its label |
 | `defaults` | a domain, in every scope that declares it |
+| `mgmt` | a service (`nextdns`, `arr`, ...) |
 
 - Only the selected items run; with `--only` alone the run covers just the
   named sections. `--scope X` and `--only X:...` for the same section is an
   error, as is an unknown section, a section not listed above, or a name that
   matches nothing in config.
-- A narrowed run never removes anything. Every other item of the section is
+- A narrowed run never removes anything, except that a selected `mgmt`
+  service syncs fully, so its package still deletes remote items its config
+  no longer lists. Every other item of the section is
   left alone: not removed, restored, moved aside, restarted or forgotten, and
   its state record is kept as it is. `brew` `onActivation.cleanup`,
   moves between `files`/`sops`/`templates`/`fetch`, a `defaults` key dropped
@@ -1664,6 +1667,10 @@ module builds it, and deploy runs:
   arr's masked secrets (passwords, API keys) can't be compared, so they are
   re-sent on every deploy without counting as pending.
 - A config error or a failing package fails that service; the others still run.
+- `onlySelected: true` on a service leaves it out of whole-section runs
+  (`tools deploy`, `--scope mgmt`); it runs only with `--only mgmt:<service>`,
+  e.g. from a login-only launchd agent while a periodic one runs the rest. Its
+  config is still checked in every run.
 - What each service creates, updates or deletes is the package's behaviour;
   see its source.
 

@@ -10,8 +10,10 @@ import copy
 import os
 from typing import Dict, FrozenSet, List, Tuple
 
-from tools.config import SECTIONS
+from tools.config import SECTIONS, null_section_errors
 from tools.fsutil import canonical_path
+from tools.mgmt import ONLY_SELECTED
+from tools.mgmt import plan as mgmt_plan
 from tools.user import defaults as defaults_section
 from tools.user import launchd as launchd_section
 from tools.user import sops as sops_section
@@ -20,7 +22,7 @@ from tools.user.brew import _moves, _normalize_tap, _resolve_renames, entry_name
 from tools.user.files import _resolve_entries, declared_hooks
 from tools.user.secrets_flow import template_hooks
 
-SUPPORTED = ("brew", "defaults", "files", "launchd", "npm", "templates", "uv")
+SUPPORTED = ("brew", "defaults", "files", "launchd", "mgmt", "npm", "templates", "uv")
 
 Only = Dict[str, FrozenSet[str]]
 
@@ -568,11 +570,43 @@ class _Defaults:
                     restart.setdefault(scope, {})[ident] = procs
 
 
+class _Mgmt:
+    """Services by name. mgmt keeps no state, so nothing is set aside."""
+
+    def errors(self, raw, ctx):
+        if raw is None:
+            return []
+        nulls = null_section_errors({"mgmt": raw}).get("mgmt", [])
+        return nulls + [f"{name}: {msg}" for name, msg in mgmt_plan(raw, ctx.config_dir)[1]]
+
+    def unmatched(self, raw, names, ctx):
+        return names - {k for k, v in _dict(raw).items() if v is not None}
+
+    def config(self, raw, names, ctx):
+        return {
+            k: {key: val for key, val in v.items() if key != ONLY_SELECTED}
+            if isinstance(v, dict)
+            else v
+            for k, v in _dict(raw).items()
+            if k in names
+        }
+
+    def split(self, state, view, ctx):
+        return {}
+
+    def hide(self, state, stash):
+        pass
+
+    def restore(self, state, stash):
+        pass
+
+
 _SECTIONS = {
     "brew": _Brew(),
     "defaults": _Defaults(),
     "files": _Files(),
     "launchd": _Launchd(),
+    "mgmt": _Mgmt(),
     "npm": _Packages("npm", "prefix", lambda paths: paths.get("npmBin")),
     "templates": _Templates(),
     "uv": _Packages(

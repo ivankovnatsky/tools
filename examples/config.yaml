@@ -308,6 +308,7 @@ mgmt:
         automaticRefreshIntervalDays: 7
 
   nextdns:
+    onlySelected: true # any service: left out of whole runs; runs with --only mgmt:nextdns
     profiles:
       home:
         profileFile: nextdns/profile.json # relative to the first --config path
