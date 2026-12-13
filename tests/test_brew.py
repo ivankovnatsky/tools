@@ -561,7 +561,12 @@ class BrewOptionsTest(unittest.TestCase):
     def test_installs_never_upgrade_without_update(self):
         _, fake = self._run({"brews": ["a"]}, {})
         self.assertEqual(fake.envs[0]["HOMEBREW_NO_INSTALL_UPGRADE"], "1")
-        self.assertEqual(fake.envs[0]["HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK"], "1")
+
+    def test_installs_keep_homebrew_dependents_check(self):
+        with mock.patch.dict(brew.os.environ, {}, clear=False):
+            brew.os.environ.pop("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", None)
+            _, fake = self._run({"brews": ["a"]}, {})
+        self.assertNotIn("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", fake.envs[0])
 
     def test_tracked_packages_are_upgraded_only_with_update(self):
         config = {"brews": ["a", "new"], "casks": ["c"]}
@@ -1709,6 +1714,32 @@ class BrewRestartUnitsTest(unittest.TestCase):
         result, state, _ = self._upgrade("forgejo 1.0\n", "forgejo 1.1\n", fail=("upgrade",))
         self.assertFalse(result)
         self.assertEqual(self.owed(state), ["brew/brews/forgejo"])
+
+    def _install_new(self, before, after):
+        versions = iter([before, after])
+        calls = []
+
+        def fake_run(cmd, env=None, cwd=None):
+            calls.append(cmd)
+            if cmd[1:4] == ["list", "--formula", "--versions"]:
+                return 0, next(versions), ""
+            return 0, "", ""
+
+        state = _state(brews=["forgejo"])
+        self.assertTrue(self._run({"brews": self.CONFIG["brews"]}, state, fake_run))
+        return state, calls
+
+    def test_install_owes_restart_of_tracked_brew_it_upgraded(self):
+        state, calls = self._install_new("forgejo 1.0\n", "forgejo 1.1\n")
+        self.assertIn(["/brew", "install", "jq"], calls)
+        self.assertEqual(
+            [c for c in calls if c[1] == "list"],
+            [["/brew", "list", "--formula", "--versions", "forgejo"]] * 2,
+        )
+        self.assertEqual(self.owed(state), ["brew/brews/forgejo"])
+
+        state, _ = self._install_new("forgejo 1.1\n", "forgejo 1.1\n")
+        self.assertNotIn("restartUnits", state)
 
     def test_upgrade_without_units_queries_no_versions(self):
         calls = []

@@ -867,10 +867,15 @@ brew:
 
 `autoUpdate` only controls Homebrew's metadata refresh (`brew update`) before a
 brew command; it never upgrades installed packages. Without `deploy --update`,
-every brew command runs with `HOMEBREW_NO_INSTALL_UPGRADE=1` and
-`HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1`, so installing a package does not
-upgrade one already installed or its dependents (Homebrew still upgrades an
-outdated dependency the new package requires). `environment` can override both.
+every brew command runs with `HOMEBREW_NO_INSTALL_UPGRADE=1`, so installing a
+package does not upgrade one already installed. Homebrew still upgrades an
+outdated dependency the new package requires, and then upgrades the installed
+dependents of that dependency that are outdated and reinstalls those with broken
+linkage, `--only` runs included; tracked brews whose version changed this way
+owe their `restartUnits`. Not caught, so restart those units by hand: brews
+outside an `--only` selection, dependents upgraded by `--only --update`, cask
+installs, and a reinstall that keeps the same version. `environment` can
+override this.
 With `--update`, `brew upgrade` runs on the tracked formulae and casks and
 `mas upgrade` on the tracked App Store apps.
 

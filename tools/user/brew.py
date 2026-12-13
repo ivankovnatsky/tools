@@ -448,10 +448,9 @@ def _brew_env(brew: str, spec: BrewSpec, update: bool = False) -> Dict[str, str]
     env = os.environ.copy()
     env["PATH"] = f"{os.path.dirname(brew)}:{env.get('PATH', '')}"
     if not update:
-        # `brew install` otherwise upgrades an already-installed target and
-        # the installed dependents of anything it upgrades.
+        # Leaves Homebrew's dependents check on: an outdated dependency a new
+        # package pulls in would otherwise break installed dependents' linkage.
         env["HOMEBREW_NO_INSTALL_UPGRADE"] = "1"
-        env["HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK"] = "1"
     if spec.auto_update is False:
         env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
     elif spec.auto_update:
@@ -1100,8 +1099,17 @@ def _reconcile(spec: BrewSpec, state: dict, update: bool, phase: str | None) -> 
     # --- Installs ---
     brews_to_install = [n for n in plan["brews_install"] if n not in blocked["brews"]]
     if brews_to_install:
+        # Homebrew's dependents check can upgrade or reinstall tracked brews too.
+        watched = sorted(n for n in inst_brews - set(brews_to_install) if spec.brew_units.get(n))
+        before = _versions(brew, env, "--formula", watched) if watched else {}
         log(f"Installing formulae: {', '.join(brews_to_install)}", Color.GREEN)
         rc, _, stderr = run_command([brew, "install"] + brews_to_install, env)
+        after = _versions(brew, env, "--formula", watched) if watched else {}
+        if before is None or after is None:
+            changed = watched
+        else:
+            changed = [n for n in watched if _version(before, n) != _version(after, n)]
+        _owe(state, spec.brew_units, "brews", changed)
         if rc != 0:
             log(f"Failed to install formulae: {stderr}", Color.RED)
             success = False

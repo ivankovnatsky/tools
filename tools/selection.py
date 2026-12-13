@@ -185,13 +185,6 @@ class _Brew:
                 **trust,
                 "taps": [t for t in trust["taps"] if _normalize_tap(str(t)) in taps],
             }
-        environment = raw.get("environment")
-        if environment is None or isinstance(environment, dict):
-            # `brew upgrade` otherwise also upgrades installed dependents.
-            out["environment"] = {
-                **(environment or {}),
-                "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "1",
-            }
         on_activation = raw.get("onActivation")
         if isinstance(on_activation, dict):
             # cleanup removes everything installed and not declared.

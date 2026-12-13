@@ -277,7 +277,7 @@ class DeployTest(unittest.TestCase):
                 self.assertEqual(state[key], value)
         self.assertEqual(state["brews"], ["gone", "kept", "new"])
 
-        # A narrowed upgrade leaves installed dependents (unselected) alone.
+        # A narrowed upgrade keeps Homebrew's dependents check.
         with (
             mock.patch.object(brew_mod.sys, "platform", "darwin"),
             mock.patch.object(brew_mod, "_brew_bin", return_value="/brew"),
@@ -286,7 +286,7 @@ class DeployTest(unittest.TestCase):
             self.assertTrue(self.deploy(config, only, update=True))
         upgrade = [c for c in run.call_args_list if c.args[0][1] == "upgrade"]
         self.assertEqual([c.args[0][1:] for c in upgrade], [["upgrade", "--formula", "new"]])
-        self.assertEqual(upgrade[0].args[1]["HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK"], "1")
+        self.assertNotIn("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", upgrade[0].args[1])
 
     def test_brew_rename_of_a_dropped_name_is_adopted(self):
         def fake_run(cmd, env=None, cwd=None):
