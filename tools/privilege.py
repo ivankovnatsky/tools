@@ -431,15 +431,17 @@ def run_as_user(inv: Invoker, fn: Callable[[], int]) -> int:
     # Ctrl-C reaches the child too. The parent only notes it, waits for the child to
     # finish, then raises: it never returns or reads the child's output while it runs.
     interrupts = []
-    previous = signal.signal(signal.SIGINT, lambda *_: interrupts.append(True))
+    previous = signal.getsignal(signal.SIGINT)
     if previous is None:
         previous = signal.SIG_DFL
+    if previous is not signal.SIG_IGN:
+        signal.signal(signal.SIGINT, lambda *_: interrupts.append(True))
     try:
         pid = os.fork()
         if pid == 0:
-            signal.signal(signal.SIGINT, previous)
             code = 1
             try:
+                signal.signal(signal.SIGINT, previous)
                 code = as_user(inv, fn)
             finally:
                 sys.stdout.flush()
