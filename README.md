@@ -74,7 +74,7 @@ tools validate CONFIG... [--platform darwin|linux] [--config-dir DIR]          #
 Sections: `bun`, `npm`, `uv`, `go`, `cargo`, `pi`, `mcp`, `curlShell`, `gitRepos`,
 `sops`, `templates`, `files`, `fetch`, `env`, `skills`, `links`, `brew`,
 `ollamaModels`, `flatpak`, `pacman`, `settingsctl`, `users`, `plist`, `ini`,
-`launchd`, `systemd`, `defaults`, `dock`, `mgmt`, `nixDarwin`.
+`launchd`, `systemd`, `defaults`, `dock`, `mgmt`.
 
 ### Validate
 
@@ -147,7 +147,7 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
   config resolution, the user's state file, `HOME`/`USER`/`LOGNAME`/`SHELL`
   from the user's account, no `TMPDIR` or `SUDO_*` variables.
 - Then, as root, in this order (`ROOT_SECTIONS` in `tools/privilege.py`):
-  `nixDarwin`, `pacman`, `files` entries the user cannot write, `users` login shells,
+  `pacman`, `files` entries the user cannot write, `users` login shells,
   `sops` secrets and `templates` the user cannot write, `settingsctl` host
   settings, then those files' and templates' `onChange` hooks, then
   `launchd` daemons, `systemd` system units and `defaults` `system:` keys. Their records go under `root` in the user's state file, saved by a
@@ -169,7 +169,7 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
   dropped child) and one prompt covers both. A failed phase stops the root
   phase and `mgmt` after it; agents still run, as in a plain deploy. A failure
   in any exits non-zero.
-- `--scope` restricts both phases; a scope without `nixDarwin`, `files`, `launchd`, `systemd`,
+- `--scope` restricts both phases; a scope without `files`, `launchd`, `systemd`,
   `defaults`, `settingsctl`, `users`, `pacman`, `sops` or `templates` skips the root phase. `sudo tools diff` shows both diffs the same way.
   `watch` refuses root.
 - Without sudo, `deploy` runs only the user part and prints one note per
@@ -259,8 +259,8 @@ section does: a later `files:` entry wins on the same target, and a `brews`
 
 Each file may only use known top-level keys (every section, plus `stateFile`,
 `paths`, `vars`, `include`); anything else fails the load, naming the file.
-The macOS-only sections (`brew`, `settingsctl`, `launchd`, `defaults`, `dock`,
-`nixDarwin`) fail the load on any other OS.
+The macOS-only sections (`brew`, `settingsctl`, `launchd`, `defaults`, `dock`)
+fail the load on any other OS.
 
 A section, or a key in it listing what it manages (`uv.packages`,
 `launchd.agents`, `brew.casks`, `dock.apps`, ...), left with nothing under it
@@ -1607,36 +1607,6 @@ ini:
   default), which hides the system value too.
 - An immutable `[$i]` file, group, parent group or key makes the write fail.
 
-## nixDarwin
-
-`nixDarwin:` takes a Mac over from nix-darwin by removing what it and
-home-manager left behind. macOS only.
-
-```yaml
-nixDarwin:
-  takeOver: true # default false: nothing is read or changed
-```
-
-- As root (`sudo tools deploy`, first in the root phase): daemons in
-  `/Library/LaunchDaemons` that run from `/nix/store` are booted out and
-  deleted, except nix-darwin's Nix daemon (`org.nixos.nix-daemon`). Each `/etc`
-  symlink into `/etc/static` is replaced by its `<path>.before-nix-darwin` (or
-  deleted when there is none), then `/etc/static` itself.
-- As the user, before `launchd`: agents in `~/Library/LaunchAgents` that run
-  from `/nix/store`, so tools' jobs with the same labels can be created.
-- App and font copies at their known paths go too, only while they hold nothing
-  but what nix made (apps: only links into `/nix/store`, or `.app` copies that
-  keep the store's mtime or, for home-manager's, whose name is in its store env;
-  fonts: only files with the store's mtime or links into it). As root,
-  nix-darwin's `/Applications/Nix Apps` and `/Library/Fonts/Nix Fonts` are
-  deleted (root has no Trash); as the user, home-manager's
-  `~/Applications/Home Manager Apps` and `~/Library/Fonts/HomeManager` go to the
-  Trash, and their links into `/nix/store` are deleted. Anything else there is
-  left alone with a warning.
-- Jobs tools tracks in state are never touched; Determinate Nix's daemons do
-  not run from `/nix/store` and are left alone. Nothing is recorded in state:
-  once nothing is left the section is a no-op.
-
 ## mgmt
 
 `mgmt:` configures running services by running their standalone packages
@@ -1716,11 +1686,11 @@ retry owns what it installed; restore the backup by hand to roll back.
 
 Single config files tools manages are deleted outright when they leave
 config, since their content lives in the config repo: `files`, `sops`,
-`templates`, `fetch` files, `env` files, skill links, `go` binaries, launchd
-plists and nix-darwin leftovers. A `files`, `sops`, `templates`, `fetch` or
+`templates`, `fetch` files, `env` files, skill links, `go` binaries and launchd
+plists. A `files`, `sops`, `templates`, `fetch` or
 `env` file, or a launchd plist, edited since tools wrote it is not deleted:
 tools warns, keeps it tracked and retries next deploy. `go` binaries, `fetch`
-`install` results (checked by identity only) and nix-darwin leftovers carry no
+`install` results (checked by identity only) carry no
 hash, so an in-place edit to them is deleted with them. Anything larger than one file (`gitRepos` checkouts,
 `skills` copies, `fetch` directories) goes to the invoking user's Trash:
 `/usr/bin/trash` on macOS (15+), `gio trash` or `trash-put` on Linux; with no

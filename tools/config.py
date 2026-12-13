@@ -39,7 +39,6 @@ SECTIONS = (
     "defaults",
     "dock",
     "mgmt",
-    "nixDarwin",
 )
 
 # Top-level keys that are not sections. `include` is consumed per file by
@@ -49,7 +48,7 @@ TOP_LEVEL_KEYS = frozenset(SECTIONS + SETTINGS_KEYS)
 _RENAMED_KEYS = {"services": "mgmt"}
 
 # Sections with no Linux implementation; a Linux config naming one is an error.
-DARWIN_SECTIONS = ("brew", "settingsctl", "launchd", "defaults", "dock", "nixDarwin")
+DARWIN_SECTIONS = ("brew", "settingsctl", "launchd", "defaults", "dock")
 
 
 _PACKAGE_SECTIONS = ("bun", "npm", "uv", "go", "cargo", "pi")

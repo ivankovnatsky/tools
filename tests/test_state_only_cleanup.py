@@ -60,9 +60,6 @@ ROOT_CLEANUP = {
     "defaults": ({"defaults": {"managed": {"system": {"d": {}}}}}, "install_defaults"),
 }
 
-# Sections that record nothing, so there is nothing to clean up once dropped.
-STATELESS = {"nixDarwin"}
-
 
 def _target(name):
     owner = cli
@@ -86,12 +83,11 @@ class StateOnlyCleanupTest(unittest.TestCase):
         return fn
 
     def test_registry_is_covered(self):
-        self.assertEqual(set(USER_CLEANUP) | STATELESS, set(SECTIONS))
-        root = set(privilege.ROOT_SECTIONS) - STATELESS
-        self.assertEqual(set(ROOT_CLEANUP), root)
+        self.assertEqual(set(USER_CLEANUP), set(SECTIONS))
+        self.assertEqual(set(ROOT_CLEANUP), set(privilege.ROOT_SECTIONS))
 
     def test_dropped_section_with_records_runs_its_cleanup(self):
-        cases = [(s, False, *USER_CLEANUP[s]) for s in SECTIONS if s not in STATELESS]
+        cases = [(s, False, *USER_CLEANUP[s]) for s in SECTIONS]
         cases += [(s, True, *ROOT_CLEANUP[s]) for s in privilege.ROOT_SECTIONS if s in ROOT_CLEANUP]
         for section, root, records, cleanup in cases:
             for scope in ((), (section,)):

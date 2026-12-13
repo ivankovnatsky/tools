@@ -78,8 +78,6 @@ from tools.user.links import has_work as links_has_work
 from tools.user.links import install_links
 from tools.user.links import resolve as links_resolve
 from tools.user.mcp import config_errors, install_mcp_servers
-from tools.user.nix_darwin import has_work as nix_darwin_has_work
-from tools.user.nix_darwin import install_nix_darwin
 from tools.user.npm import install_npm_packages
 from tools.user.ollama_models import install_ollama_models
 from tools.user.pacman import has_work as pacman_has_work
@@ -734,8 +732,7 @@ def _run_root_sections(
 ) -> bool:
     """Under sudo: system files, launchd daemons, system-scope defaults and settingsctl host
     settings; nothing in user space. ``owed`` is the user's state: daemons it owes a
-    restartUnits restart are restarted here, once, and settled there. ``full_state``
-    keeps the records --only set aside, so nixDarwin still sees every tracked job."""
+    restartUnits restart are restarted here, once, and settled there."""
     held = _hold_null_sections(config, active & set(privilege.ROOT_SECTIONS))
     active = active - held
     success = not held
@@ -818,12 +815,6 @@ def _run_root_sections(
 
     # (has work, run) per section; privilege.ROOT_SECTIONS holds the order.
     steps = {
-        "nixDarwin": (
-            lambda: nix_darwin_has_work(config.get("nixDarwin")),
-            lambda: install_nix_darwin(
-                config.get("nixDarwin"), full_state if full_state is not None else state, root=True
-            ),
-        ),
         "pacman": (
             lambda: pacman_has_work(config.get("pacman"), state),
             lambda: install_pacman(config.get("pacman"), state, update, phase=pacman_phase),
@@ -1157,12 +1148,6 @@ def _run_sections(
 
     if "ini" in active and ini_has_work(config.get("ini"), state):
         success &= install_ini(config.get("ini"), state, persist)
-
-    # Before launchd: nix-darwin's agents free the labels and plist paths tools writes.
-    if "nixDarwin" in active and nix_darwin_has_work(config.get("nixDarwin")):
-        # Every tracked job, also those --only set aside, is left alone.
-        owned = view.merged(state) if view else state
-        success &= install_nix_darwin(config.get("nixDarwin"), owned, root=False)
 
     # After files, so restartOn hashes see files written in this run.
     units = secrets_flow.pending_restarts(state)

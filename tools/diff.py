@@ -41,8 +41,6 @@ from tools.user.launchd import diff_launchd
 from tools.user.launchd import has_work as launchd_has_work
 from tools.user.links import diff_links
 from tools.user.links import has_work as links_has_work
-from tools.user.nix_darwin import diff_nix_darwin
-from tools.user.nix_darwin import has_work as nix_darwin_has_work
 from tools.user.npm import CONFIG_FILE_REMOVED
 from tools.user.ollama_models import diff_ollama_models
 from tools.user.pacman import diff_pacman
@@ -936,11 +934,6 @@ def show_diff(
         if changes:
             sections.append(("ini", changes))
 
-    if "nixDarwin" in active and nix_darwin_has_work(config.get("nixDarwin")):
-        changes = diff_nix_darwin(config.get("nixDarwin"), full_state, root=False)
-        if changes:
-            sections.append(("nixDarwin", changes))
-
     units = secrets_flow.pending_restarts(state)
     if "launchd" in active and (launchd_has_work(config.get("launchd"), state) or units):
         changes = diff_launchd(
@@ -1054,12 +1047,6 @@ def _root_sections(
     restarts: List[str] = []
     # (has work, diff) per section; privilege.ROOT_SECTIONS holds the order.
     steps = {
-        "nixDarwin": (
-            lambda: nix_darwin_has_work(config.get("nixDarwin")),
-            lambda: diff_nix_darwin(
-                config.get("nixDarwin"), full_state if full_state is not None else state, root=True
-            ),
-        ),
         "pacman": (
             lambda: pacman_has_work(config.get("pacman"), state),
             lambda: diff_pacman(config.get("pacman"), state, update),

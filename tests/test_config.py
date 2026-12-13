@@ -565,9 +565,9 @@ class NullSectionErrorsTest(unittest.TestCase):
         }
         self.assertEqual(config_mod.null_section_errors(config), {})
 
-    def test_every_section_but_nix_darwin_is_checked(self):
+    def test_every_section_is_checked(self):
         checked = set(config_mod._MANAGED_KEYS)
-        self.assertEqual(set(SECTIONS) - checked, {"nixDarwin"})
+        self.assertEqual(set(SECTIONS) - checked, set())
         for section in checked:
             self.assertIn(section, config_mod.null_section_errors({section: None}))
 

@@ -564,7 +564,6 @@ class RootOrderTest(unittest.TestCase):
 
     def test_deploy_runs_sections_in_root_sections_order(self):
         names = {
-            "nixDarwin": "install_nix_darwin",
             "pacman": "install_pacman",
             "files": "install_files",
             "users": "install_users",
@@ -589,7 +588,6 @@ class RootOrderTest(unittest.TestCase):
                 )
             )
             for has in (
-                "nix_darwin_has_work",
                 "pacman_has_work",
                 "files_has_system_work",
                 "users_has_work",
@@ -625,7 +623,6 @@ class RootOrderTest(unittest.TestCase):
             return True
 
         others = {
-            "install_nix_darwin": "nixDarwin",
             "install_pacman": "pacman",
             "install_users": "users",
             "install_settingsctl": "settingsctl",
@@ -634,7 +631,6 @@ class RootOrderTest(unittest.TestCase):
         }
         with contextlib.ExitStack() as stack:
             for has in (
-                "nix_darwin_has_work",
                 "pacman_has_work",
                 "files_has_system_work",
                 "users_has_work",
@@ -663,7 +659,6 @@ class RootOrderTest(unittest.TestCase):
         self.assertEqual(
             seen,
             [
-                "nixDarwin",
                 "pacman",
                 "files",
                 "users",
@@ -697,7 +692,6 @@ class RootOrderTest(unittest.TestCase):
 
     def test_diff_lists_sections_in_root_sections_order(self):
         names = {
-            "nixDarwin": "diff_nix_darwin",
             "pacman": "diff_pacman",
             "files": "_diff_files",
             "users": "diff_users",
@@ -707,7 +701,6 @@ class RootOrderTest(unittest.TestCase):
         }
         with contextlib.ExitStack() as stack:
             for has in (
-                "nix_darwin_has_work",
                 "pacman_has_work",
                 "files_has_system_work",
                 "users_has_work",

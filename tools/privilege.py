@@ -22,14 +22,12 @@ from tools.log import Color, log
 from tools.state import StateFileError
 
 # The root phase runs these in this order (deploy and diff alike):
-# - nixDarwin first: its /etc links and daemons go before files and daemons replace them.
 # - files before users (/etc/shells) and services, so a service starts or
 #   restarts once with what it reads in place.
 # - sops and templates after users, who may own them, and before services.
 # - pacman before files: pacman refuses to install over a file it does not own, and
 #   files' onChange hooks run packaged binaries such as mkinitcpio or udevadm.
 ROOT_SECTIONS = (
-    "nixDarwin",
     "pacman",
     "files",
     "users",

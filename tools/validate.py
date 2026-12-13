@@ -15,7 +15,6 @@ from tools.user import (
     ini,
     links,
     mcp,
-    nix_darwin,
     pacman,
     plist,
     settingsctl,
@@ -112,7 +111,6 @@ def _checks(platform: str) -> Dict[str, Callable]:
         "defaults": sel["defaults"].errors,
         "dock": first(dock.parse_dock),
         "mgmt": _mgmt,
-        "nixDarwin": first(nix_darwin.parse),
     }
 
 
