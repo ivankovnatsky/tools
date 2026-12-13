@@ -11,6 +11,7 @@ sudo.
 
 import os
 import pwd
+import signal
 import stat
 import sys
 import tempfile
@@ -421,17 +422,32 @@ def as_user(inv: Invoker, fn: Callable[[], int], ops=os) -> int:
 
 
 def run_as_user(inv: Invoker, fn: Callable[[], int]) -> int:
-    """Run fn in a forked child that has permanently dropped to inv; its exit code."""
+    """Run fn in a forked child that has permanently dropped to inv; its exit code.
+    The parent must never have started a thread (libpthread marks it threaded for good):
+    on macOS the child then aborts on its first Objective-C class +initialize, which
+    urllib's proxy lookup triggers."""
     sys.stdout.flush()
     sys.stderr.flush()
-    pid = os.fork()
-    if pid == 0:
-        code = 1
-        try:
-            code = as_user(inv, fn)
-        finally:
-            sys.stdout.flush()
-            sys.stderr.flush()
-            os._exit(code)
-    _, status = os.waitpid(pid, 0)
+    # Ctrl-C reaches the child too. The parent only notes it, waits for the child to
+    # finish, then raises: it never returns or reads the child's output while it runs.
+    interrupts = []
+    previous = signal.signal(signal.SIGINT, lambda *_: interrupts.append(True))
+    if previous is None:
+        previous = signal.SIG_DFL
+    try:
+        pid = os.fork()
+        if pid == 0:
+            signal.signal(signal.SIGINT, previous)
+            code = 1
+            try:
+                code = as_user(inv, fn)
+            finally:
+                sys.stdout.flush()
+                sys.stderr.flush()
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if interrupts:
+        raise KeyboardInterrupt
     return os.waitstatus_to_exitcode(status)

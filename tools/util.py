@@ -78,7 +78,8 @@ def map_ordered(
     what already finished. Without ``prompts``, concurrent items run their
     commands under ``no_tty``; run one at a time they stay interactive."""
     items = list(items)
-    if jobs <= 1 or len(items) <= 1:
+    # Root forks user children later; no threads there (see privilege.run_as_user).
+    if jobs <= 1 or len(items) <= 1 or os.geteuid() == 0:
         for item in items:
             yield fn(item)
         return

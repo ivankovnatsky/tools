@@ -1,7 +1,7 @@
 import json
 import os
 import sys
-import threading
+import tempfile
 import time
 
 import click
@@ -240,9 +240,8 @@ MAX_RESTARTS_PAYLOAD = 64 * 1024
 
 def _read_restarts(fd: int, out: list, daemons: list | None = None) -> None:
     """The user child's restart queues from fd: processes into out, launchd daemon labels
-    into daemons. Drains to EOF so the child never blocks on a full pipe; an oversized or
-    malformed payload, a name killall must not see, or an invalid label yields nothing
-    from the child."""
+    into daemons, read to EOF. An oversized or malformed payload, a name killall must not
+    see, or an invalid label yields nothing from the child."""
     data = bytearray()
     oversized = False
     while chunk := os.read(fd, 65536):
@@ -469,19 +468,19 @@ def _user_phase(
 ) -> int:
     """`_user_deploy` in a child dropped to the user; its restart queues land in
     restarts and daemons. Returns the child's exit code."""
-    r, w = os.pipe()
+    # A file the parent reads afterwards: root must not start a reader thread
+    # (see privilege.run_as_user).
     child_restarts: list = []
-    reader = threading.Thread(target=_read_restarts, args=(r, child_restarts, daemons), daemon=True)
-    reader.start()
-    try:
-        return privilege.run_as_user(
-            inv, lambda: _user_deploy(config_paths, scope, update, w, only)
-        )
-    finally:
-        os.close(w)
-        reader.join()
-        os.close(r)
-        restarts += child_restarts
+    with tempfile.TemporaryFile() as queue:
+        fd = queue.fileno()
+        try:
+            return privilege.run_as_user(
+                inv, lambda: _user_deploy(config_paths, scope, update, fd, only)
+            )
+        finally:
+            os.lseek(fd, 0, os.SEEK_SET)
+            _read_restarts(fd, child_restarts, daemons)
+            restarts += child_restarts
 
 
 def _restart_daemons(inv: privilege.Invoker, config_paths: list[str], queued: list) -> bool:

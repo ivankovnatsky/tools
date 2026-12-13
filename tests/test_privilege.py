@@ -7,7 +7,11 @@ import errno
 import json
 import os
 import signal
+import subprocess
+import sys
 import tempfile
+import textwrap
+import time
 import unittest
 from unittest import mock
 
@@ -187,6 +191,76 @@ class RealForkSaveTest(unittest.TestCase):
                 with self.assertRaisesRegex(cli.UserStateError, "Could not save"):
                     cli._save_as_user(self.inv, self.path, {"version": STATE_VERSION, "n": 2})
             self._assert_untouched()
+
+    def test_user_phases_fork_with_no_threads_ever_started(self):
+        """Once root has started any thread, macOS fork children abort on their first
+        class +initialize, which urllib's proxy lookup triggers. Runs in a fresh
+        interpreter: Core Foundation use elsewhere in the suite leaves OS threads in
+        this one."""
+        script = textwrap.dedent(
+            """
+            import json, os, sys, urllib.request
+            from unittest import mock
+            from tools import cli, privilege, util
+
+            def deploy(_paths, _scope, _update, fd, _only):
+                urllib.request.getproxies()
+                os.write(fd, json.dumps({"processes": ["Dock"]}).encode())
+                return 0
+
+            inv = privilege.Invoker(True, os.getuid(), sys.argv[1], "me", os.getgid())
+            restarts, rcs = [], []
+            with (
+                mock.patch.object(privilege, "drop_privileges"),
+                mock.patch.object(privilege, "user_environ"),
+                mock.patch.object(cli, "_user_deploy", side_effect=deploy),
+            ):
+                rcs.append(cli._user_phase(inv, ["."], (), False, None, restarts, []))
+                rcs.append(cli._user_phase(inv, ["."], (), False, None, restarts, []))
+                with mock.patch.object(util.os, "geteuid", return_value=0):
+                    squares = list(util.map_ordered(lambda n: n * n, [1, 2, 3], 4))
+                rcs.append(cli._user_phase(inv, ["."], (), False, None, restarts, []))
+            print(json.dumps([rcs, restarts, squares]))
+            """
+        )
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        # Proxy variables would skip the system lookup under test; the objc variable
+        # would turn off the very check this test relies on.
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.lower().endswith("_proxy") and k != "OBJC_DISABLE_INITIALIZE_FORK_SAFETY"
+        }
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [root, env.get("PYTHONPATH")]))
+        out = subprocess.run(
+            [sys.executable, "-c", script, self._tmp.name],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=root,
+            check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), [[0, 0, 0], ["Dock"] * 3, [1, 4, 9]], out.stderr)
+
+    def test_ctrl_c_in_parent_waits_for_the_child(self):
+        marker = self._tmp.name + ".done"
+
+        def child():
+            os.kill(os.getppid(), signal.SIGINT)
+            time.sleep(0.3)
+            with open(marker, "w"):
+                pass
+            return 0
+
+        with (
+            mock.patch.object(privilege, "drop_privileges"),
+            mock.patch.object(privilege, "user_environ"),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                privilege.run_as_user(self.inv, child)
+        self.assertTrue(os.path.exists(marker))
+        os.unlink(marker)
 
     def test_child_killed_mid_save_raises_in_the_parent(self):
         def die(_fd):
