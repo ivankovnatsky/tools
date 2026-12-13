@@ -43,6 +43,10 @@ class SecretPathTest(unittest.TestCase):
             os.makedirs(tools_dir)
             with open(os.path.join(tools_dir, "rendered-by-tools"), "w"):
                 pass
+            sops_dir = os.path.join(home, ".config/sops-nix/secrets")
+            os.makedirs(sops_dir)
+            with open(os.path.join(sops_dir, "only-in-sops-nix"), "w"):
+                pass
             with mock.patch.dict(os.environ, {"HOME": home}):
                 for rel in SOURCES:
                     with self.subTest(rel):
@@ -53,8 +57,14 @@ class SecretPathTest(unittest.TestCase):
                         )
                         self.assertEqual(
                             os.path.expanduser(str(secret_path("only-in-sops-nix"))),
-                            os.path.join(home, ".config/sops-nix/secrets/only-in-sops-nix"),
+                            os.path.join(sops_dir, "only-in-sops-nix"),
                         )
+
+    def test_nextdns_names_the_tools_path_when_neither_exists(self):
+        with tempfile.TemporaryDirectory() as home:
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                secret_path = _secret_path("nextdns-mgmt/nextdns-mgmt.py")
+                self.assertEqual(secret_path("missing"), "~/.local/state/tools/secrets/missing")
 
 
 if __name__ == "__main__":

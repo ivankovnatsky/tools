@@ -587,6 +587,8 @@ class DryRunExitTest(Case):
             nd.plan_profile(current, changed),
             ["  Would update security", "  Would sync denylist: +['c.com'] -[]"],
         )
+        mirrored = {**current, "denylist": current["denylist"] + [{"id": "zip"}]}
+        self.assertEqual(nd.plan_profile(mirrored, profile), [])
 
         client = mock.Mock()
         client.get_profile.return_value = {"data": current}
@@ -599,6 +601,22 @@ class DryRunExitTest(Case):
                 json.dump({"data": changed}, f)
             self.assertEqual(_invoke(nd.cli, args).exit_code, 10)
         client._api_call.assert_not_called()
+
+    def test_nextdns_update_keeps_blocked_tlds_in_denylist(self):
+        nd = load("nextdns-mgmt", "nextdns-mgmt.py")["nextdns-mgmt"]
+        profile = {
+            "security": {"tlds": [{"id": "zip"}]},
+            "denylist": [{"id": "a.com", "active": True}],
+        }
+        client = mock.Mock()
+        client._api_call.return_value = {"data": [{"id": "a.com"}, {"id": "zip"}, {"id": "b.com"}]}
+        path = self.file("p.json", json.dumps({"data": profile}))
+        args = ["update", "--profile-file", path]
+        args += ["--api-key-file", self.file("k", "key"), "--profile-id-file", self.file("i", "x")]
+        with mock.patch.object(nd, "NextDNSClient", return_value=client):
+            self.assertEqual(_invoke(nd.cli, args).exit_code, 0)
+        deletes = [c.args for c in client._api_call.call_args_list if c.args[0] == "DELETE"]
+        self.assertEqual(deletes, [("DELETE", "/profiles/x/denylist/b.com")])
 
     def test_forgejo(self):
         fj = load("forgejo-mgmt", "forgejo-mgmt.py")["forgejo-mgmt"]

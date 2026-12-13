@@ -22,11 +22,18 @@ SOPS_NIX_SECRETS_DIR = "~/.config/sops-nix/secrets"
 
 
 def secret_path(name: str) -> str:
-    """The tools-rendered secret ``name`` when present, else the sops-nix one."""
+    """The tools-rendered secret ``name`` unless only the sops-nix one exists."""
     tools_path = f"{TOOLS_SECRETS_DIR}/{name}"
+    sops_path = f"{SOPS_NIX_SECRETS_DIR}/{name}"
     if os.path.exists(os.path.expanduser(tools_path)):
         return tools_path
-    return f"{SOPS_NIX_SECRETS_DIR}/{name}"
+    try:
+        os.stat(os.path.expanduser(sops_path))
+    except FileNotFoundError:
+        return tools_path
+    except OSError:
+        pass
+    return sops_path
 
 
 DEFAULT_API_KEY_PATH = secret_path("nextdns-api-key")
@@ -98,6 +105,11 @@ def covers(current, desired) -> bool:
     return current == desired
 
 
+def blocked_tlds(profile: dict) -> set:
+    """TLDs blocked via security.tlds; the NextDNS API also lists them in the denylist."""
+    return {t["id"] for t in (profile.get("security") or {}).get("tlds") or []}
+
+
 def plan_profile(current: dict, profile: dict) -> list:
     """What `update` would change on a profile whose GET /profiles/<id> data is `current`."""
     changes = []
@@ -115,6 +127,8 @@ def plan_profile(current: dict, profile: dict) -> list:
             continue
         desired = {e["id"] for e in profile[section] if e.get("active", True)}
         have = {e["id"] for e in current.get(section) or []}
+        if section == "denylist":
+            have -= blocked_tlds(profile) - desired
         if desired != have:
             changes.append(
                 f"  Would sync {section}: +{sorted(desired - have)} -{sorted(have - desired)}"
@@ -411,8 +425,8 @@ def update(name, profile_file, api_key_file, profile_id_file, variables, var_fil
     """Update profile using nested endpoints (section by section).
 
     Reads the API key from --api-key-file (default <secrets>/nextdns-api-key,
-    where <secrets> is ~/.local/state/tools/secrets when it exists, else
-    ~/.config/sops-nix/secrets). The profile id comes from --profile-id-file,
+    where <secrets> is ~/.local/state/tools/secrets unless only
+    ~/.config/sops-nix/secrets holds the file). The profile id comes from --profile-id-file,
     which must exist when given; otherwise, with --name,
     <secrets>/nextdns-profile-<name> is tried and a missing file falls back
     to name-based lookup.
@@ -440,10 +454,10 @@ def update(name, profile_file, api_key_file, profile_id_file, variables, var_fil
         id_path = secret_path(f"nextdns-profile-{name}")
         profile_id = _read_file(id_path)
         if profile_id:
-            click.echo(f"Using profile id from sops file for '{name}'", err=True)
+            click.echo(f"Using profile id from {id_path}", err=True)
         else:
             click.echo(
-                f"No sops profile id file for '{name}' "
+                f"No profile id file for '{name}' "
                 f"({id_path}); "
                 f"falling back to remote name-based lookup",
                 err=True,
@@ -571,7 +585,7 @@ def update(name, profile_file, api_key_file, profile_id_file, variables, var_fil
                 }
 
                 to_add = desired_denylist - current_denylist
-                to_remove = current_denylist - desired_denylist
+                to_remove = current_denylist - desired_denylist - blocked_tlds(profile)
 
                 if to_add or to_remove:
                     click.echo("  Denylist changes:", err=True)
