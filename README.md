@@ -1659,6 +1659,9 @@ module builds it, and deploy runs:
 - Relative `*File`, `configDir`, `baseUrlFiles` and `varsFiles` paths resolve
   against the config directory; `~` is expanded in those and in forgejo's
   `workPath`/`forgejoBin`.
+- nextdns blocks TLDs as bare `denylist` entries (`{"id": "zip"}`; lowercase,
+  Punycode for IDNs), as NextDNS does now. A profile file with the deprecated
+  `security.tlds` is an error; `export` leaves it out.
 - `<service>-mgmt` is looked up on `PATH`, then next to the running `tools`
   (where a `uv` section that installs the packages puts them).
 - `tools diff` runs each package with `--dry-run`. A package exits 0 when it

@@ -105,9 +105,15 @@ def covers(current, desired) -> bool:
     return current == desired
 
 
-def blocked_tlds(profile: dict) -> set:
-    """TLDs blocked via security.tlds; the NextDNS API also lists them in the denylist."""
-    return {t["id"] for t in (profile.get("security") or {}).get("tlds") or []}
+def check_no_security_tlds(profile: dict) -> None:
+    """Reject the deprecated security.tlds: NextDNS blocks TLDs as denylist entries."""
+    security = profile.get("security") or {}
+    if "tlds" in security:
+        ids = sorted(t["id"] if isinstance(t, dict) else str(t) for t in security["tlds"] or [])
+        raise ValueError(
+            f"security.tlds is deprecated by NextDNS; add {ids} to the full denylist "
+            '(bare entries such as {"id": "zip", "active": true}) and drop security.tlds'
+        )
 
 
 def plan_profile(current: dict, profile: dict) -> list:
@@ -127,8 +133,9 @@ def plan_profile(current: dict, profile: dict) -> list:
             continue
         desired = {e["id"] for e in profile[section] if e.get("active", True)}
         have = {e["id"] for e in current.get(section) or []}
-        if section == "denylist":
-            have -= blocked_tlds(profile) - desired
+        inactive = {e["id"] for e in current.get(section) or [] if not e.get("active", True)}
+        if desired & inactive:
+            changes.append(f"  Would activate in {section}: {sorted(desired & inactive)}")
         if desired != have:
             changes.append(
                 f"  Would sync {section}: +{sorted(desired - have)} -{sorted(have - desired)}"
@@ -300,10 +307,9 @@ class NextDNSClient:
         if "allowlist" in data:
             data["allowlist"] = sorted(data["allowlist"], key=lambda x: x.get("id", ""))
 
-        if "security" in data and "tlds" in data["security"]:
-            data["security"]["tlds"] = sorted(
-                data["security"]["tlds"], key=lambda x: x.get("id", "")
-            )
+        # Legacy mirror of TLD denylist entries; `update` rejects it.
+        if "security" in data:
+            data["security"].pop("tlds", None)
 
         if "privacy" in data:
             if "blocklists" in data["privacy"]:
@@ -361,6 +367,7 @@ def sync(api_key, profile_id, profile_file, dry_run):
             profile = profile_data["data"]
         else:
             raise ValueError('Invalid profile JSON format - expected {"data": {...}}')
+        check_no_security_tlds(profile)
 
         click.echo(f"Syncing profile {profile_id} (RAW PATCH - NO FILTERING)...")
         click.echo(f"DEBUG: Sending all fields: {list(profile.keys())}", err=True)
@@ -482,6 +489,7 @@ def update(name, profile_file, api_key_file, profile_id_file, variables, var_fil
             profile = profile_data["profile"]["data"]
         else:
             raise ValueError("Invalid profile JSON format")
+        check_no_security_tlds(profile)
 
         if not profile_id:
             if not name:
@@ -583,14 +591,22 @@ def update(name, profile_file, api_key_file, profile_id_file, variables, var_fil
                 current_denylist = {
                     entry["id"] for entry in current_data.get("data", [])
                 }
+                inactive = {
+                    entry["id"]
+                    for entry in current_data.get("data", [])
+                    if not entry.get("active", True)
+                }
 
                 to_add = desired_denylist - current_denylist
-                to_remove = current_denylist - desired_denylist - blocked_tlds(profile)
+                to_activate = desired_denylist & inactive
+                to_remove = current_denylist - desired_denylist
 
-                if to_add or to_remove:
+                if to_add or to_activate or to_remove:
                     click.echo("  Denylist changes:", err=True)
                     if to_add:
                         click.echo(f"    Adding: {sorted(to_add)}", err=True)
+                    if to_activate:
+                        click.echo(f"    Activating: {sorted(to_activate)}", err=True)
                     if to_remove:
                         click.echo(f"    Removing: {sorted(to_remove)}", err=True)
 
@@ -601,13 +617,20 @@ def update(name, profile_file, api_key_file, profile_id_file, variables, var_fil
                         data={"id": domain, "active": True},
                     )
 
+                for domain in to_activate:
+                    client._api_call(
+                        "PATCH",
+                        f"/profiles/{profile_id}/denylist/{domain}",
+                        data={"active": True},
+                    )
+
                 for domain in to_remove:
                     client._api_call(
                         "DELETE", f"/profiles/{profile_id}/denylist/{domain}"
                     )
 
                 click.echo(
-                    f"  ✓ Updated denylist (+{len(to_add)} -{len(to_remove)})"
+                    f"  ✓ Updated denylist (+{len(to_add)} ~{len(to_activate)} -{len(to_remove)})"
                 )
             except Exception as e:
                 fail(f"  ✗ Failed to update denylist: {e}")
@@ -626,14 +649,22 @@ def update(name, profile_file, api_key_file, profile_id_file, variables, var_fil
                 current_allowlist = {
                     entry["id"] for entry in current_data.get("data", [])
                 }
+                inactive = {
+                    entry["id"]
+                    for entry in current_data.get("data", [])
+                    if not entry.get("active", True)
+                }
 
                 to_add = desired_allowlist - current_allowlist
+                to_activate = desired_allowlist & inactive
                 to_remove = current_allowlist - desired_allowlist
 
-                if to_add or to_remove:
+                if to_add or to_activate or to_remove:
                     click.echo("  Allowlist changes:", err=True)
                     if to_add:
                         click.echo(f"    Adding: {sorted(to_add)}", err=True)
+                    if to_activate:
+                        click.echo(f"    Activating: {sorted(to_activate)}", err=True)
                     if to_remove:
                         click.echo(f"    Removing: {sorted(to_remove)}", err=True)
 
@@ -644,13 +675,20 @@ def update(name, profile_file, api_key_file, profile_id_file, variables, var_fil
                         data={"id": domain, "active": True},
                     )
 
+                for domain in to_activate:
+                    client._api_call(
+                        "PATCH",
+                        f"/profiles/{profile_id}/allowlist/{domain}",
+                        data={"active": True},
+                    )
+
                 for domain in to_remove:
                     client._api_call(
                         "DELETE", f"/profiles/{profile_id}/allowlist/{domain}"
                     )
 
                 click.echo(
-                    f"  ✓ Updated allowlist (+{len(to_add)} -{len(to_remove)})"
+                    f"  ✓ Updated allowlist (+{len(to_add)} ~{len(to_activate)} -{len(to_remove)})"
                 )
             except Exception as e:
                 fail(f"  ✗ Failed to update allowlist: {e}")

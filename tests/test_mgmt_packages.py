@@ -568,27 +568,29 @@ class DryRunExitTest(Case):
         current = {
             "security": {"threatIntelligenceFeeds": True, "tlds": [{"id": "zip"}]},
             "privacy": {"blocklists": [{"id": "oisd", "name": "OISD", "entries": 5}]},
-            "denylist": [{"id": "a.com", "active": True}],
+            "denylist": [{"id": "a.com", "active": True}, {"id": "zip", "active": True}],
             "rewrites": [{"id": "r1", "name": "x.lan", "content": "1.2.3.4"}],
             "settings": {"logs": {"enabled": True, "retention": 7}},
         }
         profile = {
-            "security": {"threatIntelligenceFeeds": True, "tlds": [{"id": "zip"}]},
+            "security": {"threatIntelligenceFeeds": True},
             "privacy": {"blocklists": [{"id": "oisd", "name": "OISD"}]},
-            "denylist": [{"id": "a.com", "active": True}, {"id": "b.com", "active": False}],
+            "denylist": [
+                {"id": "a.com", "active": True},
+                {"id": "b.com", "active": False},
+                {"id": "zip", "active": True},
+            ],
             "rewrites": [{"name": "x.lan", "content": "1.2.3.4"}],
             "settings": {"logs": {"enabled": True}},
         }
         self.assertEqual(nd.plan_profile(current, profile), [])
         changed = json.loads(json.dumps(profile))
-        changed["security"]["tlds"].append({"id": "mov"})
-        changed["denylist"].append({"id": "c.com"})
+        changed["security"]["threatIntelligenceFeeds"] = False
+        changed["denylist"] = [{"id": "a.com"}, {"id": "c.com"}, {"id": "mov"}]
         self.assertEqual(
             nd.plan_profile(current, changed),
-            ["  Would update security", "  Would sync denylist: +['c.com'] -[]"],
+            ["  Would update security", "  Would sync denylist: +['c.com', 'mov'] -['zip']"],
         )
-        mirrored = {**current, "denylist": current["denylist"] + [{"id": "zip"}]}
-        self.assertEqual(nd.plan_profile(mirrored, profile), [])
 
         client = mock.Mock()
         client.get_profile.return_value = {"data": current}
@@ -602,21 +604,73 @@ class DryRunExitTest(Case):
             self.assertEqual(_invoke(nd.cli, args).exit_code, 10)
         client._api_call.assert_not_called()
 
-    def test_nextdns_update_keeps_blocked_tlds_in_denylist(self):
+    def test_nextdns_update_syncs_tlds_as_denylist_entries(self):
         nd = load("nextdns-mgmt", "nextdns-mgmt.py")["nextdns-mgmt"]
         profile = {
-            "security": {"tlds": [{"id": "zip"}]},
-            "denylist": [{"id": "a.com", "active": True}],
+            "security": {"typosquatting": True},
+            "denylist": [{"id": "a.com", "active": True}, {"id": "ru", "active": True}],
         }
         client = mock.Mock()
-        client._api_call.return_value = {"data": [{"id": "a.com"}, {"id": "zip"}, {"id": "b.com"}]}
+        client._api_call.return_value = {"data": [{"id": "a.com"}, {"id": "zip"}]}
         path = self.file("p.json", json.dumps({"data": profile}))
         args = ["update", "--profile-file", path]
         args += ["--api-key-file", self.file("k", "key"), "--profile-id-file", self.file("i", "x")]
         with mock.patch.object(nd, "NextDNSClient", return_value=client):
             self.assertEqual(_invoke(nd.cli, args).exit_code, 0)
-        deletes = [c.args for c in client._api_call.call_args_list if c.args[0] == "DELETE"]
-        self.assertEqual(deletes, [("DELETE", "/profiles/x/denylist/b.com")])
+        calls = [c.args + tuple(c.kwargs.values()) for c in client._api_call.call_args_list]
+        self.assertIn(("PATCH", "/profiles/x/security", {"typosquatting": True}), calls)
+        self.assertIn(("POST", "/profiles/x/denylist", {"id": "ru", "active": True}), calls)
+        self.assertIn(("DELETE", "/profiles/x/denylist/zip"), calls)
+        self.assertNotIn("PATCH", [c[0] for c in calls if c[1] == "/profiles/x"])
+
+    def test_nextdns_update_reactivates_inactive_denylist_entry(self):
+        nd = load("nextdns-mgmt", "nextdns-mgmt.py")["nextdns-mgmt"]
+        profile = {"denylist": [{"id": "ru", "active": True}]}
+        client = mock.Mock()
+        client._api_call.return_value = {"data": [{"id": "ru", "active": False}]}
+        path = self.file("p.json", json.dumps({"data": profile}))
+        args = ["update", "--profile-file", path]
+        args += ["--api-key-file", self.file("k", "key"), "--profile-id-file", self.file("i", "x")]
+        with mock.patch.object(nd, "NextDNSClient", return_value=client):
+            self.assertEqual(_invoke(nd.cli, args).exit_code, 0)
+        calls = [c.args + tuple(c.kwargs.values()) for c in client._api_call.call_args_list]
+        self.assertIn(("PATCH", "/profiles/x/denylist/ru", {"active": True}), calls)
+        self.assertNotIn("DELETE", [c[0] for c in calls])
+        current = {"denylist": [{"id": "ru", "active": False}]}
+        self.assertEqual(
+            nd.plan_profile(current, profile), ["  Would activate in denylist: ['ru']"]
+        )
+
+    def test_nextdns_rejects_empty_security_tlds(self):
+        nd = load("nextdns-mgmt", "nextdns-mgmt.py")["nextdns-mgmt"]
+        for tlds in ([], None):
+            with self.subTest(tlds=tlds):
+                with self.assertRaises(ValueError):
+                    nd.check_no_security_tlds({"security": {"tlds": tlds}})
+
+    def test_nextdns_rejects_security_tlds(self):
+        nd = load("nextdns-mgmt", "nextdns-mgmt.py")["nextdns-mgmt"]
+        profile = {"security": {"tlds": [{"id": "zip"}]}, "denylist": []}
+        path = self.file("p.json", json.dumps({"data": profile}))
+        base = ["update", "--profile-file", path]
+        base += ["--api-key-file", self.file("k", "key"), "--profile-id-file", self.file("i", "x")]
+        client = mock.Mock()
+        with mock.patch.object(nd, "NextDNSClient", return_value=client):
+            for args in (base, base + ["--dry-run"]):
+                result = _invoke(nd.cli, args)
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn("add ['zip'] to the full denylist", result.output)
+        client._api_call.assert_not_called()
+        client.get_profile.assert_not_called()
+
+    def test_nextdns_export_drops_security_tlds(self):
+        nd = load("nextdns-mgmt", "nextdns-mgmt.py")["nextdns-mgmt"]
+        client = nd.NextDNSClient.__new__(nd.NextDNSClient)
+        data = {"security": {"dga": True, "tlds": [{"id": "zip"}]}, "denylist": [{"id": "zip"}]}
+        with mock.patch.object(nd.NextDNSClient, "get_profile", return_value={"data": data}):
+            exported = json.loads(client.export_profile_filtered("x"))["data"]
+        self.assertEqual(exported["security"], {"dga": True})
+        self.assertEqual(exported["denylist"], [{"id": "zip"}])
 
     def test_forgejo(self):
         fj = load("forgejo-mgmt", "forgejo-mgmt.py")["forgejo-mgmt"]
