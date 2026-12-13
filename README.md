@@ -1674,6 +1674,16 @@ module builds it, and deploy runs:
   (`tools deploy`, `--scope mgmt`); it runs only with `--only mgmt:<service>`,
   e.g. from a login-only launchd agent while a periodic one runs the rest. Its
   config is still checked in every run.
+
+State keeps one record per service and per NextDNS profile (`mgmt`: label
+-> fingerprint of the package input, e.g. `"nextdns server": "sha256:..."`), written when its sync succeeds. A record
+whose service or profile is no longer in config shows as `~ forget` in
+`tools diff` and is dropped on deploy; nothing is removed from the service
+itself. A service with a config error keeps its records, and so does a
+malformed section: `mgmt` that is not a mapping, or a `nextdns.profiles` that
+is null or not a mapping, is an error, not an empty list; like a null service,
+it holds the whole `mgmt` section until fixed. `--only mgmt:<service>`
+keeps the records of every other service.
 - What each service creates, updates or deletes is the package's behaviour;
   see its source.
 

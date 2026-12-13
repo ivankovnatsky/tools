@@ -41,7 +41,7 @@ USER_CLEANUP = {
     "systemd": ({"systemd": {"u": {}}}, "systemd_section.install_systemd"),
     "defaults": ({"defaults": {"managed": {"user": {"d": {}}}}}, "install_defaults"),
     "dock": ({"dock": {"sections": {"apps": []}}}, "install_dock"),
-    "mgmt": ({"mgmt": {"forgejo": {}}}, "release_mgmt"),
+    "mgmt": ({"mgmt": {"forgejo": "f"}}, "release_mgmt"),
     "ini": ({"ini": {"managed": {"/i": {"G": {"k": {}}}}}}, "install_ini"),
 }
 

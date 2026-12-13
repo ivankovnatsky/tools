@@ -95,8 +95,7 @@ _MANAGED_KEYS: Dict[str, Dict[tuple, str]] = {
     "systemd": {(): _MAP, ("system",): _MAP, ("user",): _MAP},
     "defaults": {(): _MAP, ("user",): _MAP, ("currentHost",): _MAP, ("system",): _MAP},
     "dock": {(): _MAP, ("apps",): _LIST, ("others",): _LIST},
-    # A null service forgets its state.
-    "mgmt": {(): _MAP, ("*",): _MAP},
+    "mgmt": {(): _MAP, ("*",): _MAP, ("nextdns", "profiles"): _MAP},
 }
 
 

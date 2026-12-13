@@ -10,6 +10,7 @@ from tools.config import SECTIONS, null_section_errors
 from tools.fsutil import respell
 from tools.log import Color, log
 from tools.mgmt import diff_mgmt
+from tools.mgmt import has_records as mgmt_has_records
 from tools.mgmt import has_work as mgmt_has_work
 from tools.user import bun as bun_section
 from tools.user import cargo as cargo_section
@@ -983,8 +984,8 @@ def show_diff(
     if restarts:
         sections.append(("restart", [f"  ~ restart {proc}" for proc in restarts]))
 
-    if "mgmt" in active and mgmt_has_work(config.get("mgmt")):
-        subsections = diff_mgmt(config.get("mgmt"), config_dir)
+    if "mgmt" in active and (mgmt_has_work(config.get("mgmt")) or mgmt_has_records(state)):
+        subsections = diff_mgmt(config.get("mgmt"), config_dir, state)
         if subsections:
             sections.append(("mgmt", subsections))
 

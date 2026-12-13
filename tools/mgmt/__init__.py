@@ -4,8 +4,13 @@ Each service's config is translated into that package's config file (or flags),
 written to a private temp file and passed to its CLI, the way the nix-config
 `*-mgmt` modules do. Secrets stay `*File` paths: the packages read them; tools
 never does.
+
+State records what each job last applied (`mgmt`: label -> fingerprint of its
+argv and payload). A label no longer in config is forgotten; nothing is removed
+from the service.
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -45,6 +50,13 @@ class Job:
     label: str
     argv: List[str]
     payload: Optional[Dict] = None
+    only_selected: bool = False
+
+    def fingerprint(self) -> str:
+        # The round trip turns non-str keys (YAML allows ints) into strings, so sorting never fails.
+        plain = json.loads(json.dumps([self.argv, self.payload], default=str))
+        blob = json.dumps(plain, sort_keys=True)
+        return hashlib.sha256(blob.encode()).hexdigest()
 
 
 # -- config -> package input ------------------------------------------------
@@ -180,7 +192,7 @@ def _jellyfin(raw: Dict, base_dir) -> List[Job]:
 def _nextdns(raw: Dict, base_dir) -> List[Job]:
     _check_keys(raw, {"profiles"}, "nextdns")
     jobs = []
-    for name, profile in _mapping(raw.get("profiles") or {}, "nextdns.profiles").items():
+    for name, profile in _mapping(raw.get("profiles", {}), "nextdns.profiles").items():
         where = f"nextdns.profiles.{name}"
         p = _resolve(_mapping(profile, where), base_dir, where)
         _check_keys(p, {"profileFile", "apiKeyFile", "profileIdFile", "vars", "varsFiles"}, where)
@@ -239,14 +251,16 @@ SERVICES: Dict[str, Callable[[Dict, Optional[str]], List[Job]]] = {
 
 def has_work(config) -> bool:
     """Gate: an absent or empty section means no-op and no network calls."""
+    if config is None:
+        return False
     if not isinstance(config, dict):
-        return bool(config)  # malformed: run so it is reported, not ignored
+        return True  # malformed: run so it is reported, not ignored
     return any(v is not None for v in config.values())
 
 
 def plan(config, base_dir: Optional[str]) -> Tuple[List[Job], List[Tuple[str, str]]]:
-    """Jobs for every configured service but `onlySelected` ones, and (service, error)
-    for those that can't run, `onlySelected` ones included."""
+    """Jobs for every configured service (`onlySelected` ones marked), and
+    (service, error) for those that can't run."""
     if not isinstance(config, dict):
         return [], [("mgmt", "mgmt must be a mapping")]
     jobs: List[Job] = []
@@ -262,9 +276,9 @@ def plan(config, base_dir: Optional[str]) -> Tuple[List[Job], List[Tuple[str, st
             only_selected = raw.pop(ONLY_SELECTED, False)
             if not isinstance(only_selected, bool):
                 raise MgmtError(f"{name}.{ONLY_SELECTED} must be true or false")
-            service_jobs = SERVICES[name](raw, base_dir)
-            if not only_selected:
-                jobs += service_jobs
+            for job in SERVICES[name](raw, base_dir):
+                job.only_selected = only_selected
+                jobs.append(job)
         except (MgmtError, KeyError, TypeError, AttributeError) as e:
             errors.append((name, str(e) if isinstance(e, MgmtError) else f"bad config: {e!r}"))
     return jobs, errors
@@ -312,10 +326,41 @@ def _run(job: Job, dry_run: bool, capture: bool = False) -> Tuple[int, str]:
             os.unlink(payload_file)
 
 
-def diff_mgmt(config: Dict, config_dir: str) -> List[Tuple[str, List[str]]]:
-    """Dry-run output of each service with pending changes; converged ones are left out."""
+def _applied(state: Dict) -> Dict[str, str]:
+    sec = state.get("mgmt")
+    return dict(sec) if isinstance(sec, dict) else {}
+
+
+def has_records(state: Dict) -> bool:
+    return bool(_applied(state))
+
+
+def service_of(label: str) -> str:
+    return label.split(" ", 1)[0]
+
+
+def _stale(config, applied: Dict[str, str], jobs: List[Job], errors) -> List[str]:
+    """Recorded labels no longer in config. A service with config errors keeps its own;
+    a malformed section keeps all."""
+    if not isinstance(config, dict):
+        return []
+    known = {job.label for job in jobs}
+    held = {name for name, _msg in errors}
+    return [label for label in applied if label not in known and service_of(label) not in held]
+
+
+FORGET = "not in config; nothing is removed from the service"
+
+
+def diff_mgmt(config, config_dir: str, state: Dict) -> List[Tuple[str, List[str]]]:
+    """Dry-run output of each service with pending changes, converged ones left out,
+    and each recorded item no longer in config."""
+    config = {} if config is None else config
     jobs, errors = plan(config, config_dir)
     out = [(name, [f"    ! {msg}"]) for name, msg in errors]
+    stale = _stale(config, _applied(state), jobs, errors)
+    out += [(label, [f"    ~ forget ({FORGET})"]) for label in stale]
+    jobs = [job for job in jobs if not job.only_selected]
     results = map_ordered(lambda job: _run(job, dry_run=True), jobs, install_jobs())
     for job, (code, output) in zip(jobs, results):
         if code == 0:
@@ -327,11 +372,23 @@ def diff_mgmt(config: Dict, config_dir: str) -> List[Tuple[str, List[str]]]:
     return out
 
 
-def install_mgmt(config: Dict, config_dir: str, state: Dict) -> bool:
-    """Run every configured service; one failing never stops the others."""
-    # mgmt keeps no state; drop what an older tools version left.
-    state.pop("mgmt", None)
+def _forget(state: Dict, applied: Dict[str, str], stale: List[str]) -> None:
+    for label in stale:
+        log(f"mgmt: forget {label} ({FORGET})", Color.YELLOW)
+        applied.pop(label)
+    if applied:
+        state["mgmt"] = applied
+    else:
+        state.pop("mgmt", None)
+
+
+def install_mgmt(config, config_dir: str, state: Dict) -> bool:
+    """Run every configured service; one failing never stops the others. A job that
+    succeeds records its fingerprint; a failed one keeps what it had."""
     jobs, errors = plan(config, config_dir)
+    applied = _applied(state)
+    stale = _stale(config, applied, jobs, errors)
+    jobs = [job for job in jobs if not job.only_selected]
     ok = not errors
     for name, msg in errors:
         log(f"mgmt: {name}: {msg}", Color.RED)
@@ -348,13 +405,18 @@ def install_mgmt(config: Dict, config_dir: str, state: Dict) -> bool:
             log(f"mgmt: {job.label}: {job.service}-mgmt failed (exit {code})", Color.RED)
         return code
 
-    for code in map_ordered(run, jobs, workers):
+    _forget(state, applied, stale)
+    for job, code in zip(jobs, map_ordered(run, jobs, workers)):
         ok = ok and code == 0
+        if code == 0:
+            applied[job.label] = job.fingerprint()
+            state["mgmt"] = applied
     if not ok:
         log("mgmt: one or more services failed (see above)", Color.RED)
     return ok
 
 
 def release_mgmt(state: Dict) -> None:
-    """No services configured: drop leftover state; nothing remote is touched."""
-    state.pop("mgmt", None)
+    """No services configured: forget every record; nothing remote is touched."""
+    applied = _applied(state)
+    _forget(state, applied, list(applied))

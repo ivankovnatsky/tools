@@ -14,6 +14,7 @@ from tools.config import SECTIONS, null_section_errors
 from tools.fsutil import canonical_path
 from tools.mgmt import ONLY_SELECTED
 from tools.mgmt import plan as mgmt_plan
+from tools.mgmt import service_of as mgmt_service_of
 from tools.user import defaults as defaults_section
 from tools.user import launchd as launchd_section
 from tools.user import sops as sops_section
@@ -571,7 +572,7 @@ class _Defaults:
 
 
 class _Mgmt:
-    """Services by name. mgmt keeps no state, so nothing is set aside."""
+    """Services by name; records of unselected services are set aside."""
 
     def errors(self, raw, ctx):
         if raw is None:
@@ -592,13 +593,20 @@ class _Mgmt:
         }
 
     def split(self, state, view, ctx):
-        return {}
+        sec = state.get("mgmt")
+        if sec is None:
+            return {}
+        if not isinstance(sec, dict):
+            raise _bad_state("mgmt")
+        return {k: v for k, v in sec.items() if mgmt_service_of(k) not in view}
 
     def hide(self, state, stash):
-        pass
+        if stash:
+            state["mgmt"] = {k: v for k, v in state["mgmt"].items() if k not in stash}
 
     def restore(self, state, stash):
-        pass
+        if stash:
+            state["mgmt"] = {**(state.get("mgmt") or {}), **stash}
 
 
 _SECTIONS = {

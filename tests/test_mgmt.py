@@ -14,6 +14,7 @@ import trash_fake
 
 from tools import cli, mgmt, selection
 from tools import diff as diff_mod
+from tools.config import null_section_errors
 
 setUpModule = trash_fake.start
 tearDownModule = trash_fake.stop
@@ -308,13 +309,15 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(jobs, [])
                 self.assertIn(msg, errors[0][1])
 
-    def test_only_selected_service_is_left_out_but_checked(self):
+    def test_only_selected_service_is_marked_and_checked(self):
         config = {
             "jellyfin": {"baseUrl": "u", "onlySelected": True},
             "syncthing": {"baseUrl": "u", "configDir": "/st", "onlySelected": False},
         }
         jobs, errors = mgmt.plan(config, "/cfg")
-        self.assertEqual([j.service for j in jobs], ["syncthing"])
+        self.assertEqual(
+            [(j.service, j.only_selected) for j in jobs], [("jellyfin", True), ("syncthing", False)]
+        )
         self.assertEqual(errors, [])
         for raw, msg in (
             ({"apiKey": "x", "onlySelected": True}, "inline secret"),
@@ -334,6 +337,20 @@ class PlanTest(unittest.TestCase):
         self.assertFalse(mgmt.has_work({"arr": None}))
         self.assertTrue(mgmt.has_work({"arr": {}}))
         self.assertTrue(mgmt.has_work(["x"]))
+        for malformed in ([], False, "", 0):
+            self.assertTrue(mgmt.has_work(malformed), malformed)
+
+    def test_non_mapping_nextdns_profiles_is_an_error(self):
+        for profiles in ([], "", False, None):
+            with self.subTest(profiles=profiles):
+                jobs, errors = mgmt.plan({"nextdns": {"profiles": profiles}}, "/cfg")
+                self.assertEqual(jobs, [])
+                self.assertIn("nextdns.profiles must be a mapping", errors[0][1])
+        self.assertEqual(mgmt.plan({"nextdns": {}}, "/cfg"), ([], []))
+
+    def test_fingerprint_takes_mixed_key_types(self):
+        job = mgmt.Job("syncthing", "syncthing", ["declarative"], {"folders": {1: "a", "b": 2}})
+        self.assertEqual(len(job.fingerprint()), 64)
 
 
 class RunTest(unittest.TestCase):
@@ -371,9 +388,12 @@ class RunTest(unittest.TestCase):
             return [json.loads(line) for line in f]
 
     def test_deploy_runs_each_package_and_cleans_up(self):
-        state = {"mgmt": {"arr": {"fingerprints": {"x": "y"}}}}
+        state = {"mgmt": {"arr": "old"}}
         self.assertTrue(mgmt.install_mgmt(server_config(), "/cfg", state))
-        self.assertNotIn("mgmt", state)
+        self.assertEqual(
+            list(state["mgmt"]),
+            ["arr", "beszel", "forgejo", "jellyfin", "nextdns pro", "nextdns desktop", "syncthing"],
+        )
         arr = self.calls("arr")
         self.assertEqual(len(arr), 1)
         self.assertEqual(arr[0]["argv"][:2], ["sync", "--config-file"])
@@ -450,7 +470,7 @@ class RunTest(unittest.TestCase):
     def test_diff_shows_only_pending_services(self):
         pending = {"FAKE_EXIT_JELLYFIN": "10", "FAKE_EXIT_FORGEJO": "10"}
         with mock.patch.dict(os.environ, pending):
-            rows = dict(mgmt.diff_mgmt(server_config(), "/cfg"))
+            rows = dict(mgmt.diff_mgmt(server_config(), "/cfg", {}))
         self.assertEqual(
             rows,
             {
@@ -467,7 +487,7 @@ class RunTest(unittest.TestCase):
 
     def test_diff_reports_failures(self):
         with mock.patch.dict(os.environ, {"FAKE_EXIT_JELLYFIN": "1"}):
-            rows = dict(mgmt.diff_mgmt({"jellyfin": {"baseUrl": "u"}, "bogus": {}}, "/cfg"))
+            rows = dict(mgmt.diff_mgmt({"jellyfin": {"baseUrl": "u"}, "bogus": {}}, "/cfg", {}))
         self.assertEqual(rows["jellyfin"][-1], "    ! jellyfin-mgmt dry-run failed (exit 1)")
         self.assertEqual(rows["bogus"], ["    ! unknown service 'bogus'"])
 
@@ -495,6 +515,150 @@ class RunTest(unittest.TestCase):
         logged = " ".join(str(c.args[0]) for c in log.call_args_list)
         self.assertIn("jellyfin-mgmt: No space left on device", logged)
         self.assertEqual(len(self.calls("syncthing")), 1)
+
+
+class StateTest(unittest.TestCase):
+    setUp = RunTest.setUp
+    calls = RunTest.calls
+
+    def install(self, config, state):
+        with mock.patch("tools.mgmt.log") as log:
+            ok = mgmt.install_mgmt(config, "/cfg", state)
+        return ok, " ".join(str(c.args[0]) for c in log.call_args_list)
+
+    def test_records_a_fingerprint_per_service_and_profile(self):
+        state = {}
+        self.install(server_config(), state)
+        applied = state["mgmt"]
+        self.assertEqual(len({*applied.values()}), 7)
+        config = server_config()
+        config["nextdns"]["profiles"]["desktop"]["vars"] = {"x": "changed"}
+        before = dict(applied)
+        self.install(config, state)
+        changed = {k for k, v in state["mgmt"].items() if before[k] != v}
+        self.assertEqual(changed, {"nextdns desktop"})
+
+    def test_failed_job_keeps_its_old_record(self):
+        state = {"mgmt": {"jellyfin": "old"}}
+        with mock.patch.dict(os.environ, {"FAKE_EXIT_JELLYFIN": "1", "FAKE_EXIT_BESZEL": "1"}):
+            ok, _ = self.install(
+                {"jellyfin": {"baseUrl": "u"}, "beszel": {"baseUrl": "u", "systems": []}}, state
+            )
+        self.assertFalse(ok)
+        self.assertEqual(state["mgmt"], {"jellyfin": "old"})
+
+    def test_removed_service_and_profile_are_forgotten_not_deleted(self):
+        state = {}
+        self.install(server_config(), state)
+        config = server_config()
+        del config["forgejo"]
+        del config["nextdns"]["profiles"]["desktop"]
+        with mock.patch.dict(os.environ, {"FAKE_EXIT_JELLYFIN": "10"}):
+            rows = dict(mgmt.diff_mgmt(config, "/cfg", state))
+        forget = [f"    ~ forget ({mgmt.FORGET})"]
+        self.assertEqual(rows["forgejo"], forget)
+        self.assertEqual(rows["nextdns desktop"], forget)
+        self.assertEqual(len(rows), 3)
+        forgejo_calls = len(self.calls("forgejo"))
+        ok, logged = self.install(config, state)
+        self.assertTrue(ok)
+        self.assertIn("mgmt: forget forgejo", logged)
+        self.assertIn("mgmt: forget nextdns desktop", logged)
+        self.assertNotIn("forgejo", state["mgmt"])
+        self.assertNotIn("nextdns desktop", state["mgmt"])
+        self.assertIn("nextdns pro", state["mgmt"])
+        self.assertEqual(len(self.calls("forgejo")), forgejo_calls)
+
+    def test_service_with_config_errors_keeps_its_records(self):
+        state = {"mgmt": {"jellyfin": "j", "nextdns desktop": "n"}}
+        config = {"jellyfin": {"apiKey": "x"}, "nextdns": {"profiles": {"desktop": {}}}}
+        self.assertEqual(
+            {k for k, rows in mgmt.diff_mgmt(config, "/cfg", state) if "forget" in rows[0]},
+            set(),
+        )
+        self.install(config, state)
+        self.assertEqual(state["mgmt"], {"jellyfin": "j", "nextdns desktop": "n"})
+        self.install(["x"], state)
+        self.assertEqual(state["mgmt"], {"jellyfin": "j", "nextdns desktop": "n"})
+
+    def test_only_selected_service_keeps_its_records_unrun(self):
+        state = {"mgmt": {"jellyfin": "j"}}
+        self.install({"jellyfin": {"baseUrl": "u", "onlySelected": True}}, state)
+        self.assertEqual(state["mgmt"], {"jellyfin": "j"})
+        self.assertEqual(self.calls("jellyfin"), [])
+
+    def test_null_nextdns_profiles_is_held(self):
+        errors = null_section_errors({"mgmt": {"nextdns": {"profiles": None}}})
+        self.assertIn("mgmt.nextdns.profiles must be a mapping", errors["mgmt"][0])
+
+    def test_malformed_section_or_profiles_keep_records(self):
+        recorded = {"jellyfin": "j", "nextdns desktop": "n"}
+        for config in ([], False, {"nextdns": {"profiles": []}, "jellyfin": {"apiKey": "x"}}):
+            with self.subTest(config=config):
+                state = {"mgmt": dict(recorded)}
+                self.assertEqual(
+                    [
+                        r
+                        for _k, rows in mgmt.diff_mgmt(config, "/cfg", state)
+                        for r in rows
+                        if "forget" in r
+                    ],
+                    [],
+                )
+                ok, _ = self.install(config, state)
+                self.assertFalse(ok)
+                self.assertEqual(state["mgmt"], recorded)
+
+    def test_deploy_with_malformed_section_fails_and_keeps_records(self):
+        for config in ([], False):
+            with self.subTest(config=config):
+                state = {"mgmt": {"jellyfin": "j"}}
+                with (
+                    mock.patch.object(cli, "load_json", return_value=state),
+                    mock.patch.object(cli, "migrate_state_file"),
+                    mock.patch.object(cli, "save_state"),
+                    mock.patch.object(cli, "state_lock"),
+                    mock.patch("tools.mgmt.log"),
+                ):
+                    self.assertFalse(cli._deploy({"mgmt": config}, "/tmp", ("mgmt",)))
+                self.assertEqual(state["mgmt"], {"jellyfin": "j"})
+
+    def test_interrupt_keeps_records_of_finished_jobs(self):
+        config = {"jellyfin": {"baseUrl": "u"}, "syncthing": {"baseUrl": "u", "configDir": "/st"}}
+        real = mgmt._run
+
+        def run(job, dry_run, capture=False):
+            if job.service == "syncthing":
+                raise KeyboardInterrupt
+            return real(job, dry_run, capture)
+
+        state = {}
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": "1"}),
+            mock.patch.object(mgmt, "_run", side_effect=run),
+            mock.patch("tools.mgmt.log"),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            mgmt.install_mgmt(config, "/cfg", state)
+        self.assertEqual(list(state["mgmt"]), ["jellyfin"])
+
+    def test_release_forgets_everything(self):
+        state = {"mgmt": {"jellyfin": "j"}}
+        self.assertEqual(
+            mgmt.diff_mgmt({}, "/cfg", state), [("jellyfin", [f"    ~ forget ({mgmt.FORGET})"])]
+        )
+        with mock.patch("tools.mgmt.log") as log:
+            mgmt.release_mgmt(state)
+        self.assertNotIn("mgmt", state)
+        self.assertIn("mgmt: forget jellyfin", log.call_args.args[0])
+
+    def test_show_diff_reports_records_of_an_emptied_section(self):
+        path = f"{self.tmp}/state.json"
+        with open(path, "w") as f:
+            json.dump({"mgmt": {"jellyfin": "j"}}, f)
+        with mock.patch.object(diff_mod, "log"):
+            self.assertFalse(diff_mod.show_diff({"stateFile": path}, self.tmp, ("mgmt",)))
+            self.assertTrue(diff_mod.show_diff({"stateFile": path}, self.tmp, ("files",)))
 
 
 class OnlyTest(unittest.TestCase):
@@ -533,6 +697,33 @@ class OnlyTest(unittest.TestCase):
         self.assertTrue(self.deploy("mgmt:jellyfin"))
         self.assertEqual(len(self.calls("jellyfin")), 1)
         self.assertEqual(len(self.calls("nextdns")), 2)
+
+    def test_narrowed_run_keeps_unselected_records(self):
+        self.assertTrue(self.deploy("mgmt:nextdns"))
+        self.assertTrue(self.deploy("mgmt:jellyfin"))
+        with open(f"{self.tmp}/state.json") as f:
+            applied = json.load(f)["mgmt"]
+        self.assertEqual(set(applied), {"jellyfin", "nextdns a", "nextdns b"})
+        stale = {**applied, "gone": "x", "nextdns c": "y"}
+        with open(f"{self.tmp}/state.json", "w") as f:
+            json.dump({"mgmt": stale}, f)
+        self.assertTrue(self.deploy("mgmt:jellyfin"))
+        with open(f"{self.tmp}/state.json") as f:
+            self.assertEqual(json.load(f)["mgmt"], stale)
+        self.assertTrue(self.deploy("mgmt:nextdns"))
+        with open(f"{self.tmp}/state.json") as f:
+            self.assertEqual(set(json.load(f)["mgmt"]), set(applied) | {"gone"})
+        self.assertTrue(self.deploy())
+        with open(f"{self.tmp}/state.json") as f:
+            self.assertEqual(set(json.load(f)["mgmt"]), set(applied))
+
+    def test_malformed_state_refuses_a_narrowed_run(self):
+        state = {"mgmt": ["x"]}
+        errors = selection.state_errors(
+            selection.parse(["mgmt:jellyfin"]), self.config(), self.tmp, state
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertIn("state for mgmt is malformed", errors[0])
 
     def test_diff_with_only(self):
         parsed = selection.parse(["mgmt:nextdns"])
@@ -578,8 +769,8 @@ class GatingTest(unittest.TestCase):
     def test_absent_section_is_a_no_op(self):
         self._deploy({}, {}).assert_not_called()
 
-    def test_empty_section_is_a_no_op_and_drops_old_state(self):
-        state = {"mgmt": {"arr": {"fingerprints": {"x": "y"}}}}
+    def test_empty_section_is_a_no_op_and_forgets_old_state(self):
+        state = {"mgmt": {"arr": "x"}}
         self._deploy({"mgmt": {}}, state).assert_not_called()
         self.assertNotIn("mgmt", state)
 
