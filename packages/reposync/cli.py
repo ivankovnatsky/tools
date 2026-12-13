@@ -61,12 +61,15 @@ def get_system_uptime():
     if sys.platform != "darwin":
         return None
 
-    result = subprocess.run(
-        ["sysctl", "-n", "kern.boottime"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.boottime"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
     if result.returncode != 0:
         return None
 
