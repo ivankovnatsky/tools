@@ -908,7 +908,9 @@ def show_diff(
             sections.append(("flatpak", changes))
 
     if "settingsctl" in active and settingsctl_has_work(config.get("settingsctl"), state):
-        changes = diff_settingsctl(config.get("settingsctl"), config.get("paths"), state=state)
+        changes = diff_settingsctl(
+            config.get("settingsctl"), config.get("paths"), state=state, update=update
+        )
         if changes:
             sections.append(("settingsctl", changes))
 
@@ -983,7 +985,7 @@ def show_diff(
         sections.append(("restart", [f"  ~ restart {proc}" for proc in restarts]))
 
     if "mgmt" in active and (mgmt_has_work(config.get("mgmt")) or mgmt_has_records(state)):
-        subsections = diff_mgmt(config.get("mgmt"), config_dir, state)
+        subsections = diff_mgmt(config.get("mgmt"), config_dir, state, update)
         if subsections:
             sections.append(("mgmt", subsections))
 

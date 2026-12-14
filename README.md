@@ -60,6 +60,9 @@ tools validate CONFIG... [--platform darwin|linux] [--config-dir DIR]          #
   - `fetch`: tracked files without a `sha256` pin are downloaded again (and
     their `install` script re-run).
   - `files`: every distinct `onUpdate` command runs once (see below).
+  - `settingsctl`: `scalingInit`, and a `defaultBrowser` the read cannot name,
+    run again even though state records them applied; `mgmt`: every service
+    runs, also those whose dry-run reports nothing to change.
   - `pi`, `mcp` and `curlShell` have no upgrade step.
 - `--config` accepts a file or a directory and may be repeated; configs are
   deep-merged in order (scalars replace, dicts recurse, lists replace).
@@ -1257,8 +1260,8 @@ settingsctl:
   accessibility: [Hammerspoon, kitty]         # settings accessibility enable / revoke
   loginItems: [Hammerspoon, LosslessSwitcher] # settings login add / remove
   appearanceInit: true    # settings appearance --init, once
-  scalingInit: true       # settings scaling --init, every run
-  locationInit: true      # settings location --init, every run
+  scalingInit: true       # settings scaling --init, while pending
+  locationInit: true      # settings location --init, while off
   defaultBrowser: firefox # settings defaultbrowser set; macOS asks to confirm
   # root only: sudo tools deploy
   hostName: my-mac        # settings hostname set --host-name
@@ -1285,10 +1288,25 @@ settingsctl:
 - `appearanceInit` switches to dark mode once; tools records
   `appearanceInit: true` in `state.json` and later toggles are yours. Dropping
   the key forgets the record, so adding it back initialises again.
-- `scalingInit` and `locationInit` run on every deploy, like a nix-darwin
-  activation script, so `diff` always lists them. `settings scaling --init`
-  sets the built-in display to the model's mode unless it is already there;
-  `settings location --init` only reports when Location Services is off.
+- `scalingInit` runs `settings scaling --init` (sets the built-in display to
+  the model's mode) while `settings scaling --status --json` reports it
+  pending; `initPending` is null when `--init` would skip for another reason
+  (no built-in display read, unknown model). Once the status shows it done,
+  `scalingInit: true` is recorded in `state.json`; an unknown status (also a
+  `settings` too old for `--json`) then skips it, and runs it on every deploy
+  while nothing is recorded. A run the status does not confirm drops the
+  record. `deploy --update` runs it despite the record. Dropping the key
+  forgets the record.
+- `locationInit` runs `settings location --init`, which only reports, on every
+  deploy while Location Services is off.
+- `defaultbrowser` names no current browser for some apps (Chrome, seen
+  2026-12). Then `defaultBrowser` is skipped when `settingsctl.previous`
+  records tools wrote the declared browser and no read ever named it
+  (`named: true` once one did, so an unnamed read after that is drift). A
+  read naming another browser still sets it, a failed set drops the record,
+  and `deploy --update` sets it again. Removing the key then restores the
+  prior browser. A declined macOS prompt cannot be seen: `deploy --update`
+  asks again.
 - Lists are additive plus revoke. A privacy list with names not yet recorded
   reads the pane (`settings <pane> list --json`) and enables the configured
   names that are not on; fully recorded lists skip the pane. Login items are
@@ -1674,6 +1692,11 @@ module builds it, and deploy runs:
   it would (its output is shown as pending); any other exit is a failure.
   arr's masked secrets (passwords, API keys) can't be compared, so they are
   re-sent on every deploy without counting as pending.
+- Deploy skips a service (or NextDNS profile) whose recorded fingerprint
+  matches its input when its `--dry-run` exits 0; any other exit runs it.
+  arr always runs (its masked secrets), and so does every service under
+  `deploy --update`, whose preview lists them as `~ run again (--update)`. The fingerprint covers paths, not file contents: an edited
+  profile or secret file is caught by the dry-run, not the fingerprint.
 - A config error or a failing package fails that service; the others still run.
 - `onlySelected: true` on a service leaves it out of whole-section runs
   (`tools deploy`, `--scope mgmt`); it runs only with `--only mgmt:<service>`,

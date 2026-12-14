@@ -1129,7 +1129,9 @@ def _run_sections(
 
     # After uv (installs settingsctl) and brew (installs the apps it grants).
     if "settingsctl" in active and settingsctl_has_work(config.get("settingsctl"), state):
-        success &= install_settingsctl(config.get("settingsctl"), config.get("paths"), state=state)
+        success &= install_settingsctl(
+            config.get("settingsctl"), config.get("paths"), state=state, update=update
+        )
 
     root_state = state.get(ROOT_KEY)
     if "users" in active and users_has_work(config.get("users"), root_state):
@@ -1187,7 +1189,7 @@ def _run_sections(
 
     # Talks to service APIs; gated so an absent section makes no network calls.
     if "mgmt" in active and mgmt_has_work(config.get("mgmt")):
-        success &= install_mgmt(config.get("mgmt"), config_dir, state)
+        success &= install_mgmt(config.get("mgmt"), config_dir, state, update)
     elif "mgmt" in active:
         release_mgmt(state)
 
@@ -1261,8 +1263,9 @@ def main(verbose):
     is_flag=True,
     help=(
         "Also upgrade what is already installed "
-        "(packages, git checkouts, skill sources, fetched files) "
-        "and run files onUpdate hooks."
+        "(packages, git checkouts, skill sources, fetched files), "
+        "run files onUpdate hooks, and re-apply settingsctl keys and mgmt services "
+        "that state records as applied."
     ),
 )
 def deploy(config, scope, only, approve, update):
