@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 
 import click
@@ -79,6 +80,20 @@ def scaling_toggle() -> int:
     return 1
 
 
+def scaling_init_check(display: dict | None) -> tuple[str | None, str | None]:
+    """(mode `--init` would set, or None when it would skip; why it would skip)."""
+    if not display:
+        return None, "no built-in display"
+    if scaling_known_modes_missing(display):
+        return None, "model resolutions not found"
+    init_mode = scaling_get_init_mode()
+    if init_mode not in ("default", "scaled"):
+        return None, f"invalid mode {init_mode!r}"
+    if scaling_get_current_mode_name(display) == init_mode:
+        return None, f"already at {init_mode}"
+    return init_mode, None
+
+
 def register(cli):
     @cli.command()
     @click.option("--status", is_flag=True, help="Show current scaling mode")
@@ -95,41 +110,49 @@ def register(cli):
     @click.option(
         "--dock", "also_dock", is_flag=True, help="Also toggle dock auto-hide"
     )
-    def scaling(status, init, mode, also_dock):
+    @click.option(
+        "--json", "as_json", is_flag=True, help="With --status: output as JSON"
+    )
+    def scaling(status, init, mode, also_dock, as_json):
         """Toggle display scaling (macOS only)"""
         if not is_macos():
             print("Scaling settings only available on macOS", file=sys.stderr)
             sys.exit(1)
 
+        if as_json and (not status or init or mode):
+            print("Error: --json needs --status alone", file=sys.stderr)
+            sys.exit(1)
+
+        if status and as_json:
+            display = scaling_get_builtin_display()
+            init_mode, why = scaling_init_check(display)
+            mode_name = scaling_get_current_mode_name(display) if display else None
+            # null when --init would skip for another reason (no display read, unknown model)
+            # or the current resolution is not listed.
+            if display and not display.get("resolution"):
+                pending = None
+            elif init_mode:
+                pending = True
+            else:
+                pending = False if why.startswith("already at") else None
+            print(json.dumps({"mode": mode_name, "initPending": pending, "skip": why}))
+            return
+
         if init:
             display = scaling_get_builtin_display()
-            if not display:
-                print("Skipping scaling init (no built-in display)")
-                return
-            # Warn and exit 0: activation runs with `set -e`.
-            if scaling_known_modes_missing(display):
-                print(
-                    "Skipping scaling init (model resolutions not found)",
-                    file=sys.stderr,
-                )
-                return
-            init_mode = scaling_get_init_mode()
-            if init_mode not in ("default", "scaled"):
-                print(
-                    f"Skipping scaling init (invalid mode {init_mode!r})",
-                    file=sys.stderr,
-                )
-                return
-            mode_name = scaling_get_current_mode_name(display)
-            if mode_name == init_mode:
-                print(f"Skipping scaling init (already at {init_mode})")
+            init_mode, why = scaling_init_check(display)
+            if init_mode is None:
+                # Nothing to do here, so exit 0; a failed switch below exits 1.
+                quiet = why == "no built-in display" or why.startswith("already at")
+                print(f"Skipping scaling init ({why})", file=sys.stdout if quiet else sys.stderr)
                 return
             result = scaling_set_mode(init_mode)
             if result == 0:
                 label = "larger text" if init_mode == "scaled" else "more space"
                 print(f"Initialized scaling to {label}")
             else:
-                print("Skipping scaling init (switch failed)", file=sys.stderr)
+                print("Scaling init failed (switch failed)", file=sys.stderr)
+                sys.exit(1)
             return
 
         if status:
