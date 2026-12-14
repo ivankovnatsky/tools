@@ -9,7 +9,7 @@ Config shape::
       accessibility: [Hammerspoon]               # settings accessibility enable / revoke
       loginItems: [Hammerspoon, LosslessSwitcher]  # settings login add / remove
       appearanceInit: true                       # settings appearance --init, once
-      scalingInit: true                          # settings scaling --init, every run
+      scalingInit: true                          # settings scaling --init, while pending
       locationInit: true                         # settings location --init, while off
       defaultBrowser: firefox                    # settings defaultbrowser set
       # root only (sudo tools deploy):
@@ -35,10 +35,13 @@ an apply confirms them. Names whose revoke failed stay recorded. An unreadable l
 list fails the section.
 
 `appearanceInit` runs `settings appearance --init` once and records it. `scalingInit`
-runs `settings scaling --init` on every deploy, like an activation script; it checks
-first and skips when there is nothing to do. `locationInit` runs `settings location
---init` (which only reports) while `settings location --status` is not enabled. Every other
-key is read first (`settings ... get --json`) and set only when it differs. Root keys
+runs `settings scaling --init` while `settings scaling --status --json` reports it
+pending; once a status read shows it done it is recorded, and an unreadable status (a
+`settings` without `--json`) then skips it. `locationInit` runs `settings location --init` (which
+only reports) while `settings location --status` is not enabled. Every other key is read
+first (`settings ... get --json`) and set only when it differs; a default browser the read
+cannot name is left alone when tools last wrote the declared one. `update` (`deploy
+--update`) runs what only a record skipped. Root keys
 run in the sudo phase; as the user they are read and reported in a note. The first set
 of a scalar key records its prior value under `settingsctl.previous` (root's records for
 root keys); when the key leaves config that value is set again if the key still holds
@@ -91,6 +94,7 @@ NO_STATE = "--no-state"
 SUDO_VARS = ("SUDO_USER", "SUDO_UID", "SUDO_GID", "SUDO_COMMAND")
 APPEARANCE_INIT = ["appearance", "--init"]
 EVERY_RUN = {"scalingInit": ["scaling", "--init"], "locationInit": ["location", "--init"]}
+SCALING_STATUS = ("scaling", "--status")
 REVOKE_DELETES = ("accessibility",)
 PANE = {"fullDiskAccess": "fulldiskaccess", "accessibility": "accessibility"}
 ENABLE = {
@@ -591,10 +595,12 @@ def plan_user(
     record: Optional[Dict[str, List[str]]] = None,
     inited: bool = False,
     doubtful: Optional[Dict[str, List[str]]] = None,
+    state: Optional[Dict] = None,
+    force: bool = False,
 ) -> Tuple[List[Tuple[str, List[str]]], List[str]]:
     """([(diff row, settings args)], read errors) for user keys and recorded lists."""
     steps, list_errors = plan_lists(spec, runner, record or {}, doubtful)
-    todo, errors = plan_other(spec, runner, inited)
+    todo, errors = plan_other(spec, runner, inited, state=state, force=force)
     return [(step.row, step.args) for step in steps] + todo, list_errors + errors
 
 
@@ -603,14 +609,46 @@ def _location_on(runner: Runner) -> bool:
     return rc == 0 and stdout.strip() == "Location Services: enabled"
 
 
+def _scaling_pending(runner: Optional[Runner]) -> Optional[bool]:
+    """Whether `settings scaling --init` would change the display; None when unknown
+    (a failed read, or a `settings` too old for `scaling --status --json`)."""
+    if not runner:
+        return None
+    try:
+        pending = runner.get(*SCALING_STATUS).get("initPending")
+    except RuntimeError:
+        return None
+    return pending if isinstance(pending, bool) else None
+
+
+def _scaled(state: Optional[Dict]) -> bool:
+    section = (state or {}).get("settingsctl")
+    return isinstance(section, dict) and section.get("scalingInit") is True
+
+
+# Set on a defaultBrowser record once a read named the written browser: an unnamed read
+# after that is drift, not a browser `defaultbrowser` cannot name.
+NAMED = "named"
+
+
+def _unnamed_written(entry: Dict):
+    """The browser tools wrote, when no read ever named it, else None."""
+    return None if entry.get(NAMED) else entry.get("written")
+
+
 def plan_other(
     spec: Dict,
     runner: Optional[Runner],
     inited: bool = False,
     priors: Optional[Dict] = None,
     held: Optional[set] = None,
+    state: Optional[Dict] = None,
+    force: bool = False,
 ) -> Tuple[List[Tuple[str, List[str]]], List[str]]:
-    """([(diff row, settings args)], read errors) for the user keys that are not lists."""
+    """([(diff row, settings args)], read errors) for the user keys that are not lists.
+    A setting the live read cannot settle is skipped when state records it applied with
+    the declared value, unless ``force``; a definite read always decides. `held` gets
+    `scalingInit` when it needs no run."""
     priors = {} if priors is None else priors
     held = set() if held is None else held
     todo: List[Tuple[str, List[str]]] = []
@@ -618,8 +656,16 @@ def plan_other(
     if spec.get("appearanceInit") and not inited:
         todo.append((f"  ~ settings {_shown(APPEARANCE_INIT)}", APPEARANCE_INIT))
     for key, cmd in EVERY_RUN.items():
-        if spec.get(key) and not (key == "locationInit" and runner and _location_on(runner)):
-            todo.append((f"  ~ settings {_shown(cmd)}", cmd))
+        if not spec.get(key):
+            continue
+        if key == "locationInit" and runner and _location_on(runner):
+            continue
+        if key == "scalingInit":
+            pending = _scaling_pending(runner)
+            if pending is False or (pending is None and _scaled(state) and not force):
+                held.add(key)
+                continue
+        todo.append((f"  ~ settings {_shown(cmd)}", cmd))
     if "defaultBrowser" in spec and runner:
         want = spec["defaultBrowser"]
         try:
@@ -629,6 +675,13 @@ def plan_other(
                     f"defaultBrowser: {want!r} is not an installed browser"
                     f" (have {', '.join(current.get('browsers') or []) or 'none'})"
                 )
+            elif (
+                current.get("defaultBrowser") is None
+                and not force
+                and _unnamed_written(previous(state).get("defaultBrowser", {})) == want
+            ):
+                # `defaultbrowser` marks no current browser for some apps (seen with Chrome).
+                pass
             elif current.get("defaultBrowser") != want:
                 cmd = ["defaultbrowser", "set", want]
                 priors["defaultBrowser"] = current.get("defaultBrowser")
@@ -776,6 +829,11 @@ def _restore_args(rid: str, prior) -> List[str]:
     return [{"timeZone": "timezone", "defaultBrowser": "defaultbrowser"}[key], "set", prior]
 
 
+def _browser_unnamed(runner: Runner) -> bool:
+    """`defaultbrowser` names no current browser (see plan_other)."""
+    return runner.get("defaultbrowser", "get").get("defaultBrowser") is None
+
+
 class UnknownValue(Exception):
     """A recorded value settings rejects (a zone it no longer knows)."""
 
@@ -820,8 +878,14 @@ def plan_restore(
         entry = records[rid]
         prior = entry.get("prior")
         try:
-            written = "written" in entry and _holds(rid, entry["written"], runner)
-            if _holds(rid, prior, runner):
+            # Unreadable, as in plan_other: trust what tools wrote, so restore.
+            unnamed = (
+                rid == "defaultBrowser"
+                and _unnamed_written(entry) is not None
+                and _browser_unnamed(runner)
+            )
+            written = unnamed or ("written" in entry and _holds(rid, entry["written"], runner))
+            if not unnamed and _holds(rid, prior, runner):
                 forget.append((rid, "already gone"))
                 continue
             if not written:
@@ -900,6 +964,7 @@ def has_work(raw, state: Optional[Dict] = None) -> bool:
         raw is not None
         or bool(recorded(state))
         or _inited(state)
+        or _scaled(state)
         or bool(previous(state))
         or bool(_root_previous(state))
     )
@@ -954,6 +1019,7 @@ def diff_settingsctl(
     root: Optional[bool] = None,
     executable: Callable[[str], bool] = _executable,
     state: Optional[Dict] = None,
+    update: bool = False,
 ) -> List[str]:
     if sys.platform != "darwin":
         return []
@@ -980,7 +1046,9 @@ def diff_settingsctl(
     record = recorded(state)
     if _needs_cli_as_user(spec, record, prev) and not runner:
         rows.append(f"  ? `settings` not found (looked in {looked})")
-    todo, read_errors = plan_user(spec, runner, record, _init_done(state), unconfirmed(state))
+    todo, read_errors = plan_user(
+        spec, runner, record, _init_done(state), unconfirmed(state), state, update
+    )
     rows += [f"  ? {e}" for e in read_errors] + [row for row, _ in todo]
     if runner and prev:
         restores, forget, restore_errors = plan_restore(spec, runner, prev, USER_IDS)
@@ -1047,6 +1115,7 @@ def _store(
     state: Optional[Dict],
     lists: Optional[Dict[str, Tuple[List[str], List[str]]]],
     inited: bool,
+    scaled: bool = False,
 ) -> None:
     """Write the `settingsctl` record; lists None keeps the recorded lists."""
     if state is None:
@@ -1067,10 +1136,11 @@ def _store(
             section["unconfirmed"] = doubtful
         else:
             section.pop("unconfirmed", None)
-    if inited:
-        section["appearanceInit"] = True
-    else:
-        section.pop("appearanceInit", None)
+    for key, done in (("appearanceInit", inited), ("scalingInit", scaled)):
+        if done:
+            section[key] = True
+        else:
+            section.pop(key, None)
     if section:
         state["settingsctl"] = section
     else:
@@ -1085,6 +1155,7 @@ def install_settingsctl(
     root: Optional[bool] = None,
     executable: Callable[[str], bool] = _executable,
     state: Optional[Dict] = None,
+    update: bool = False,
 ) -> bool:
     if sys.platform != "darwin":
         log("settingsctl: skipping, not macOS", Color.YELLOW)
@@ -1101,6 +1172,7 @@ def install_settingsctl(
         return True
     record = {} if root else recorded(state)
     inited = bool(spec.get("appearanceInit")) and _init_done(state)
+    scaled = bool(spec.get("scalingInit")) and _scaled(state)
     if not root:
         if has_root and not privilege.UNDER_SUDO:
             count = sum(1 for k in ROOT_KEYS if k in spec)
@@ -1108,7 +1180,7 @@ def install_settingsctl(
             log(f"settingsctl: {msg}", Color.YELLOW)
         _hint_root_restores(spec, state)
         if not _needs_cli_as_user(spec, record, prev):
-            _store(state, None, inited)
+            _store(state, None, inited, scaled)
             return True
     cli, looked = find_cli(spec, paths, root, which, executable)
     if not cli:
@@ -1135,11 +1207,14 @@ def install_settingsctl(
     plan, list_errors = plan_lists(spec, runner, record, doubtful)
     priors = {}
     held = set()
-    todo, other_errors = plan_other(spec, runner, inited, priors, held)
+    todo, other_errors = plan_other(spec, runner, inited, priors, held, state, update)
+    scaled = scaled or "scalingInit" in held
     restores, forget, restore_errors = plan_restore(spec, runner, prev, USER_IDS)
     read_errors = list_errors + other_errors + restore_errors
     wanted = _wanted(spec, USER_IDS)
     _remember(prev, wanted, priors, held)
+    if "defaultBrowser" in held and "defaultBrowser" in prev:
+        prev["defaultBrowser"][NAMED] = True
     _store_previous(state, prev)
     for err in read_errors:
         log(f"settingsctl: {err}", Color.RED)
@@ -1160,11 +1235,24 @@ def install_settingsctl(
         success = ok and success
         if args == APPEARANCE_INIT and ok:
             inited = True
-        if ok and args[0] == "defaultbrowser" and "defaultBrowser" in prev:
-            prev["defaultBrowser"]["written"] = wanted["defaultBrowser"]
+        # Recorded only when a status read confirms it (an old `settings` exits 0 on
+        # failure); an unknown status after a run keeps the record as it was.
+        if args == EVERY_RUN["scalingInit"]:
+            after = _scaling_pending(runner) if ok else True
+            if after is not None:
+                scaled = after is False
+        if args[0] == "defaultbrowser" and "defaultBrowser" in prev:
+            entry = prev["defaultBrowser"]
+            if ok:
+                entry["written"] = wanted["defaultBrowser"]
+                entry.pop(NAMED, None)
+            elif entry.get("written") == wanted["defaultBrowser"]:
+                # A failed set must not leave a record that later skips it.
+                entry.pop("written", None)
+                entry.pop(NAMED, None)
     success = _settle(runner, prev, restores, forget) and success
     if state is not None:
         lists = {key: _still_recorded(key, spec, doubtful, results, runner) for key in LIST_KEYS}
-        _store(state, lists, inited)
+        _store(state, lists, inited, scaled)
         _store_previous(state, prev)
     return success and not read_errors

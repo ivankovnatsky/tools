@@ -33,6 +33,8 @@ class FakeCli:
         self.unreadable = set()
         self.stuck = set()
         self.location = False
+        # `scaling --status --json` initPending; None: a settings without --json
+        self.scaling_pending = None
         self.calls = []
         self.envs = []
 
@@ -56,10 +58,19 @@ class FakeCli:
             rows = [{"name": n, "enabled": on} for n, on in self.panes[verb].items()]
             return 0, json.dumps({"items": rows}), ""
         assert "set" not in args[1:2], args
+        if args == ["scaling", "--status", "--json"]:
+            if self.scaling_pending is None:
+                return 2, "", "Error: No such option '--json'."
+            pending = None if self.scaling_pending == "unknown" else self.scaling_pending
+            return 0, json.dumps({"mode": "default", "initPending": pending}), ""
         if args == ["location", "--status"]:
             return 0, f"Location Services: {'enabled' if self.location else 'disabled'}\n", ""
         if verb in ("appearance", "scaling", "location"):
-            return (1 if "--init" in self.stuck else 0), "", ""
+            if "--init" in self.stuck:
+                return 1, "", ""
+            if verb == "scaling" and self.scaling_pending is True:
+                self.scaling_pending = False
+            return 0, "", ""
         ok = True
         names = args[-1].split(",")
         for name in names:
@@ -617,7 +628,11 @@ class ListRecordTest(SettingsctlCase):
     def test_root_ignores_records(self):
         state = self.removed_state()
         ok = settingsctl.install_settingsctl(
-            {"timeZone": "UTC"}, root=True, which=lambda _: None, state=state
+            {"timeZone": "UTC"},
+            root=True,
+            which=lambda _: None,
+            executable=lambda _: False,  # never the machine's own settings
+            state=state,
         )
         self.assertFalse(ok)
         self.assertEqual(state, self.removed_state())
@@ -678,15 +693,108 @@ class AppearanceInitTest(SettingsctlCase):
 
 
 class EveryRunInitTest(SettingsctlCase):
-    def test_runs_every_deploy_without_a_record(self):
-        raw = {"scalingInit": True, "locationInit": True}
-        expected = [["scaling", "--init"], ["location", "--init"]]
+    def test_location_runs_every_deploy_while_off(self):
+        raw = {"locationInit": True}
         state = {}
         for _ in range(2):
-            self.assert_preview_matches(raw, state, expected)
+            self.assert_preview_matches(raw, state, [["location", "--init"]])
             ok, commands = self._install(raw, state=state)
             self.assertTrue(ok)
-            self.assertEqual(commands, expected)
+            self.assertEqual(commands, [["location", "--init"]])
+        self.assertEqual(state, {})
+
+    def test_unreadable_status_runs_until_a_read_confirms(self):
+        raw = {"scalingInit": True}
+        state = {}
+        for _ in range(2):
+            self.assert_preview_matches(raw, state, [["scaling", "--init"]])
+            self.assertEqual(self._install(raw, state=state), (True, [["scaling", "--init"]]))
+            self.assertEqual(state, {})
+
+    def test_unreadable_status_trusts_the_record(self):
+        raw = {"scalingInit": True}
+        state = {"settingsctl": {"scalingInit": True}}
+        self.assert_preview_matches(raw, state, [])
+        self.assertEqual(self._install(raw, state=state), (True, []))
+        self.assertEqual(state, {"settingsctl": {"scalingInit": True}})
+
+    def test_null_status_is_unknown(self):
+        self.fake.scaling_pending = "unknown"
+        state = {}
+        self.assert_preview_matches({"scalingInit": True}, state, [["scaling", "--init"]])
+        self.assertEqual(self._install({"scalingInit": True}, state=state)[0], True)
+        self.assertEqual(state, {})
+        state = {"settingsctl": {"scalingInit": True}}
+        self.assert_preview_matches({"scalingInit": True}, state, [])
+
+    def test_forced_run_with_unknown_status_keeps_the_record(self):
+        state = {"settingsctl": {"scalingInit": True}}
+        self.fake.scaling_pending = "unknown"
+        ok = settingsctl.install_settingsctl(
+            {"scalingInit": True},
+            which=lambda _: S,
+            run=self.fake.run,
+            root=False,
+            state=state,
+            update=True,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(state, {"settingsctl": {"scalingInit": True}})
+
+    def test_failed_repair_drops_the_record(self):
+        self.fake.scaling_pending = True
+        self.fake.stuck.add("--init")
+        state = {"settingsctl": {"scalingInit": True}}
+        ok, _ = self._install({"scalingInit": True}, state=state)
+        self.assertFalse(ok)
+        self.assertEqual(state, {})
+
+    def test_init_confirmed_by_status_is_recorded(self):
+        self.fake.scaling_pending = True
+        state = {}
+        ok, commands = self._install({"scalingInit": True}, state=state)
+        self.assertEqual((ok, commands), (True, [["scaling", "--init"]]))
+        self.assertEqual(state, {"settingsctl": {"scalingInit": True}})
+
+    def test_scaling_follows_a_definite_status(self):
+        raw = {"scalingInit": True}
+        state = {"settingsctl": {"scalingInit": True}}
+        self.fake.scaling_pending = True
+        self.assert_preview_matches(raw, state, [["scaling", "--init"]])
+        self.assertEqual(self._install(raw, state=state), (True, [["scaling", "--init"]]))
+        self.fake.scaling_pending = False
+        fresh = {}
+        self.assert_preview_matches(raw, fresh, [])
+        self.assertEqual(self._install(raw, state=fresh), (True, []))
+        self.assertEqual(fresh, {"settingsctl": {"scalingInit": True}})
+
+    def test_update_reruns_a_recorded_scaling_init(self):
+        raw = {"scalingInit": True}
+        state = {"settingsctl": {"scalingInit": True}}
+        rows = settingsctl.diff_settingsctl(
+            raw, which=lambda _: S, run=self.fake.run, root=False, state=state, update=True
+        )
+        self.assertEqual(rows, ["  ~ settings scaling --init"])
+        ok = settingsctl.install_settingsctl(
+            raw, which=lambda _: S, run=self.fake.run, root=False, state=state, update=True
+        )
+        self.assertTrue(ok)
+        self.assertIn(["scaling", "--init"], self.fake.calls)
+
+    def test_failed_scaling_init_is_not_recorded(self):
+        self.fake.stuck.add("--init")
+        state = {}
+        ok, _ = self._install({"scalingInit": True}, state=state)
+        self.assertFalse(ok)
+        self.assertEqual(state, {})
+
+    def test_dropping_scaling_init_forgets_the_record(self):
+        state = {"settingsctl": {"scalingInit": True}}
+        self.assertTrue(settingsctl.has_work(None, state))
+        self.assertEqual(self._install(None, state=state), (True, []))
+        self.assertEqual(state, {})
+        state = {"settingsctl": {"scalingInit": True}}
+        self.assertEqual(self._install({"scalingInit": False}, state=state), (True, []))
         self.assertEqual(state, {})
 
     def test_location_on_is_a_no_op(self):
@@ -839,6 +947,85 @@ class HostKeysTest(HostCase):
             ["  ~ settings defaultbrowser set firefox (now 'safari')"],
         )
         self.assertTrue(self.install(raw, root=False))
+        self.assertEqual(self.fake.sets(), [["defaultbrowser", "set", "firefox"]])
+
+    def test_unreadable_browser_trusts_what_tools_wrote(self):
+        self.fake.browser = {"defaultBrowser": None, "browsers": ["safari", "chrome"]}
+        raw = {"defaultBrowser": "chrome"}
+        row = "  ~ settings defaultbrowser set chrome (now (not set))"
+        state = {}
+        self.assertEqual(self.diff(raw, root=False, state=state), [row])
+        self.assertTrue(self.install(raw, root=False, state=state))
+        self.assertEqual(self.fake.sets(), [["defaultbrowser", "set", "chrome"]])
+        self.assertEqual(
+            state["settingsctl"]["previous"]["defaultBrowser"], {"prior": None, "written": "chrome"}
+        )
+        self.assertEqual(self.diff(raw, root=False, state=state), [])
+        self.assertTrue(self.install(raw, root=False, state=state))
+        self.assertEqual(len(self.fake.sets()), 1)
+        # --update sets it again; a declared value other than the record is set too.
+        self.assertEqual(self.diff(raw, root=False, state=state, update=True), [row])
+        self.assertTrue(self.install(raw, root=False, state=state, update=True))
+        self.assertEqual(len(self.fake.sets()), 2)
+        self.assertEqual(
+            self.diff({"defaultBrowser": "safari"}, root=False, state=state),
+            ["  ~ settings defaultbrowser set safari (now (not set))"],
+        )
+
+    def test_unnamed_read_after_a_named_one_is_drift(self):
+        raw = {"defaultBrowser": "firefox"}
+        state = {}
+        self.fake.browser["defaultBrowser"] = "safari"
+        self.assertTrue(self.install(raw, root=False, state=state))
+        self.fake.browser["defaultBrowser"] = "firefox"
+        self.assertTrue(self.install(raw, root=False, state=state))
+        entry = state["settingsctl"]["previous"]["defaultBrowser"]
+        self.assertEqual(entry, {"prior": "safari", "written": "firefox", "named": True})
+        self.fake.browser["defaultBrowser"] = None  # switched by hand to an unnamed browser
+        self.assertEqual(
+            self.diff(raw, root=False, state=state),
+            ["  ~ settings defaultbrowser set firefox (now (not set))"],
+        )
+        self.assertEqual(
+            self.diff(None, root=False, state=state),
+            ["  ~ forget defaultBrowser (changed by hand; left as is)"],
+        )
+        self.assertTrue(self.install(raw, root=False, state=state))
+        self.assertNotIn("named", state["settingsctl"]["previous"]["defaultBrowser"])
+
+    def test_failed_set_drops_a_matching_record(self):
+        self.fake.browser = {"defaultBrowser": None, "browsers": ["safari", "chrome"]}
+        prev = {"defaultBrowser": {"prior": "safari", "written": "chrome"}}
+        state = {"settingsctl": {"previous": prev}}
+        orig = self.fake.run
+
+        def run(cmd, env=None, cwd=None):
+            if cmd[2:4] == ["defaultbrowser", "set"]:
+                return 1, "", "boom"
+            return orig(cmd, env, cwd)
+
+        self.fake.run = run
+        self.assertFalse(
+            self.install({"defaultBrowser": "chrome"}, root=False, state=state, update=True)
+        )
+        self.assertEqual(state["settingsctl"]["previous"], {"defaultBrowser": {"prior": "safari"}})
+        self.fake.run = orig
+        self.assertEqual(
+            self.diff({"defaultBrowser": "chrome"}, root=False, state=state),
+            ["  ~ settings defaultbrowser set chrome (now (not set))"],
+        )
+
+    def test_definite_browser_drift_beats_the_record(self):
+        self.fake.browser["defaultBrowser"] = "safari"
+        raw = {"defaultBrowser": "firefox"}
+        state = {
+            "settingsctl": {"previous": {"defaultBrowser": {"prior": None, "written": "firefox"}}}
+        }
+        self.assertEqual(
+            self.diff(raw, root=False, state=state),
+            ["  ~ settings defaultbrowser set firefox (now 'safari')"],
+        )
+        self.assertTrue(self.install(raw, root=False, state=state))
         self.assertEqual(self.fake.sets(), [["defaultbrowser", "set", "firefox"]])
 
     def test_uninstalled_browser_is_an_error(self):
@@ -1081,6 +1268,18 @@ class RestoreTest(HostCase):
         # Forgotten after one attempt: declining the macOS dialog is the user's choice.
         self.assertEqual(state, {})
         self.assertEqual(self.diff(None, root=False, state=state), [])
+
+    def test_unnamed_browser_still_restores_the_prior_one(self):
+        self.fake.browser = {"defaultBrowser": None, "browsers": ["safari", "chrome"]}
+        prev = {"defaultBrowser": {"prior": "safari", "written": "chrome"}}
+        state = {"settingsctl": {"previous": prev}}
+        self.assertEqual(
+            self.diff(None, root=False, state=state),
+            ["  - settings defaultbrowser set safari (restore defaultBrowser)"],
+        )
+        self.assertTrue(self.install(None, root=False, state=state))
+        self.assertEqual(self.fake.sets()[-1], ["defaultbrowser", "set", "safari"])
+        self.assertEqual(state, {})
 
     def test_unknown_written_zone_is_forgotten(self):
         state = {"settingsctl": {"previous": {"timeZone": {"prior": "A", "written": "Gone/Zone"}}}}
