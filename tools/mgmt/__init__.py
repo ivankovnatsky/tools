@@ -6,7 +6,9 @@ written to a private temp file and passed to its CLI, the way the nix-config
 never does.
 
 State records what each job last applied (`mgmt`: label -> fingerprint of its
-argv and payload). A label no longer in config is forgotten; nothing is removed
+argv and payload). A job whose fingerprint matches its record runs its package's
+`--dry-run` first and is skipped when that reports nothing to change; `--update`
+runs it anyway. A label no longer in config is forgotten; nothing is removed
 from the service.
 """
 
@@ -20,7 +22,7 @@ import tempfile
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
-from tools.log import Color, log
+from tools.log import Color, debug, log
 from tools.util import install_jobs, map_ordered
 
 INLINE_SECRET_KEYS = {"apiKey", "password", "token", "webhook", "discordWebhook"}
@@ -40,6 +42,9 @@ class MgmtError(Exception):
 
 # A package's `--dry-run` exits 0 when it would change nothing and this when it would.
 PENDING_EXIT = 10
+
+# Their dry-run cannot see all a sync sends (arr: masked secrets), so deploy always runs them.
+ALWAYS_RUN = {"arr"}
 
 
 @dataclass
@@ -352,9 +357,11 @@ def _stale(config, applied: Dict[str, str], jobs: List[Job], errors) -> List[str
 FORGET = "not in config; nothing is removed from the service"
 
 
-def diff_mgmt(config, config_dir: str, state: Dict) -> List[Tuple[str, List[str]]]:
-    """Dry-run output of each service with pending changes, converged ones left out,
-    and each recorded item no longer in config."""
+def diff_mgmt(
+    config, config_dir: str, state: Dict, update: bool = False
+) -> List[Tuple[str, List[str]]]:
+    """Dry-run output of each service with pending changes, converged ones left out
+    (listed as a re-run with ``update``), and each recorded item no longer in config."""
     config = {} if config is None else config
     jobs, errors = plan(config, config_dir)
     out = [(name, [f"    ! {msg}"]) for name, msg in errors]
@@ -364,6 +371,8 @@ def diff_mgmt(config, config_dir: str, state: Dict) -> List[Tuple[str, List[str]
     results = map_ordered(lambda job: _run(job, dry_run=True), jobs, install_jobs())
     for job, (code, output) in zip(jobs, results):
         if code == 0:
+            if update:
+                out.append((job.label, ["    ~ run again (--update)"]))
             continue
         rows = [f"    {line}" for line in output.splitlines() if line.strip()]
         if code != PENDING_EXIT:
@@ -382,11 +391,21 @@ def _forget(state: Dict, applied: Dict[str, str], stale: List[str]) -> None:
         state.pop("mgmt", None)
 
 
-def install_mgmt(config, config_dir: str, state: Dict) -> bool:
+def _converged(job: Job, recorded: Dict[str, str]) -> bool:
+    """Applied before with this input, and its package's dry-run reports nothing to change."""
+    if job.service in ALWAYS_RUN or recorded.get(job.label) != job.fingerprint():
+        return False
+    code, _output = _run(job, dry_run=True)
+    return code == 0
+
+
+def install_mgmt(config, config_dir: str, state: Dict, update: bool = False) -> bool:
     """Run every configured service; one failing never stops the others. A job that
-    succeeds records its fingerprint; a failed one keeps what it had."""
+    succeeds records its fingerprint; a failed one keeps what it had. A recorded job
+    the package reports converged is skipped, unless ``update``."""
     jobs, errors = plan(config, config_dir)
     applied = _applied(state)
+    recorded = dict(applied)
     stale = _stale(config, applied, jobs, errors)
     jobs = [job for job in jobs if not job.only_selected]
     ok = not errors
@@ -397,6 +416,9 @@ def install_mgmt(config, config_dir: str, state: Dict) -> bool:
     capture = workers > 1 and len(jobs) > 1
 
     def run(job: Job) -> int:
+        if not update and _converged(job, recorded):
+            debug(f"mgmt: {job.label}: up to date")
+            return 0
         log(f"mgmt: {job.label}", Color.BLUE)
         code, output = _run(job, dry_run=False, capture=capture)
         if output.strip():

@@ -20,7 +20,7 @@ setUpModule = trash_fake.start
 tearDownModule = trash_fake.stop
 
 # Records argv and the --config-file payload, sleeps $FAKE_SLEEP_<SERVICE> (0), prints a
-# line, exits $FAKE_EXIT_<SERVICE> (0).
+# line, exits $FAKE_EXIT_<SERVICE> (0); a --dry-run exits $FAKE_DRY_EXIT_<SERVICE> if set.
 FAKE = """#!{python}
 import json, os, sys, time
 argv = sys.argv[1:]
@@ -36,7 +36,10 @@ with open(os.path.join(os.environ["FAKE_LOG"], name + ".jsonl"), "a") as f:
     f.write(json.dumps({{"argv": argv, "payload": payload, "mode": payload_mode}}) + "\\n")
 time.sleep(float(os.environ.get("FAKE_SLEEP_" + name.split("-")[0].upper(), "0")))
 print(f"  UPDATE: something in {{name}}")
-sys.exit(int(os.environ.get("FAKE_EXIT_" + name.split("-")[0].upper(), "0")))
+svc = name.split("-")[0].upper()
+if "--dry-run" in argv and "FAKE_DRY_EXIT_" + svc in os.environ:
+    sys.exit(int(os.environ["FAKE_DRY_EXIT_" + svc]))
+sys.exit(int(os.environ.get("FAKE_EXIT_" + svc, "0")))
 """
 
 SERVICES = ("arr", "beszel", "forgejo", "jellyfin", "nextdns", "syncthing")
@@ -537,6 +540,56 @@ class StateTest(unittest.TestCase):
         self.install(config, state)
         changed = {k for k, v in state["mgmt"].items() if before[k] != v}
         self.assertEqual(changed, {"nextdns desktop"})
+
+    def runs(self, service):
+        """(dry runs, real runs) of a service's package."""
+        calls = self.calls(service)
+        dry = sum("--dry-run" in c["argv"] for c in calls)
+        return dry, len(calls) - dry
+
+    def test_recorded_converged_job_is_skipped(self):
+        config = {
+            "jellyfin": {"baseUrl": "u"},
+            "nextdns": {"profiles": {"p": {"profileFile": "/f"}}},
+        }
+        state = {}
+        self.assertTrue(self.install(config, state)[0])
+        self.assertEqual((self.runs("jellyfin"), self.runs("nextdns")), ((0, 1), (0, 1)))
+        self.assertTrue(self.install(config, state)[0])
+        self.assertEqual((self.runs("jellyfin"), self.runs("nextdns")), ((1, 1), (1, 1)))
+        self.assertEqual(set(state["mgmt"]), {"jellyfin", "nextdns p"})
+
+    def test_pending_or_failed_dry_run_runs_the_job(self):
+        config = {"jellyfin": {"baseUrl": "u"}, "beszel": {"baseUrl": "u", "systems": []}}
+        state = {}
+        self.install(config, state)
+        env = {"FAKE_DRY_EXIT_JELLYFIN": "10", "FAKE_DRY_EXIT_BESZEL": "3"}
+        with mock.patch.dict(os.environ, env):
+            self.assertTrue(self.install(config, state)[0])
+        self.assertEqual((self.runs("jellyfin"), self.runs("beszel")), ((1, 2), (1, 2)))
+
+    def test_changed_input_runs_without_a_dry_run(self):
+        state = {}
+        self.install({"jellyfin": {"baseUrl": "u"}}, state)
+        self.install({"jellyfin": {"baseUrl": "v"}}, state)
+        self.assertEqual(self.runs("jellyfin"), (0, 2))
+
+    def test_always_run_services_and_update_skip_the_check(self):
+        config = {"arr": {"radarr": {"baseUrl": "u"}}, "jellyfin": {"baseUrl": "u"}}
+        state = {}
+        self.install(config, state)
+        self.install(config, state)
+        self.assertEqual(self.runs("arr"), (0, 2))
+        self.assertEqual(
+            mgmt.diff_mgmt(config, "/cfg", state, update=True),
+            [(s, ["    ~ run again (--update)"]) for s in ("arr", "jellyfin")],
+        )
+        self.assertEqual(mgmt.diff_mgmt(config, "/cfg", state), [])
+        with mock.patch("tools.mgmt.log"):
+            self.assertTrue(mgmt.install_mgmt(config, "/cfg", state, update=True))
+        # One dry run from the second deploy, two from the diffs; none from --update.
+        self.assertEqual(self.runs("jellyfin"), (3, 2))
+        self.assertEqual(self.runs("arr"), (2, 3))
 
     def test_failed_job_keeps_its_old_record(self):
         state = {"mgmt": {"jellyfin": "old"}}
