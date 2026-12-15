@@ -208,8 +208,9 @@ echo "$3" > $d/state
             [sys.executable, "-I", "-c", hung, self.lock, awake.LID_WATCHDOG, self.pmset]
         )
         self.assertEqual(parent.wait(timeout=30), -signal.SIGKILL)
+        # The lock is cleared after the flag check that follows the revert.
         for _ in range(100):
-            if Path(self.dir, "state").read_text() == "0\n":
+            if Path(self.dir, "state").read_text() == "0\n" and not Path(self.lock).read_text():
                 break
             time.sleep(0.1)
         self.assertEqual(Path(self.log).read_text(), "-a disablesleep 0\n")
@@ -311,7 +312,8 @@ class AwakeCliTest(unittest.TestCase):
         rc, out = self.cli()
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.sets(), ["1", "0"])
-        self.assertIn(["displaysleepnow"], self.calls)
+        self.assertNotIn(["displaysleepnow"], self.calls)
+        self.assertNotIn("display off", out)
         self.assertEqual(self.clock.now, 1000.0 + 60 * 60)
         self.assertIn("sleep re-enabled", out)
         self.plain.assert_not_called()
@@ -326,10 +328,32 @@ class AwakeCliTest(unittest.TestCase):
         for sig, handler in self.handlers.items():
             self.assertEqual(signal.getsignal(sig), handler)
 
-    def test_keep_display(self):
-        self.assertEqual(self.cli("--keep-display", "--timeout", "5m")[0], 0)
-        self.assertNotIn(["displaysleepnow"], self.calls)
+    def test_display_off_opt_in(self):
+        rc, out = self.cli("--display-off", "--timeout", "5m")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.calls.count(["displaysleepnow"]), 1)
+        self.assertIn("Lid: display off", out)
         self.assertEqual(self.clock.now, 1000.0 + 60 * 5)
+
+    def test_display_off_failure_warns(self):
+        real = self.fake_run
+
+        def fails(cmd):
+            if cmd[1:] == ["displaysleepnow"]:
+                self.calls.append(cmd[1:])
+                return 1, "", "denied"
+            return real(cmd)
+
+        with mock.patch.object(awake, "run_cmd", fails):
+            rc, out = self.cli("--display-off", "--timeout", "5m")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("Lid: display off", out)
+        self.assertIn("could not turn the display off: denied", out)
+
+    def test_display_off_help_warns_about_lock(self):
+        out = CliRunner().invoke(settings.cli, ["awake", "--help"]).output
+        self.assertIn("--display-off", out)
+        self.assertIn("lock the screen right away", " ".join(out.split()))
 
     def test_not_root_asks_sudo_then_falls_back_if_refused(self):
         self.root = False
@@ -343,10 +367,10 @@ class AwakeCliTest(unittest.TestCase):
 
     def test_child_args_from_parsed_options(self):
         self.root = False
-        self.cli("--keep-display", "--min-battery", "30", "--timeout", "30m", "--")
+        self.cli("--display-off", "--min-battery", "30", "--timeout", "30m", "--")
         self.assertEqual(
             self.sudo.call_args.args[0],
-            ["awake", "--lid", "--timeout", "1800", "--min-battery", "30", "--keep-display"]
+            ["awake", "--lid", "--timeout", "1800", "--min-battery", "30", "--display-off"]
             + ["--lid-child", "--lid-parent", str(os.getpid())],
         )
 
@@ -434,7 +458,14 @@ class AwakeCliTest(unittest.TestCase):
         self.assertEqual(rc, awake.LID_CHILD_DONE)
         self.assertIn("stopped by its parent process exiting", out)
         self.assertNotIn("1", self.sets())
+
+    def test_child_parent_gone_before_display_off(self):
+        alive = iter([True, False])
+        with mock.patch.object(awake, "_alive", lambda pid: next(alive)):
+            rc, _ = self.cli("--lid-child", "--lid-parent", "4242", "--display-off")
+        self.assertEqual(rc, awake.LID_CHILD_DONE)
         self.assertNotIn(["displaysleepnow"], self.calls)
+        self.assertEqual(self.sets(), ["1", "0"])
 
     def test_child_stops_when_parent_goes(self):
         alive = [True]
@@ -521,9 +552,9 @@ class AwakeCliTest(unittest.TestCase):
 
     def test_lid_options_without_lid_mode_warn(self):
         cases = (
-            (("--keep-display",), None, "no internal battery"),
+            (("--min-battery", "30"), None, "no internal battery"),
             (("--lid",), None, "no internal battery"),
-            (("--no-lid", "--min-battery", "30"), bat(80), "ignored with --no-lid"),
+            (("--no-lid", "--display-off"), bat(80), "ignored with --no-lid"),
         )
         for args, info, why in cases:
             with self.subTest(args=args):

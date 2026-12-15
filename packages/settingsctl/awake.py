@@ -227,15 +227,15 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def lid_child_args(timeout: int, min_battery: int, keep_display: bool) -> list[str]:
+def lid_child_args(timeout: int, min_battery: int, display_off: bool) -> list[str]:
     """Arguments for the root child, from the parsed options."""
     args = ["awake", "--lid", "--timeout", str(timeout), "--min-battery", str(min_battery)]
-    if keep_display:
-        args.append("--keep-display")
+    if display_off:
+        args.append("--display-off")
     return args + ["--lid-child", "--lid-parent", str(os.getpid())]
 
 
-def lid_as_root(timeout: int, min_battery: int, keep_display: bool) -> str:
+def lid_as_root(timeout: int, min_battery: int, display_off: bool) -> str:
     """Run lid mode in a sudo child and exit with its outcome.
 
     Returns only to fall back: a warning if sudo refused (or the child never ran), or ""
@@ -243,7 +243,7 @@ def lid_as_root(timeout: int, min_battery: int, keep_display: bool) -> str:
     """
     print("Lid mode (pmset disablesleep) needs root; asking sudo", file=sys.stderr)
     try:
-        rc, interrupted = sudo_rerun(lid_child_args(timeout, min_battery, keep_display))
+        rc, interrupted = sudo_rerun(lid_child_args(timeout, min_battery, display_off))
     except RuntimeError as e:
         return str(e)
     if rc in (LID_CHILD_DONE, LID_CHILD_DONE + 1):
@@ -309,7 +309,7 @@ def _restore(handlers: dict) -> None:
 
 
 def awake_lid(
-    timeout: int, min_battery: int, keep_display: bool, parent: int | None = None
+    timeout: int, min_battery: int, display_off: bool, parent: int | None = None
 ) -> int | None:
     """Keep a laptop awake with the lid closed via `pmset disablesleep` (macOS).
 
@@ -361,10 +361,14 @@ def awake_lid(
         until = datetime.fromtimestamp(wall)
         _say(f"Lid: sleep disabled until {until:%H:%M}; the lid can be closed")
         _say(f"Lid: lid mode ends on battery below {min_battery}%; Ctrl-C to stop")
-        if not keep_display:
+        if display_off:
             check_parent()
-            run_cmd([PMSET, "displaysleepnow"])
-            _say("Lid: display off (--keep-display to skip)")
+            rc, out, err = run_cmd([PMSET, "displaysleepnow"])
+            if rc == 0:
+                _say("Lid: display off")
+            else:
+                msg = (err or out).strip() or f"exit {rc}"
+                _say(f"Warning: could not turn the display off: {msg}", err=True)
 
         # Under sudo, also stop soon after the unprivileged parent is gone.
         step = LID_PARENT_POLL if parent else LID_POLL
@@ -545,9 +549,12 @@ def register(cli):
         help=f"Lid mode: off on battery below this charge (default {LID_MIN_BATTERY}).",
     )
     @click.option(
-        "--keep-display",
+        "--display-off",
         is_flag=True,
-        help="Lid mode: leave the display on at start (default turns it off).",
+        help=(
+            "Lid mode: turn the display off once at start (pmset displaysleepnow). "
+            "This can lock the screen right away, depending on the screen-lock setting."
+        ),
     )
     @click.option("--lid-child", is_flag=True, hidden=True)
     @click.option("--lid-parent", type=click.IntRange(min=1), default=None, hidden=True)
@@ -566,7 +573,7 @@ def register(cli):
         waitpid: int | None,
         lid: bool | None,
         min_battery: int | None,
-        keep_display: bool,
+        display_off: bool,
         lid_child: bool,
         lid_parent: int | None,
         manpage: bool,
@@ -575,7 +582,8 @@ def register(cli):
 
         On a macOS laptop this is lid mode by default (asks sudo itself): sleep
         stays off with the lid closed too for --timeout (default and max 1h),
-        with idle/system/disk assertions held, and the display is turned off.
+        with idle/system/disk assertions held; --display-off also turns the
+        display off at start.
         Battery below --min-battery or --timeout above 1h: a warning and
         caffeinate only. Battery falling below it while running: lid mode
         off, caffeinate until the timeout. Sleep is always re-enabled.
@@ -597,11 +605,11 @@ def register(cli):
                 sys.exit(1)
             sys.exit(open_manpage())
 
-        lid_options = lid or min_battery is not None or keep_display
+        lid_options = lid or min_battery is not None or display_off
         if not is_macos() and lid_options:
             print("Warning: lid mode is macOS-only; ignored", file=sys.stderr)
         elif is_macos() and lid is False and lid_options:
-            print("Warning: --min-battery and --keep-display ignored with --no-lid", file=sys.stderr)
+            print("Warning: --min-battery and --display-off ignored with --no-lid", file=sys.stderr)
         elif is_macos() and lid is not False:
             info = battery_get_macos()
             # Desktops: plain awake, with a warning if lid mode was asked for.
@@ -610,7 +618,7 @@ def register(cli):
                 if any(caffeinate_flags) or waitpid is not None:
                     print(
                         "Error: lid mode takes only --timeout, --min-battery and "
-                        "--keep-display; pass --no-lid for caffeinate options",
+                        "--display-off; pass --no-lid for caffeinate options",
                         file=sys.stderr,
                     )
                     sys.exit(1)
@@ -620,9 +628,9 @@ def register(cli):
                 if not reason and lid_child and not is_root():
                     reason = "not root under sudo"
                 elif not reason and not is_root():
-                    reason = lid_as_root(lid_timeout, minimum, keep_display)
+                    reason = lid_as_root(lid_timeout, minimum, display_off)
                 elif not reason:
-                    rc = awake_lid(lid_timeout, minimum, keep_display, lid_parent)
+                    rc = awake_lid(lid_timeout, minimum, display_off, lid_parent)
                     if rc is not None:
                         sys.exit(LID_CHILD_DONE + rc if lid_child else rc)
                     reason = "another lid-mode run is active"
