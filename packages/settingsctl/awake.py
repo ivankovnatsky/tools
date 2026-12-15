@@ -83,17 +83,22 @@ def awake_macos(
 LID_MAX_TIMEOUT = 60 * 60
 LID_POLL = 60
 LID_WATCHDOG_POLL = 5  # seconds
+LID_PARENT_POLL = LID_WATCHDOG_POLL
 LID_WATCHDOG_MARGIN = 60 * 2
 LID_MIN_BATTERY = 20
 LID_LOCK = "/var/run/settings-awake-lid.lock"
-# Exit codes of the sudo child (--lid-child): lid mode ran (DONE + its exit code), or not.
-LID_CHILD_DONE = 80
-LID_CHILD_NOT_STARTED = 82
+# Exit codes of the root child (--lid-child); every outcome stays in 80-89, so an exit
+# code below 80 means sudo refused or the child never ran.
+LID_CHILD_DONE = 80  # lid mode ran; 81: ran, with an error (e.g. revert failed)
+LID_CHILD_DECLINED = 82  # did not start lid mode (busy lock, guard); it printed why
+LID_CHILD_CRASHED = 83
+LID_CHILD_INTERRUPTED = 84  # stopped before lid mode started
+LID_CHILD_BAND = range(80, 90)
 LID_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP)
 
 # Runs detached. After the parent exits, or the deadline passes (wall or monotonic clock,
-# whichever is first), it reverts unless a newer run holds the lock, and checks the revert
-# stuck. Parses SleepDisabled itself so a broken import can't skip the revert.
+# whichever is first; a hung parent is then killed), it takes the lock and reverts, unless
+# a newer run holds the lock, and checks the revert stuck. Parses SleepDisabled itself so a broken import can't skip the revert.
 LID_WATCHDOG = r"""
 import fcntl, os, re, signal, subprocess, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
@@ -108,17 +113,26 @@ while time.time() < deadline and time.monotonic() < mono:
         alive = False
         break
     time.sleep(poll)
-try:
-    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+if alive and os.getppid() == pid:
+    # Still our parent (so not a reused pid) past the cap: hung. Killing it frees its lock.
+    os.kill(pid, signal.SIGKILL)
+fd, tries = None, 0
+while True:
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        # Parent gone: a newer run holds it. Parent alive: revert only its own hung run.
-        if not alive or os.read(fd, 32).decode().strip() != str(pid):
-            sys.exit(0)
-except Exception:
-    pass
-
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            os.close(fd)
+            fd = None
+    except Exception:
+        break
+    tries += 1
+    if tries >= 10 and (time.time() >= deadline or time.monotonic() >= mono):
+        sys.exit(0)  # a newer run held the lock throughout: it owns the flag
+    # At least a moment, so a just-killed parent's lock is released before giving up.
+    time.sleep(max(poll, 0.1))
 
 def reverted():
     out = subprocess.run([pmset, "-g"], capture_output=True, text=True).stdout
@@ -126,13 +140,17 @@ def reverted():
     return "System-wide power settings" in out and not (flag and flag.group(1) != "0")
 
 
+# An in-flight `disablesleep 1` from a dying run lands before the first check.
+time.sleep(poll)
 for _ in range(5):
     try:
-        subprocess.run([pmset, "-a", "disablesleep", "0"])
-        # Waiting first lets an in-flight `disablesleep 1` land before the check.
-        time.sleep(poll)
         if reverted():
+            if fd is not None:
+                os.ftruncate(fd, 0)
             break
+        subprocess.run([pmset, "-a", "disablesleep", "0"])
+        # Waiting before the next check lets an in-flight `disablesleep 1` land.
+        time.sleep(poll)
     except Exception:
         time.sleep(poll)
 """
@@ -199,38 +217,61 @@ def lid_lock() -> int | None:
     return fd
 
 
-def lid_lock_busy() -> bool:
-    """Whether another lid-mode run holds the lock; works without root."""
+def _alive(pid: int) -> bool:
     try:
-        fd = os.open(LID_LOCK, os.O_RDONLY)
-    except OSError:
+        os.kill(pid, 0)
+    except ProcessLookupError:
         return False
-    try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        return False
-    except BlockingIOError:
+    except PermissionError:
         return True
-    finally:
-        os.close(fd)
+    return True
 
 
-def lid_as_root() -> str | None:
-    """Run lid mode in a sudo child; exits unless it never started, then returns why."""
-    if lid_lock_busy():
-        return "another lid-mode run is active"
+def lid_child_args(timeout: int, min_battery: int, keep_display: bool) -> list[str]:
+    """Arguments for the root child, from the parsed options."""
+    args = ["awake", "--lid", "--timeout", str(timeout), "--min-battery", str(min_battery)]
+    if keep_display:
+        args.append("--keep-display")
+    return args + ["--lid-child", "--lid-parent", str(os.getpid())]
+
+
+def lid_as_root(timeout: int, min_battery: int, keep_display: bool) -> str:
+    """Run lid mode in a sudo child and exit with its outcome.
+
+    Returns only to fall back: a warning if sudo refused (or the child never ran), or ""
+    if the child declined (it printed why).
+    """
     print("Lid mode (pmset disablesleep) needs root; asking sudo", file=sys.stderr)
     try:
-        rc, sig = sudo_rerun(["--lid-child"])
+        rc, interrupted = sudo_rerun(lid_child_args(timeout, min_battery, keep_display))
     except RuntimeError as e:
         return str(e)
     if rc in (LID_CHILD_DONE, LID_CHILD_DONE + 1):
         sys.exit(rc - LID_CHILD_DONE)
     if rc < 0:
         sys.exit(128 - rc)
-    if sig is not None:
-        # Ctrl-C at the password prompt means stop, not a 12h fallback.
-        sys.exit(128 + sig)
-    return "sudo was refused, or lid mode could not start as root"
+    if interrupted or rc == LID_CHILD_INTERRUPTED:
+        # Ctrl-C before lid mode ran (e.g. at the password prompt) means stop.
+        sys.exit(130)
+    if rc == LID_CHILD_DECLINED:
+        return ""
+    if 1 <= rc < LID_CHILD_BAND.start:
+        return "sudo was refused or not allowed"
+    sys.exit(rc or 1)
+
+
+def lid_child_exit(run) -> int:
+    """Run the root child's command; map every outcome into LID_CHILD_BAND."""
+    try:
+        run()
+    except SystemExit as e:
+        return e.code if e.code in LID_CHILD_BAND else LID_CHILD_DECLINED
+    except (KeyboardInterrupt, LidStop):
+        return LID_CHILD_INTERRUPTED
+    except BaseException as e:
+        _say(f"Error: {e!r}", err=True)
+        return LID_CHILD_CRASHED
+    return LID_CHILD_DECLINED
 
 
 def lid_off(watchdog: subprocess.Popen) -> bool:
@@ -267,7 +308,9 @@ def _restore(handlers: dict) -> None:
         signal.signal(sig, handler)
 
 
-def awake_lid(timeout: int, min_battery: int, keep_display: bool) -> int | None:
+def awake_lid(
+    timeout: int, min_battery: int, keep_display: bool, parent: int | None = None
+) -> int | None:
     """Keep a laptop awake with the lid closed via `pmset disablesleep` (macOS).
 
     None if another lid-mode run holds the lock.
@@ -291,6 +334,10 @@ def awake_lid(timeout: int, min_battery: int, keep_display: bool) -> int | None:
     caffeinate = None
     lid_on, reverted, stopped, error = True, False, None, None
 
+    def check_parent() -> None:
+        if parent and not _alive(parent):
+            raise LidStop("its parent process exiting")
+
     def left() -> float:
         # Wall clock counts time the Mac slept; monotonic ignores clock changes.
         return min(wall - time.time(), mono - time.monotonic())
@@ -303,6 +350,7 @@ def awake_lid(timeout: int, min_battery: int, keep_display: bool) -> int | None:
             raise LidError("could not read pmset -g")
         if leftover:
             _say("Lid: SleepDisabled was already 1 (left over); it is reverted at the end")
+        check_parent()
         if not lid_set(True) or not lid_flag():
             raise LidError("could not set pmset disablesleep 1")
         # Own session: Ctrl-Z must not stop it; -w still ends it with this process.
@@ -314,13 +362,21 @@ def awake_lid(timeout: int, min_battery: int, keep_display: bool) -> int | None:
         _say(f"Lid: sleep disabled until {until:%H:%M}; the lid can be closed")
         _say(f"Lid: lid mode ends on battery below {min_battery}%; Ctrl-C to stop")
         if not keep_display:
+            check_parent()
             run_cmd([PMSET, "displaysleepnow"])
             _say("Lid: display off (--keep-display to skip)")
 
+        # Under sudo, also stop soon after the unprivileged parent is gone.
+        step = LID_PARENT_POLL if parent else LID_POLL
+        tick = 0
         while (remaining := left()) > 0:
-            time.sleep(min(LID_POLL, remaining))
+            time.sleep(min(step, remaining))
             if left() <= 0:
                 break
+            check_parent()
+            tick += 1
+            if tick % (LID_POLL // step):
+                continue
             if not lid_on:
                 if not reverted and (reverted := lid_off(watchdog)):
                     _say("Lid: sleep re-enabled")
@@ -357,6 +413,9 @@ def awake_lid(timeout: int, min_battery: int, keep_display: bool) -> int | None:
         if caffeinate is not None:
             caffeinate.kill()
             caffeinate.wait()
+        if reverted:
+            # A clean end leaves no stale pid behind for the watchdog check.
+            os.ftruncate(lock, 0)
         os.close(lock)
         _restore(handlers)
     if stopped:
@@ -491,6 +550,7 @@ def register(cli):
         help="Lid mode: leave the display on at start (default turns it off).",
     )
     @click.option("--lid-child", is_flag=True, hidden=True)
+    @click.option("--lid-parent", type=click.IntRange(min=1), default=None, hidden=True)
     @click.option(
         "--manpage",
         is_flag=True,
@@ -508,6 +568,7 @@ def register(cli):
         min_battery: int | None,
         keep_display: bool,
         lid_child: bool,
+        lid_parent: int | None,
         manpage: bool,
     ):
         """Prevent system from sleeping (macOS + Linux).
@@ -559,19 +620,20 @@ def register(cli):
                 if not reason and lid_child and not is_root():
                     reason = "not root under sudo"
                 elif not reason and not is_root():
-                    reason = lid_as_root()
+                    reason = lid_as_root(lid_timeout, minimum, keep_display)
                 elif not reason:
-                    rc = awake_lid(lid_timeout, minimum, keep_display)
+                    rc = awake_lid(lid_timeout, minimum, keep_display, lid_parent)
                     if rc is not None:
                         sys.exit(LID_CHILD_DONE + rc if lid_child else rc)
                     reason = "another lid-mode run is active"
-                print(
-                    f"Warning: lid mode off ({reason}); caffeinate only",
-                    file=sys.stderr,
-                )
+                if reason:
+                    print(
+                        f"Warning: lid mode off ({reason}); caffeinate only",
+                        file=sys.stderr,
+                    )
         if lid_child:
             # The unprivileged parent runs the fallback, not root.
-            sys.exit(LID_CHILD_NOT_STARTED)
+            sys.exit(LID_CHILD_DECLINED)
 
         if is_macos():
             no_flags = (
@@ -611,3 +673,14 @@ def register(cli):
 
         if result != 0:
             sys.exit(result)
+
+    # Root child: every outcome maps into LID_CHILD_BAND. Click usage errors exit 2 before
+    # this runs; the parent builds the arguments from options it already parsed.
+    run_awake = awake.callback
+
+    def awake_callback(**opts):
+        if not opts["lid_child"]:
+            return run_awake(**opts)
+        sys.exit(lid_child_exit(lambda: run_awake(**opts)))
+
+    awake.callback = awake_callback

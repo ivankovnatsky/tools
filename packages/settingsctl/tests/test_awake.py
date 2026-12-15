@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -148,8 +149,8 @@ echo "$3" > $d/state
         os.write(fd, str(pid).encode())
         self.addCleanup(os.close, fd)
 
-    def watchdog(self, pid, deadline, lock=None):
-        args = [str(pid), str(deadline), lock or self.lock, self.pmset, "0"]
+    def watchdog(self, pid, deadline, lock=None, poll="0"):
+        args = [str(pid), str(deadline), lock or self.lock, self.pmset, poll]
         cmd = [sys.executable, "-I", "-c", awake.LID_WATCHDOG, *args]
         subprocess.run(cmd, timeout=60, check=True)
         return Path(self.log).read_text() if os.path.exists(self.log) else ""
@@ -168,20 +169,59 @@ echo "$3" > $d/state
     def test_stale_pid_with_lock_held_kept(self):
         # A new run holds the lock but has not written its pid yet.
         self.hold(self.dead_pid)
-        self.assertEqual(self.watchdog(self.dead_pid, time.time() + 60 * 60), "")
+        self.assertEqual(self.watchdog(self.dead_pid, time.time() + 0.5, poll="0.1"), "")
+
+    def test_brief_lock_holder_retried(self):
+        fd = os.open(self.lock, os.O_RDWR | os.O_CREAT, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        threading.Timer(0.3, os.close, [fd]).start()
+        out = self.watchdog(self.dead_pid, time.time() + 60 * 60, poll="0.2")
+        self.assertEqual(out, "-a disablesleep 0\n")
 
     def test_reverts_after_parent_exit(self):
+        Path(self.lock).write_text("12345")
         out = self.watchdog(self.dead_pid, time.time() + 60 * 60)
         self.assertEqual(out, "-a disablesleep 0\n")
+        self.assertEqual(Path(self.lock).read_text(), "")
 
     def test_newer_run_kept(self):
         self.hold(os.getpid())
+        self.assertEqual(self.watchdog(self.dead_pid, time.time() + 0.5, poll="0.1"), "")
+
+    def test_already_reverted_not_set_and_lock_cleared(self):
+        Path(self.dir, "state").write_text("0\n")
+        Path(self.lock).write_text("12345")
         self.assertEqual(self.watchdog(self.dead_pid, time.time() + 60 * 60), "")
+        self.assertEqual(Path(self.lock).read_text(), "")
 
-    def test_deadline_reverts_hung_parent(self):
-        self.hold(os.getpid())
-        self.assertEqual(self.watchdog(os.getpid(), time.time() - 1), "-a disablesleep 0\n")
+    def test_deadline_kills_hung_parent_then_reverts_under_lock(self):
+        hung = (
+            "import fcntl, os, subprocess, sys, time\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o644)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "os.write(fd, str(os.getpid()).encode())\n"
+            "subprocess.Popen([sys.executable, '-I', '-c', sys.argv[2], str(os.getpid()),"
+            " str(time.time() - 1), sys.argv[1], sys.argv[3], '0'], start_new_session=True)\n"
+            "time.sleep(60)\n"
+        )
+        parent = subprocess.Popen(
+            [sys.executable, "-I", "-c", hung, self.lock, awake.LID_WATCHDOG, self.pmset]
+        )
+        self.assertEqual(parent.wait(timeout=30), -signal.SIGKILL)
+        for _ in range(100):
+            if Path(self.dir, "state").read_text() == "0\n":
+                break
+            time.sleep(0.1)
+        self.assertEqual(Path(self.log).read_text(), "-a disablesleep 0\n")
+        self.assertEqual(Path(self.lock).read_text(), "")
 
+    def test_waits_a_poll_before_trusting_a_first_zero(self):
+        Path(self.dir, "state").write_text("0\n")
+        # A dying run's `disablesleep 1` lands just after the watchdog starts.
+        threading.Timer(0.1, Path(self.dir, "state").write_text, ["1\n"]).start()
+        out = self.watchdog(self.dead_pid, time.time() + 60 * 60, poll="0.4")
+        self.assertEqual(out, "-a disablesleep 0\n")
+        self.assertEqual(Path(self.dir, "state").read_text(), "0\n")
 
 class FakeClock:
     """time stand-in: sleep advances both clocks; a hook runs on each sleep."""
@@ -216,8 +256,11 @@ class AwakeCliTest(unittest.TestCase):
         self.clock = FakeClock()
         self.popen = mock.MagicMock()
         self.plain = mock.MagicMock(return_value=0)
-        # Default: sudo refused (exit 1, no signal); real sudo never runs.
-        self.sudo = mock.MagicMock(return_value=(1, None))
+        # Default: sudo refused (exit 1, marker untouched); real sudo never runs.
+        self.sudo = mock.MagicMock(return_value=(1, False))
+        dead = subprocess.Popen(["/usr/bin/true"])  # before Popen is faked below
+        dead.wait()
+        self.dead_pid = dead.pid
         tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__("shutil").rmtree(tmp))
         patches = [
@@ -259,6 +302,11 @@ class AwakeCliTest(unittest.TestCase):
     def sets(self):
         return [c[2] for c in self.calls if c[:1] == ["-a"]]
 
+    def child(self, rc, interrupted=False):
+        """sudo_rerun stand-in: sudo (and maybe the root child) exited rc."""
+        self.sudo.side_effect = None
+        self.sudo.return_value = (rc, interrupted)
+
     def test_default_lid_mode(self):
         rc, out = self.cli()
         self.assertEqual(rc, 0, out)
@@ -287,27 +335,60 @@ class AwakeCliTest(unittest.TestCase):
         self.root = False
         rc, out = self.cli()
         self.assertEqual(rc, 0)
-        self.sudo.assert_called_once_with(["--lid-child"])
+        self.sudo.assert_called_once()
         self.assertIn("needs root; asking sudo", out)
-        self.assertIn("lid mode off (sudo was refused", out)
+        self.assertIn("lid mode off (sudo was refused or not allowed)", out)
         self.assertEqual(self.sets(), [])
         self.assertEqual(self.plain.call_args.args[5], awake.DEFAULT_TIMEOUT)
 
-    def test_not_root_child_result_passed_through(self):
+    def test_child_args_from_parsed_options(self):
         self.root = False
-        for child, want in ((awake.LID_CHILD_DONE, 0), (awake.LID_CHILD_DONE + 1, 1)):
-            with self.subTest(child=child):
-                self.sudo.return_value = (child, signal.SIGINT)
+        self.cli("--keep-display", "--min-battery", "30", "--timeout", "30m", "--")
+        self.assertEqual(
+            self.sudo.call_args.args[0],
+            ["awake", "--lid", "--timeout", "1800", "--min-battery", "30", "--keep-display"]
+            + ["--lid-child", "--lid-parent", str(os.getpid())],
+        )
+
+    def test_parent_exit_codes(self):
+        self.root = False
+        cases = (
+            ((80, False), 0),
+            ((80, True), 0),
+            ((81, True), 1),
+            ((83, False), 83),
+            ((84, False), 130),
+            ((82, True), 130),
+            ((1, True), 130),
+            ((0, False), 1),
+            ((89, False), 89),
+            ((90, False), 90),
+            ((137, False), 137),
+            ((-signal.SIGTERM, False), 143),
+        )
+        for result, want in cases:
+            with self.subTest(result=result):
+                self.child(*result)
                 self.assertEqual(self.cli()[0], want)
         self.plain.assert_not_called()
 
-    def test_not_root_stop_signal_means_stop(self):
+    def test_refusal_band_falls_back(self):
         self.root = False
-        for result, want in (((1, signal.SIGINT), 130), ((-signal.SIGTERM, None), 143)):
-            with self.subTest(result=result):
-                self.sudo.return_value = result
-                self.assertEqual(self.cli()[0], want)
-        self.plain.assert_not_called()
+        for rc in (1, 2, 79):
+            with self.subTest(rc=rc):
+                self.child(rc)
+                rc_out, out = self.cli()
+                self.assertEqual(rc_out, 0)
+                self.assertIn("sudo was refused", out)
+        self.assertEqual(self.plain.call_count, 3)
+
+    def test_child_declined_falls_back_quietly(self):
+        self.root = False
+        self.child(awake.LID_CHILD_DECLINED)
+        rc, out = self.cli()
+        self.assertEqual(rc, 0)
+        self.assertNotIn("lid mode off", out)
+        self.plain.assert_called_once()
 
     def test_not_root_unresolvable_script_falls_back(self):
         self.root = False
@@ -317,20 +398,11 @@ class AwakeCliTest(unittest.TestCase):
         self.assertIn("lid mode off (PYTHONEXECUTABLE is set)", out)
         self.plain.assert_called_once()
 
-    def test_not_root_busy_lock_skips_sudo(self):
-        self.root = False
-        held = awake.lid_lock()
-        self.addCleanup(os.close, held)
-        rc, out = self.cli()
-        self.assertEqual(rc, 0)
-        self.assertIn("another lid-mode run is active", out)
-        self.sudo.assert_not_called()
-        self.plain.assert_called_once()
-
     def test_root_does_not_ask_sudo(self):
         self.assertEqual(self.cli("--timeout", "1m")[0], 0)
         self.sudo.assert_not_called()
         self.assertEqual(self.sets(), ["1", "0"])
+        self.assertEqual(Path(awake.LID_LOCK).read_text(), "")
 
     def test_child_runs_lid_mode_with_done_code(self):
         rc, _ = self.cli("--timeout", "1m", "--lid-child")
@@ -338,13 +410,55 @@ class AwakeCliTest(unittest.TestCase):
         self.assertEqual(self.sets(), ["1", "0"])
         self.sudo.assert_not_called()
 
+    def test_child_failed_revert_code(self):
+        self.revert_failures = 99
+        self.assertEqual(self.cli("--timeout", "1m", "--lid-child")[0], awake.LID_CHILD_DONE + 1)
+
+    def test_child_busy_lock_declines(self):
+        held = awake.lid_lock()
+        self.addCleanup(os.close, held)
+        rc, out = self.cli("--lid-child")
+        self.assertEqual(rc, awake.LID_CHILD_DECLINED)
+        self.assertIn("another lid-mode run is active", out)
+        self.plain.assert_not_called()
+
+    def test_child_crash_and_interrupt_codes(self):
+        for effect, want in ((RuntimeError("boom"), 83), (KeyboardInterrupt, 84)):
+            with self.subTest(effect=effect):
+                with mock.patch.object(awake, "battery_get_macos", side_effect=effect):
+                    self.assertEqual(self.cli("--lid-child")[0], want)
+        self.plain.assert_not_called()
+
+    def test_child_parent_gone_before_start(self):
+        rc, out = self.cli("--lid-child", "--lid-parent", str(self.dead_pid))
+        self.assertEqual(rc, awake.LID_CHILD_DONE)
+        self.assertIn("stopped by its parent process exiting", out)
+        self.assertNotIn("1", self.sets())
+        self.assertNotIn(["displaysleepnow"], self.calls)
+
+    def test_child_stops_when_parent_goes(self):
+        alive = [True]
+        self.clock.on_sleep = lambda now: alive.__setitem__(0, now < 60 * 2)
+        with mock.patch.object(awake, "_alive", lambda pid: alive[0]):
+            rc, out = self.cli("--lid-child", "--lid-parent", "4242")
+        self.assertEqual(rc, awake.LID_CHILD_DONE)
+        self.assertIn("stopped by its parent process exiting", out)
+        self.assertEqual(self.clock.now, 1000.0 + 60 * 2)
+        self.assertEqual(self.sets(), ["1", "0"])
+
+    def test_child_parent_must_be_positive(self):
+        for value in ("0", "-1"):
+            with self.subTest(value=value):
+                self.assertEqual(self.cli("--lid-child", "--lid-parent", value)[0], 2)
+        self.assertEqual(self.sets(), [])
+
     def test_child_never_falls_back_as_root(self):
         cases = ((True, bat(10)), (False, bat(80)), (True, None))
         for root, info in cases:
             with self.subTest(root=root, info=info):
                 self.root, self.battery = root, info
                 rc, _ = self.cli("--lid-child")
-                self.assertEqual(rc, awake.LID_CHILD_NOT_STARTED)
+                self.assertEqual(rc, awake.LID_CHILD_DECLINED)
         self.sudo.assert_not_called()
         self.plain.assert_not_called()
         self.assertEqual(self.sets(), [])
@@ -580,51 +694,60 @@ class SudoRerunTest(unittest.TestCase):
         self.proc = mock.MagicMock()
         self.proc.wait.return_value = 0
         self.popen = mock.MagicMock(return_value=self.proc)
-        env = {k: v for k, v in os.environ.items() if k != "PYTHONEXECUTABLE"}
+        drop = ("PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__")
+        env = {k: v for k, v in os.environ.items() if k not in drop}
         main = mock.MagicMock(__file__=self.script)
-        argv = ["settings", "w", "--timeout", "30m"]
         for p in (
             mock.patch.object(common.subprocess, "Popen", self.popen),
             mock.patch.dict(common.os.environ, env, clear=True),
             mock.patch.dict(sys.modules, {"__main__": main}),
-            mock.patch.object(common.sys, "argv", argv),
         ):
             p.start()
             self.addCleanup(p.stop)
-        self.handlers = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
 
-    def test_argv_and_result(self):
-        self.assertEqual(common.sudo_rerun(["--lid-child"]), (0, None))
+    def test_command_and_result(self):
+        self.proc.wait.return_value = 80
+        self.assertEqual(common.sudo_rerun(["awake", "--lid-child"]), (80, False))
         self.popen.assert_called_once_with(
-            ["sudo", "--", sys.executable, self.script, "w", "--timeout", "30m", "--lid-child"]
+            ["sudo", "--", sys.executable, "-E", "-s", self.script, "awake", "--lid-child"]
         )
 
     def test_refuses_unsafe_paths(self):
         cases = (
-            ({"PYTHONEXECUTABLE": "/tmp/x"}, self.script),
-            ({}, "settings.py"),
-            ({}, os.path.join(self.dir, "missing.py")),
+            ({"PYTHONEXECUTABLE": "/tmp/x"}, self.script, sys.executable),
+            ({"__PYVENV_LAUNCHER__": "/tmp/x"}, self.script, sys.executable),
+            ({}, "settings.py", sys.executable),
+            ({}, os.path.join(self.dir, "missing.py"), sys.executable),
+            ({}, self.script, "python3"),
         )
-        for env, script in cases:
-            with self.subTest(env=env, script=script):
+        for env, script, exe in cases:
+            with self.subTest(env=env, script=script, exe=exe):
                 sys.modules["__main__"].__file__ = script
-                with mock.patch.dict(common.os.environ, env):
+                with mock.patch.dict(common.os.environ, env), mock.patch.object(
+                    common.sys, "executable", exe
+                ):
                     with self.assertRaises(RuntimeError):
                         common.sudo_rerun([])
         self.popen.assert_not_called()
 
-    def test_signals_recorded_not_fatal(self):
-        def signals():
-            os.kill(os.getpid(), signal.SIGINT)
-            os.kill(os.getpid(), signal.SIGTERM)
-            return 1
+    def test_ctrl_z_ignored_while_waiting(self):
+        before = signal.getsignal(signal.SIGTSTP)
+        seen = []
+        self.proc.wait.side_effect = lambda: seen.append(signal.getsignal(signal.SIGTSTP)) or 1
+        self.assertEqual(common.sudo_rerun([]), (1, False))
+        self.assertEqual(seen, [signal.SIG_IGN])
+        self.assertEqual(signal.getsignal(signal.SIGTSTP), before)
 
-        self.proc.wait.side_effect = signals
-        self.assertEqual(common.sudo_rerun([]), (1, signal.SIGINT))
-        # SIGINT reaches sudo from the tty already; others are relayed.
-        self.proc.send_signal.assert_called_once_with(signal.SIGTERM)
-        for sig, handler in self.handlers.items():
-            self.assertEqual(signal.getsignal(sig), handler)
+    def test_ctrl_c_recorded_and_wait_continues(self):
+        before = signal.getsignal(signal.SIGINT)
+
+        def child_finishes_after_ctrl_c():
+            os.kill(os.getpid(), signal.SIGINT)
+            return 80
+
+        self.proc.wait.side_effect = child_finishes_after_ctrl_c
+        self.assertEqual(common.sudo_rerun([]), (80, True))
+        self.assertEqual(signal.getsignal(signal.SIGINT), before)
 
 
 if __name__ == "__main__":

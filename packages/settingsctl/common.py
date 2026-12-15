@@ -188,46 +188,37 @@ def is_root() -> bool:
     return os.geteuid() == 0
 
 
-def sudo_rerun(extra: list[str]) -> tuple[int, int | None]:
-    """Run this command again as root through sudo, adding `extra`, and wait for it.
+def sudo_rerun(args: list[str]) -> tuple[int, bool]:
+    """Run this script with `args` as root through sudo and wait; (exit code, Ctrl-C seen).
 
-    Returns (exit code, first stop signal seen while waiting). Raises RuntimeError if the
-    script or interpreter can't be resolved safely.
+    Raises RuntimeError if the interpreter or script can't be trusted to be this one.
+    Ctrl-C is recorded and the wait goes on, so the root process can finish; Ctrl-Z is
+    ignored. SIGTERM and SIGHUP still end this process.
     """
-    if os.environ.get("PYTHONEXECUTABLE"):
-        raise RuntimeError("PYTHONEXECUTABLE is set")
+    import signal
+
+    for var in ("PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"):
+        if os.environ.get(var):
+            raise RuntimeError(f"{var} is set")
     script = getattr(sys.modules.get("__main__"), "__file__", None)
     if not (script and os.path.isabs(script) and os.path.isfile(script)):
         raise RuntimeError("could not resolve this script's path")
-    if not os.path.isfile(sys.executable):
+    if not (os.path.isabs(sys.executable) and os.path.isfile(sys.executable)):
         raise RuntimeError("could not resolve the Python interpreter")
-    import signal
-
-    seen: list[int] = []
-    proc: list[subprocess.Popen] = []
-
-    def record(signum, frame):
-        # Not fatal here: the root process must get to clean up. The tty sends SIGINT to it too.
-        seen.append(signum)
-        if signum != signal.SIGINT and proc:
-            try:
-                proc[0].send_signal(signum)
-            except OSError:
-                pass
-
-    sigs = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-    old = {sig: signal.signal(sig, record) for sig in sigs}
+    interrupted: list[int] = []
+    old = {
+        signal.SIGINT: signal.signal(signal.SIGINT, lambda sig, frame: interrupted.append(sig)),
+        signal.SIGTSTP: signal.signal(signal.SIGTSTP, signal.SIG_IGN),
+    }
     try:
-        cmd = ["sudo", "--", sys.executable, script, *sys.argv[1:], *extra]
-        proc.append(subprocess.Popen(cmd))
+        cmd = ["sudo", "--", sys.executable, "-E", "-s", script, *args]
         # wait(), never run(): run() kills the child on Ctrl-C, and sudo is setuid.
-        rc = proc[0].wait()
+        return subprocess.Popen(cmd).wait(), bool(interrupted)
     except FileNotFoundError:
         raise RuntimeError("sudo not found") from None
     finally:
         for sig, handler in old.items():
             signal.signal(sig, handler)
-    return rc, (seen[0] if seen else None)
 
 
 def require_root(what: str) -> None:
