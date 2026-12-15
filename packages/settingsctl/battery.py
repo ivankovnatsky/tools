@@ -29,8 +29,11 @@ def battery_get_macos() -> dict | None:
         )
     except (subprocess.CalledProcessError, FileNotFoundError):
         return None
+    return battery_parse_macos(result.stdout)
 
-    out = result.stdout
+
+def battery_parse_macos(out: str) -> dict | None:
+    """`pmset -g batt` output into battery_get_macos's dict; None without a battery."""
     if "InternalBattery" not in out:
         return None
 

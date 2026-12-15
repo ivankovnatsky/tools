@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 
 import click
 
 from common import is_macos, require_root, run_cmd
 
+# TODO: merge sleep, awake and battery into one power command (timers, live state, keep-awake).
 PMSET = "/usr/bin/pmset"
 
 # Our name -> pmset setting
@@ -52,6 +54,33 @@ def sleep_parse_pmset(text: str) -> dict:
     }
 
 
+def sleep_parse_live(text: str) -> dict:
+    """`pmset -g` into lid-closed sleep (off when SleepDisabled is 1) and what blocks sleep.
+
+    lid is None when the system-wide section is missing: unknown, not on.
+    """
+    disabled = re.search(r"^\s*SleepDisabled\s+(\d+)", text, re.MULTILINE)
+    prevented = re.search(
+        r"^\s*sleep\s+\d+\s+\(sleep prevented by ([^)]*)\)", text, re.MULTILINE
+    )
+    names = prevented.group(1).split(",") if prevented else []
+    return {
+        "lid": (
+            not (disabled and disabled.group(1) != "0")
+            if "System-wide power settings" in text
+            else None
+        ),
+        "prevented_by": sorted({n.strip() for n in names if n.strip()}),
+    }
+
+
+def sleep_live() -> dict:
+    rc, out, err = run_cmd([PMSET, "-g"])
+    if rc != 0:
+        raise RuntimeError(f"pmset -g: {(err or out).strip() or rc}")
+    return sleep_parse_live(out)
+
+
 def sleep_get() -> dict:
     rc, out, err = run_cmd([PMSET, "-g", "custom"])
     if rc != 0:
@@ -85,7 +114,9 @@ def register(cli):
     def sleep_cmd(action, as_json, computer, display, disk):
         """Get or set sleep timers for every power source (macOS only; set needs root)
 
-        Only timers that differ are written.
+        Only timers that differ are written. get also shows lid-closed sleep
+        and what currently prevents sleep; lid-closed sleep is changed only
+        for a limited time, by `awake --lid`.
         """
         if not is_macos():
             print("Sleep settings only available on macOS", file=sys.stderr)
@@ -97,14 +128,24 @@ def register(cli):
             sys.exit(1)
 
         if action == "get":
+            try:
+                live = sleep_live()
+            except RuntimeError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                sys.exit(1)
             if as_json:
-                print(json.dumps({"sources": sources}))
+                print(json.dumps({"sources": sources, **live}))
             else:
                 for source, vals in sources.items():
                     print(f"{source}:")
                     for name, value in vals.items():
                         shown = "(not set)" if value is None else value
                         print(f"  {name}: {shown}")
+                lid = {True: "on", False: "off (SleepDisabled 1, see awake --lid)"}.get(
+                    live["lid"], "unknown"
+                )
+                print(f"Lid-closed sleep: {lid}")
+                print(f"Sleep prevented by: {', '.join(live['prevented_by']) or 'nothing'}")
             return
 
         given = {"computer": computer, "display": display, "disk": disk}

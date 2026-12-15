@@ -47,6 +47,8 @@ class FakeMac:
             self.zone_link(args[1])
             return 0, "", ""
         if name == "pmset":
+            if args == ["-g"]:
+                return 0, "System-wide power settings:\n SleepDisabled\t\t1\nCurrently in use:\n sleep 1 (sleep prevented by powerd)\n", ""
             if args == ["-g", "custom"]:
                 body = "".join(f" {k} {v}\n" for k, v in self.pm.items())
                 return 0, "AC Power:\n Sleep On Power Button 1\n" + body, ""
@@ -193,8 +195,18 @@ class SleepTest(SubcommandTestBase):
         self.assertEqual(rc, 0)
         self.assertEqual(
             json.loads(out),
-            {"sources": {"AC Power": {"computer": "never", "display": 10, "disk": "never"}}},
+            {
+                "sources": {"AC Power": {"computer": "never", "display": 10, "disk": "never"}},
+                "lid": False,
+                "prevented_by": ["powerd"],
+            },
         )
+
+    def test_get_shows_lid_and_blockers(self):
+        rc, out = self.cli("sleep", "get")
+        self.assertEqual(rc, 0)
+        self.assertIn("Lid-closed sleep: off (SleepDisabled 1", out)
+        self.assertIn("Sleep prevented by: powerd", out)
 
     def test_set_only_drift(self):
         rc, _ = self.cli("sleep", "set", "--computer", "never", "--display", "5")
