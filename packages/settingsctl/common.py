@@ -188,6 +188,48 @@ def is_root() -> bool:
     return os.geteuid() == 0
 
 
+def sudo_rerun(extra: list[str]) -> tuple[int, int | None]:
+    """Run this command again as root through sudo, adding `extra`, and wait for it.
+
+    Returns (exit code, first stop signal seen while waiting). Raises RuntimeError if the
+    script or interpreter can't be resolved safely.
+    """
+    if os.environ.get("PYTHONEXECUTABLE"):
+        raise RuntimeError("PYTHONEXECUTABLE is set")
+    script = getattr(sys.modules.get("__main__"), "__file__", None)
+    if not (script and os.path.isabs(script) and os.path.isfile(script)):
+        raise RuntimeError("could not resolve this script's path")
+    if not os.path.isfile(sys.executable):
+        raise RuntimeError("could not resolve the Python interpreter")
+    import signal
+
+    seen: list[int] = []
+    proc: list[subprocess.Popen] = []
+
+    def record(signum, frame):
+        # Not fatal here: the root process must get to clean up. The tty sends SIGINT to it too.
+        seen.append(signum)
+        if signum != signal.SIGINT and proc:
+            try:
+                proc[0].send_signal(signum)
+            except OSError:
+                pass
+
+    sigs = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    old = {sig: signal.signal(sig, record) for sig in sigs}
+    try:
+        cmd = ["sudo", "--", sys.executable, script, *sys.argv[1:], *extra]
+        proc.append(subprocess.Popen(cmd))
+        # wait(), never run(): run() kills the child on Ctrl-C, and sudo is setuid.
+        rc = proc[0].wait()
+    except FileNotFoundError:
+        raise RuntimeError("sudo not found") from None
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+    return rc, (seen[0] if seen else None)
+
+
 def require_root(what: str) -> None:
     """Exit 1 with a clear message unless running as root."""
     if not is_root():

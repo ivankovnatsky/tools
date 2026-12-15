@@ -14,7 +14,7 @@ from datetime import datetime
 import click
 
 from battery import battery_get_macos
-from common import is_linux, is_macos, is_root, run_cmd
+from common import is_linux, is_macos, is_root, run_cmd, sudo_rerun
 from sleep import PMSET, sleep_parse_live
 
 DEFAULT_TIMEOUT = 43200  # 12 hours in seconds
@@ -86,6 +86,9 @@ LID_WATCHDOG_POLL = 5  # seconds
 LID_WATCHDOG_MARGIN = 60 * 2
 LID_MIN_BATTERY = 20
 LID_LOCK = "/var/run/settings-awake-lid.lock"
+# Exit codes of the sudo child (--lid-child): lid mode ran (DONE + its exit code), or not.
+LID_CHILD_DONE = 80
+LID_CHILD_NOT_STARTED = 82
 LID_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP)
 
 # Runs detached. After the parent exits, or the deadline passes (wall or monotonic clock,
@@ -194,6 +197,40 @@ def lid_lock() -> int | None:
     os.ftruncate(fd, 0)
     os.write(fd, str(os.getpid()).encode())
     return fd
+
+
+def lid_lock_busy() -> bool:
+    """Whether another lid-mode run holds the lock; works without root."""
+    try:
+        fd = os.open(LID_LOCK, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def lid_as_root() -> str | None:
+    """Run lid mode in a sudo child; exits unless it never started, then returns why."""
+    if lid_lock_busy():
+        return "another lid-mode run is active"
+    print("Lid mode (pmset disablesleep) needs root; asking sudo", file=sys.stderr)
+    try:
+        rc, sig = sudo_rerun(["--lid-child"])
+    except RuntimeError as e:
+        return str(e)
+    if rc in (LID_CHILD_DONE, LID_CHILD_DONE + 1):
+        sys.exit(rc - LID_CHILD_DONE)
+    if rc < 0:
+        sys.exit(128 - rc)
+    if sig is not None:
+        # Ctrl-C at the password prompt means stop, not a 12h fallback.
+        sys.exit(128 + sig)
+    return "sudo was refused, or lid mode could not start as root"
 
 
 def lid_off(watchdog: subprocess.Popen) -> bool:
@@ -437,7 +474,7 @@ def register(cli):
         default=None,
         help=(
             "Stay awake with the lid closed too (pmset disablesleep 1). Default "
-            "on laptops: needs sudo, at most 1h (default 1h), always reverted. "
+            "on laptops: asks sudo itself, at most 1h (default 1h), always reverted. "
             "--no-lid: caffeinate only."
         ),
     )
@@ -453,6 +490,7 @@ def register(cli):
         is_flag=True,
         help="Lid mode: leave the display on at start (default turns it off).",
     )
+    @click.option("--lid-child", is_flag=True, hidden=True)
     @click.option(
         "--manpage",
         is_flag=True,
@@ -469,11 +507,12 @@ def register(cli):
         lid: bool | None,
         min_battery: int | None,
         keep_display: bool,
+        lid_child: bool,
         manpage: bool,
     ):
         """Prevent system from sleeping (macOS + Linux).
 
-        On a macOS laptop this is lid mode by default (needs sudo): sleep
+        On a macOS laptop this is lid mode by default (asks sudo itself): sleep
         stays off with the lid closed too for --timeout (default and max 1h),
         with idle/system/disk assertions held, and the display is turned off.
         Battery below --min-battery or --timeout above 1h: a warning and
@@ -517,22 +556,22 @@ def register(cli):
                 minimum = LID_MIN_BATTERY if min_battery is None else min_battery
                 lid_timeout = LID_MAX_TIMEOUT if timeout is None else timeout
                 reason = lid_check(lid_timeout, minimum, info)
-                if not reason:
-                    if not is_root():
-                        print(
-                            "Error: lid mode (pmset disablesleep) needs root; "
-                            "run with sudo, or pass --no-lid",
-                            file=sys.stderr,
-                        )
-                        sys.exit(1)
+                if not reason and lid_child and not is_root():
+                    reason = "not root under sudo"
+                elif not reason and not is_root():
+                    reason = lid_as_root()
+                elif not reason:
                     rc = awake_lid(lid_timeout, minimum, keep_display)
                     if rc is not None:
-                        sys.exit(rc)
+                        sys.exit(LID_CHILD_DONE + rc if lid_child else rc)
                     reason = "another lid-mode run is active"
                 print(
                     f"Warning: lid mode off ({reason}); caffeinate only",
                     file=sys.stderr,
                 )
+        if lid_child:
+            # The unprivileged parent runs the fallback, not root.
+            sys.exit(LID_CHILD_NOT_STARTED)
 
         if is_macos():
             no_flags = (
