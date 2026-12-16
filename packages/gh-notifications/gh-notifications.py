@@ -20,12 +20,14 @@ class Notification:
     subject_title: str
     latest_comment_url: str
     updated_at: str
+    host: str
+    html_base: str
 
 
-def run_gh(args: List[str]) -> str:
-    """Run gh CLI and return stdout, raising on error."""
+def run_gh(args: List[str], host: str) -> str:
+    """Run gh against the given host (gh's default if empty), raising on error."""
     proc = subprocess.run(
-        ["gh", *args],
+        ["gh", *args, *(["--hostname", host] if host else [])],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -37,9 +39,9 @@ def run_gh(args: List[str]) -> str:
     return proc.stdout
 
 
-def fetch_notifications() -> List[Notification]:
+def fetch_notifications(host: str) -> List[Notification]:
     """Fetch unread notifications via gh api, returning basic fields per thread."""
-    jq = '.[] | [.id, .subject.type, .subject.url // "", .repository.full_name, .subject.title, .subject.latest_comment_url // "", .updated_at] | @tsv'
+    jq = '.[] | [.id, .subject.type, .subject.url // "", .repository.full_name, .subject.title, .subject.latest_comment_url // "", .updated_at, .repository.owner.html_url] | @tsv'
     out = run_gh(
         [
             "api",
@@ -49,7 +51,8 @@ def fetch_notifications() -> List[Notification]:
             "Accept: application/vnd.github+json",
             "--jq",
             jq,
-        ]
+        ],
+        host,
     )
 
     notifications: List[Notification] = []
@@ -57,7 +60,7 @@ def fetch_notifications() -> List[Notification]:
         if not line.strip():
             continue
         parts = line.split("\t")
-        if len(parts) != 7:
+        if len(parts) != 8:
             continue
         (
             thread_id,
@@ -67,6 +70,7 @@ def fetch_notifications() -> List[Notification]:
             subject_title,
             latest_comment_url,
             updated_at,
+            owner_html_url,
         ) = parts
         notifications.append(
             Notification(
@@ -77,6 +81,9 @@ def fetch_notifications() -> List[Notification]:
                 subject_title=subject_title.strip(),
                 latest_comment_url=latest_comment_url.strip(),
                 updated_at=updated_at.strip(),
+                host=host,
+                # Web root of the host, from the owner's profile URL
+                html_base=owner_html_url.strip().rsplit("/", 1)[0],
             )
         )
     return notifications
@@ -105,7 +112,7 @@ def _failed_or_first_url(json_lines: str) -> List[str]:
     return [first_url] if first_url else []
 
 
-def _resolve_failed_job_urls(repo_full_name: str, run_id: str) -> List[str]:
+def _resolve_failed_job_urls(repo_full_name: str, run_id: str, host: str) -> List[str]:
     """Query the jobs endpoint for a workflow run and return all failed job URLs."""
     try:
         jobs_json = run_gh(
@@ -114,7 +121,8 @@ def _resolve_failed_job_urls(repo_full_name: str, run_id: str) -> List[str]:
                 f"/repos/{repo_full_name}/actions/runs/{run_id}/jobs",
                 "--jq",
                 ".jobs[] | {html_url: .html_url, conclusion: .conclusion}",
-            ]
+            ],
+            host,
         )
 
         return _failed_or_first_url(jobs_json)
@@ -123,7 +131,7 @@ def _resolve_failed_job_urls(repo_full_name: str, run_id: str) -> List[str]:
 
 
 def _resolve_check_suite_by_workflow_name(
-    repo_full_name: str, workflow_name: str, branch: str = ""
+    repo_full_name: str, workflow_name: str, host: str, branch: str = ""
 ) -> List[str]:
     """Find recent workflow run matching the given name and optional branch.
 
@@ -142,7 +150,7 @@ def _resolve_check_suite_by_workflow_name(
             ".workflow_runs[0:20] | .[] | {id: .id, name: .name, html_url: .html_url, conclusion: .conclusion}",
         ]
 
-        runs_json = run_gh(params)
+        runs_json = run_gh(params, host)
 
         # Parse JSON lines and find matching workflow (prefer failed runs)
         matched_run = None
@@ -155,7 +163,9 @@ def _resolve_check_suite_by_workflow_name(
                     if run_data.get("conclusion") == "failure":
                         run_id = str(run_data.get("id", ""))
                         if run_id:
-                            job_urls = _resolve_failed_job_urls(repo_full_name, run_id)
+                            job_urls = _resolve_failed_job_urls(
+                                repo_full_name, run_id, host
+                            )
                             if job_urls:
                                 return job_urls
                         html = run_data.get("html_url", "")
@@ -173,15 +183,13 @@ def _resolve_check_suite_by_workflow_name(
         return []
 
 
-def _resolve_check_suite_via_check_runs(api: str) -> List[str]:
+def _resolve_check_suite_via_check_runs(api: str, host: str) -> List[str]:
     """Resolve deep link URLs from a check-suite API URL by querying its check runs.
 
     Fetches the check runs for the suite and returns html_urls of all failed runs,
     or the first run if none failed.
     """
-    m = re.match(
-        r"https://api\.github\.com/repos/([^/]+)/([^/]+)/check-suites/(\d+)", api
-    )
+    m = re.search(r"/repos/([^/]+)/([^/]+)/check-suites/(\d+)", api)
     if not m:
         return []
 
@@ -192,7 +200,8 @@ def _resolve_check_suite_via_check_runs(api: str) -> List[str]:
                 f"{api}/check-runs",
                 "--jq",
                 ".check_runs[] | {html_url: .html_url, conclusion: .conclusion}",
-            ]
+            ],
+            host,
         )
 
         return _failed_or_first_url(runs_json)
@@ -200,31 +209,33 @@ def _resolve_check_suite_via_check_runs(api: str) -> List[str]:
         return []
 
 
-def _resolve_check_suite_pull_request(api: str) -> str:
+def _resolve_check_suite_pull_request(api: str, host: str) -> str:
     """Find the associated pull request URL from a check-suite API URL."""
     try:
-        pr_url = run_gh(["api", api, "--jq", ".pull_requests[0].url // empty"]).strip()
+        pr_url = run_gh(
+            ["api", api, "--jq", ".pull_requests[0].url // empty"], host
+        ).strip()
         if not pr_url:
             return ""
-        html = run_gh(["api", pr_url, "--jq", ".html_url // empty"]).strip()
+        html = run_gh(["api", pr_url, "--jq", ".html_url // empty"], host).strip()
         return html
     except Exception:
         return ""
 
 
-def _resolve_check_suite_url_fallback(api: str) -> str:
+def _resolve_check_suite_url_fallback(api: str, host: str, html_base: str) -> str:
     """Construct a UI URL for a Check Suite when html_url is missing."""
-    m = re.match(
-        r"https://api\.github\.com/repos/([^/]+)/([^/]+)/check-suites/(\d+)", api
-    )
+    m = re.search(r"/repos/([^/]+)/([^/]+)/check-suites/(\d+)", api)
     if not m:
         return ""
     owner, repo, suite_id = m.groups()
     try:
-        sha = run_gh(["api", api, "--jq", ".head_sha // empty"]).strip()
+        sha = run_gh(["api", api, "--jq", ".head_sha // empty"], host).strip()
         if not sha:
             return ""
-        return f"https://github.com/{owner}/{repo}/commit/{sha}/checks?check_suite_id={suite_id}"
+        return (
+            f"{html_base}/{owner}/{repo}/commit/{sha}/checks?check_suite_id={suite_id}"
+        )
     except Exception:
         return ""
 
@@ -250,7 +261,8 @@ def _resolve_latest_event_url(n: Notification) -> str:
                 "--paginate",
                 "--jq",
                 '.[] | {event: .event, id: .id, html_url: .html_url, updated_at: (.updated_at // .submitted_at // .created_at // "")}',
-            ]
+            ],
+            n.host,
         )
     except Exception:
         return ""
@@ -270,7 +282,9 @@ def _resolve_latest_event_url(n: Notification) -> str:
 
     # Get the base HTML URL for the issue/PR
     is_pr = "/pulls/" in n.subject_api_url
-    base_html = f"https://github.com/{n.repo_full_name}/{'pull' if is_pr else 'issues'}/{number}"
+    base_html = (
+        f"{n.html_base}/{n.repo_full_name}/{'pull' if is_pr else 'issues'}/{number}"
+    )
 
     # Walk events in reverse to find the most recent relevant one
     for ev in reversed(events):
@@ -316,37 +330,37 @@ def resolve_html_urls(n: Notification, deep_link_event: bool = False) -> List[st
     # Special case: CheckSuite with null subject.url
     if not api and n.subject_type == "CheckSuite":
         workflow_urls = _resolve_check_suite_by_workflow_name(
-            n.repo_full_name, workflow_name, branch
+            n.repo_full_name, workflow_name, n.host, branch
         )
         if workflow_urls:
             return workflow_urls
-        return [f"https://github.com/{n.repo_full_name}/actions"]
+        return [f"{n.html_base}/{n.repo_full_name}/actions"]
 
     if not api:
         return []
 
     # For check-suites, try to get the specific failed check run deep links
     if n.subject_type == "CheckSuite" and "/check-suites/" in api:
-        check_run_urls = _resolve_check_suite_via_check_runs(api)
+        check_run_urls = _resolve_check_suite_via_check_runs(api, n.host)
         if check_run_urls:
             return check_run_urls
 
-        pr_url = _resolve_check_suite_pull_request(api)
+        pr_url = _resolve_check_suite_pull_request(api, n.host)
         if pr_url:
             return [pr_url]
 
-        fallback = _resolve_check_suite_url_fallback(api)
+        fallback = _resolve_check_suite_url_fallback(api, n.host, n.html_base)
         if fallback:
             return [fallback]
 
-        return [f"https://github.com/{n.repo_full_name}/actions"]
+        return [f"{n.html_base}/{n.repo_full_name}/actions"]
 
     # Default for PRs: link directly to the diff view (/changes)
     if n.subject_type == "PullRequest" and not deep_link_event:
         m = re.search(r"/pulls/(\d+)$", api)
         if m:
             number = m.group(1)
-            return [f"https://github.com/{n.repo_full_name}/pull/{number}/changes"]
+            return [f"{n.html_base}/{n.repo_full_name}/pull/{number}/changes"]
 
     # For Issues, and PRs with --event, deep-link to the triggering event
     if n.subject_type in ("Issue", "PullRequest"):
@@ -354,7 +368,8 @@ def resolve_html_urls(n: Notification, deep_link_event: bool = False) -> List[st
         if n.latest_comment_url and n.latest_comment_url != api:
             try:
                 comment_html = run_gh(
-                    ["api", n.latest_comment_url, "--jq", ".html_url // empty"]
+                    ["api", n.latest_comment_url, "--jq", ".html_url // empty"],
+                    n.host,
                 ).strip()
                 if comment_html:
                     return [comment_html]
@@ -368,19 +383,22 @@ def resolve_html_urls(n: Notification, deep_link_event: bool = False) -> List[st
 
     # Fetch the object's html_url via gh (works for PR, Issue, WorkflowRun, etc)
     try:
-        html = run_gh(["api", api, "--jq", ".html_url // empty"]).strip()
+        html = run_gh(["api", api, "--jq", ".html_url // empty"], n.host).strip()
         if html:
             return [html]
     except Exception:
         pass
 
     # Fallback: special-case Check Suite (no html_url in some responses)
-    check_suite_url = _resolve_check_suite_url_fallback(api)
+    check_suite_url = _resolve_check_suite_url_fallback(api, n.host, n.html_base)
     if check_suite_url:
         return [check_suite_url]
 
     # Generic fallback: Convert API URL to web URL
-    url = api.replace("api.github.com/repos", "github.com")
+    m = re.search(r"/repos/(.+)$", api)
+    if not m:
+        return []
+    url = f"{n.html_base}/{m.group(1)}"
     url = url.replace("/pulls/", "/pull/")
     return [url]
 
@@ -413,7 +431,7 @@ def open_in_browser(url: str) -> bool:
         return False
 
 
-def mark_thread_read(thread_id: str) -> None:
+def mark_thread_read(thread_id: str, host: str) -> None:
     # Per API: PATCH /notifications/threads/{thread_id} marks as read
     run_gh(
         [
@@ -423,23 +441,24 @@ def mark_thread_read(thread_id: str) -> None:
             "PATCH",
             "-H",
             "Accept: application/vnd.github+json",
-        ]
+        ],
+        host,
     )
 
 
 def collect_urls(
     ns: Iterable[Notification],
     deep_link_event: bool = False,
-) -> List[Tuple[str, str]]:
-    """Return list of (url, thread_id) for all notifications."""
-    result: List[Tuple[str, str]] = []
+) -> List[Tuple[str, Notification]]:
+    """Return list of (url, notification) for all notifications."""
+    result: List[Tuple[str, Notification]] = []
     for n in ns:
         urls = resolve_html_urls(n, deep_link_event=deep_link_event)
         if not urls:
             continue
         for url in urls:
             url = add_notification_context(url)
-            result.append((url, n.thread_id))
+            result.append((url, n))
     return result
 
 
@@ -467,11 +486,24 @@ def collect_urls(
     default=False,
     help="For PRs, deep-link to the triggering event (comment/review/merge) instead of the diff view",
 )
-def main(show: bool, deep_link_event: bool) -> None:
-    try:
-        notifications = fetch_notifications()
-    except Exception as e:
-        click.echo(f"Failed to fetch notifications via gh: {e}", err=True)
+@click.option(
+    "--hostname",
+    "hosts",
+    multiple=True,
+    help="Host to read from (e.g. example.ghe.com), repeatable; default: gh's default host",
+)
+def main(show: bool, deep_link_event: bool, hosts: Tuple[str, ...]) -> None:
+    # Empty host lets gh pick its default (GH_HOST or the current clone)
+    hosts = hosts or ("",)
+    notifications: List[Notification] = []
+    failed = 0
+    for host in hosts:
+        try:
+            notifications += fetch_notifications(host)
+        except Exception as e:
+            failed += 1
+            click.echo(f"{host or 'default host'}: failed to fetch notifications: {e}", err=True)
+    if failed == len(hosts):
         sys.exit(1)
 
     url_pairs = collect_urls(notifications, deep_link_event=deep_link_event)
@@ -488,14 +520,14 @@ def main(show: bool, deep_link_event: bool) -> None:
         click.echo("Would open URLs in a new browser window")
         return
 
-    for url, thread_id in url_pairs:
+    for url, n in url_pairs:
         opened = open_in_browser(url)
         if opened:
             try:
-                mark_thread_read(thread_id)
+                mark_thread_read(n.thread_id, n.host)
             except Exception as e:
                 click.echo(
-                    f"Warning: failed to mark thread {thread_id} read: {e}",
+                    f"Warning: failed to mark thread {n.thread_id} read: {e}",
                     err=True,
                 )
 
