@@ -54,7 +54,7 @@ from tools.util import SKIPPED_ROW
 
 DEFAULT_MODE = 0o644
 TIMEOUT = 60
-_KEYS = {"url", "sha256", "mode", "install", "restartUnits"}
+_KEYS = {"url", "sha256", "mode", "install", "restartUnits", "keepUpdates"}
 _HEX = set("0123456789abcdef")
 _OUTPUT_TAIL = 20
 
@@ -67,6 +67,7 @@ class Entry:
     mode: Optional[int] = DEFAULT_MODE  # None: install result keeps its own mode
     install: Optional[str] = None
     restart_units: Tuple[str, ...] = ()
+    keep_updates: bool = False
 
 
 def _https(url) -> bool:
@@ -129,13 +130,20 @@ def parse(raw) -> Tuple[List[Entry], List[str]]:
         if not isinstance(units, list) or not all(isinstance(u, str) for u in units):
             errors.append(f"{where}: restartUnits must be a list of strings")
             continue
+        keep = spec.get("keepUpdates", False)
+        if not isinstance(keep, bool):
+            errors.append(f"{where}: keepUpdates must be true or false")
+            continue
+        if keep and install:
+            errors.append(f"{where}: keepUpdates does not work with install")
+            continue
         if mode is None and not install:
             mode = DEFAULT_MODE
         canon = fsutil.canonical_path(target)
         if canon in entries:
             errors.append(f"{where}: {target} is declared twice")
             continue
-        entries[canon] = Entry(target, url, sha, mode, install, tuple(units))
+        entries[canon] = Entry(target, url, sha, mode, install, tuple(units), keep)
     return list(entries.values()), errors
 
 
@@ -334,6 +342,8 @@ def plan(raw, installed: Mapping[str, Dict], conflicts=None, update: bool = Fals
             p.changes.append(Change(e, "fetch"))
         elif kind == "symlink":
             p.changes.append(Change(e, "replace", "a symlink"))
+        elif e.keep_updates and kind == "file":
+            p.changes.append(Change(e, "unchanged"))  # installed only when missing
         elif e.install or _is_install_record(record):
             p.changes.append(_plan_install(e, kind, record, update))
         else:
@@ -559,7 +569,8 @@ def install_fetch(
         elif ch.action == "unchanged":
             if e.target in installed:
                 fsutil.refresh_dev(e.target, installed[e.target])
-                installed[e.target]["url"] = e.url
+                if not e.keep_updates:  # the file still came from the recorded url
+                    installed[e.target]["url"] = e.url
         elif ch.action in ("adopt", "chmod"):
             # Re-checked: an earlier download may have given time for an edit.
             if (

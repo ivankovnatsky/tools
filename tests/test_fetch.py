@@ -145,6 +145,46 @@ class FetchTest(unittest.TestCase):
             self.assertEqual(f.read(), b"edited")
         self.assertEqual(self.diff(raw), [])
 
+    def test_keep_updates_installs_missing_file(self):
+        raw = {self.target: {"url": URL, "keepUpdates": True}}
+        self.assertTrue(self.deploy(raw))
+        self.assertEqual(self.read(), b"v1")
+
+    def test_keep_updates_leaves_existing_file(self):
+        raw = {self.target: {"url": URL, "keepUpdates": True}}
+        self.deploy(raw)
+        tmp = self.target + ".new"
+        with open(tmp, "wb") as f:
+            f.write(b"v2 from the app")
+        os.replace(tmp, self.target)
+        self.opener.body = b"v3"
+        self.assertEqual(self.diff(raw), [])
+        self.assertTrue(self.deploy(raw, update=True))
+        other = {self.target: {"url": "https://example.com/other", "keepUpdates": True}}
+        self.assertTrue(self.deploy(other))
+        self.assertEqual(self.read(), b"v2 from the app")
+        self.assertEqual(self.backups(), [])
+        self.assertEqual(len(self.opener.calls), 1)
+
+    def test_keep_updates_url_change_refetched_once_dropped(self):
+        self.deploy({self.target: {"url": URL, "keepUpdates": True}})
+        other = "https://example.com/other"
+        self.deploy({self.target: {"url": other, "keepUpdates": True}})
+        self.opener.body = b"v2"
+        self.assertTrue(self.deploy({self.target: other}))
+        self.assertEqual(self.read(), b"v2")
+
+    def test_keep_updates_leaves_untracked_file(self):
+        self.write(b"was here first")
+        self.assertTrue(self.deploy({self.target: {"url": URL, "keepUpdates": True}}))
+        self.assertEqual(self.read(), b"was here first")
+        self.assertEqual(self.opener.calls, [])
+
+    def test_keep_updates_rejected_with_install(self):
+        raw = {self.target: {"url": URL, "install": "cp $src $out", "keepUpdates": True}}
+        _, errors = fetch.parse(raw)
+        self.assertEqual(errors, [f"fetch.{self.target}: keepUpdates does not work with install"])
+
     def test_modified_file_not_removed(self):
         raw = {self.target: URL}
         self.deploy(raw)

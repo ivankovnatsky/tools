@@ -762,6 +762,10 @@ fetch:
   does (a matching file is kept even if its `url` changes).
 - With `sha256`, a download that does not match is not installed, and an
   untracked file that already matches is adopted without downloading.
+- `keepUpdates: true` installs the file only when it is missing, for a file
+  its app updates itself (a browser extension). An existing file is never
+  replaced, also not on `--update`; delete it to get a fresh copy. Not with
+  `install`.
 - https only, redirects included; 60s network timeout. A failed download fails
   the deploy but not the other entries.
 - Ownership of plain (non-`install`) entries follows `files:`: an untracked
