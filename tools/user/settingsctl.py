@@ -96,6 +96,8 @@ APPEARANCE_INIT = ["appearance", "--init"]
 EVERY_RUN = {"scalingInit": ["scaling", "--init"], "locationInit": ["location", "--init"]}
 SCALING_STATUS = ("scaling", "--status")
 REVOKE_DELETES = ("accessibility",)
+# `settings` exit code when the app running it lacks Accessibility (privacy_pane.py).
+NO_ACCESS_EXIT = 3
 PANE = {"fullDiskAccess": "fulldiskaccess", "accessibility": "accessibility"}
 ENABLE = {
     "fullDiskAccess": ["fulldiskaccess", "--enable"],
@@ -388,8 +390,11 @@ def _login_items(runner: Runner) -> List[Tuple[str, Optional[str]]]:
     return [] if lines == ["No login items found."] else [(n, None) for n in lines]
 
 
-def _read(key: str, runner: Optional[Runner]) -> Optional[Tuple[set, set]]:
-    """(names granted now, names still revocable) for key; None when unreadable."""
+def _read(
+    key: str, runner: Optional[Runner], errors: Optional[List[str]] = None
+) -> Optional[Tuple[set, set]]:
+    """(names granted now, names still revocable) for key; None when unreadable, with the
+    reason appended to `errors` for a pane."""
     if not runner:
         return None
     if key == "loginItems":
@@ -400,7 +405,9 @@ def _read(key: str, runner: Optional[Runner]) -> Optional[Tuple[set, set]]:
         return items, items
     try:
         items = runner.get(PANE[key], "list").get("items")
-    except RuntimeError:
+    except RuntimeError as e:
+        if errors is not None:
+            errors.append(str(e))
         return None
     if not isinstance(items, list):
         return None
@@ -409,9 +416,9 @@ def _read(key: str, runner: Optional[Runner]) -> Optional[Tuple[set, set]]:
     return granted, ({i["name"] for i in rows} if key in REVOKE_DELETES else granted)
 
 
-def _live(key: str, runner: Optional[Runner]) -> Optional[set]:
+def _live(key: str, runner: Optional[Runner], errors: Optional[List[str]] = None) -> Optional[set]:
     """Names granted now (enabled pane rows, or login items); None when unreadable."""
-    read = _read(key, runner)
+    read = _read(key, runner, errors)
     return None if read is None else read[0]
 
 
@@ -576,13 +583,23 @@ def plan_lists(
                 steps += _revoke_steps(name, current, declared if current is not None else set())
             continue
         pending = [a for a in apps if _name(key, a) not in granted]
+        unknown = False
+        why: List[str] = []
         if pending:
-            current = _live(key, runner)
+            current = _live(key, runner, why)
             if current is not None:
                 pending = [a for a in apps if _name(key, a) not in current]
+            unknown = current is None and runner is not None
         if pending:
             args = [*ENABLE[key], ",".join(pending)]
-            steps.append(_step(key, "+", args, [], _names(key, pending)))
+            step = _step(key, "+", args, [], _names(key, pending))
+            if unknown:
+                # Unread pane: the apps may be on already, so don't show them as pending.
+                reason = f" ({'; '.join(why)})" if why else ""
+                step.row = (
+                    f"  ? settings {_shown(args)}: could not read the {PANE[key]} list{reason}"
+                )
+            steps.append(step)
         if dropped:
             args = [PANE[key], "revoke", ",".join(dropped)]
             steps.append(_step(key, "-", args, dropped, []))
@@ -775,7 +792,7 @@ def _apply_sets(
     shows at their declared value are recorded as `written` too."""
     success = True
     for row, args in todo:
-        ok = _apply(runner, [(row, args)])
+        ok = _run(runner, args) == 0
         success = ok and success
         for rid in SET_IDS.get(args[0], ()):
             if rid not in priors or rid not in records:
@@ -932,7 +949,7 @@ def _settle(
     success = True
     for row, args, rid in restores:
         prior = records.get(rid, {}).get("prior")
-        if _apply(runner, [(row, args)]):
+        if _run(runner, args) == 0:
             records.pop(rid, None)
             log(f"Restored: {rid} = {_fmt_prior(prior)}", Color.YELLOW)
             if rid == "defaultBrowser":
@@ -1056,30 +1073,32 @@ def diff_settingsctl(
         rows += _forget_rows(forget)
     _hint_root_restores(spec, state)
     if has_root and not privilege.UNDER_SUDO:
-        if not runner:
-            log(f"settingsctl: cannot check system settings, `settings` not found; {ROOT_HINT}")
-        else:
-            pending, unreadable = plan_root(spec, runner)
-            if pending:
-                msg = f"{len(pending)} system setting(s) differ; {ROOT_HINT}"
-                log(f"settingsctl: {msg}", Color.YELLOW)
-            for err in unreadable:
-                log(f"settingsctl: cannot check {err}; {ROOT_HINT}", Color.YELLOW)
+        _hint_root_pending(spec, runner)
     return rows
 
 
-def _apply(runner: Runner, todo: List[Tuple[str, List[str]]]) -> bool:
-    success = True
-    for _row, args in todo:
-        rc, stdout, stderr = runner.call(*args)
-        for line in stdout.splitlines():
-            log(f"  {line}")
-        for line in stderr.splitlines():
-            log(f"  {line}", Color.YELLOW)
-        if rc != 0:
-            log(f"settingsctl: settings {' '.join(args[:2])} failed (exit {rc})", Color.RED)
-            success = False
-    return success
+def _hint_root_pending(spec: Dict, runner: Optional[Runner]) -> None:
+    """As the user: count the root keys that differ from live state (they need sudo)."""
+    if not runner:
+        log(f"settingsctl: cannot check system settings, `settings` not found; {ROOT_HINT}")
+        return
+    pending, unreadable = plan_root(spec, runner)
+    if pending:
+        msg = f"{len(pending)} system setting(s) differ; {ROOT_HINT}"
+        log(f"settingsctl: {msg}", Color.YELLOW)
+    for err in unreadable:
+        log(f"settingsctl: cannot check {err}; {ROOT_HINT}", Color.YELLOW)
+
+
+def _run(runner: Runner, args: List[str]) -> int:
+    rc, stdout, stderr = runner.call(*args)
+    for line in stdout.splitlines():
+        log(f"  {line}")
+    for line in stderr.splitlines():
+        log(f"  {line}", Color.YELLOW)
+    if rc != 0:
+        log(f"settingsctl: settings {' '.join(args[:2])} failed (exit {rc})", Color.RED)
+    return rc
 
 
 def _still_recorded(
@@ -1173,16 +1192,14 @@ def install_settingsctl(
     record = {} if root else recorded(state)
     inited = bool(spec.get("appearanceInit")) and _init_done(state)
     scaled = bool(spec.get("scalingInit")) and _scaled(state)
+    cli, looked = find_cli(spec, paths, root, which, executable)
     if not root:
         if has_root and not privilege.UNDER_SUDO:
-            count = sum(1 for k in ROOT_KEYS if k in spec)
-            msg = f"{count} system setting(s) not managed as user; {ROOT_HINT}"
-            log(f"settingsctl: {msg}", Color.YELLOW)
+            _hint_root_pending(spec, Runner(cli, run or run_command, _env(root)) if cli else None)
         _hint_root_restores(spec, state)
         if not _needs_cli_as_user(spec, record, prev):
             _store(state, None, inited, scaled)
             return True
-    cli, looked = find_cli(spec, paths, root, which, executable)
     if not cli:
         hint = f"; {KEEP_CLI}" if _has_records(state) else ""
         log(f"settingsctl: `settings` not found (looked in {looked}){hint}", Color.RED)
@@ -1220,18 +1237,27 @@ def install_settingsctl(
         log(f"settingsctl: {err}", Color.RED)
     results: List[Tuple[ListStep, bool]] = []
     failed: List[List[str]] = []
+    no_access = False
     for step in plan:
         if step.after is not None and step.after in failed:
             log(f"settingsctl: skipping settings {_shown(step.args)}: its add failed", Color.YELLOW)
             ok = False
+        elif no_access and step.key in PANE:
+            log(
+                f"settingsctl: skipping settings {_shown(step.args)}: no Accessibility",
+                Color.YELLOW,
+            )
+            ok = False
         else:
-            ok = _apply(runner, [(step.row, step.args)])
+            rc = _run(runner, step.args)
+            ok = rc == 0
+            no_access = no_access or (rc == NO_ACCESS_EXIT and step.key in PANE)
         results.append((step, ok))
         if not ok:
             failed.append(step.args)
     success = all(ok for _step, ok in results)
     for row, args in todo:
-        ok = _apply(runner, [(row, args)])
+        ok = _run(runner, args) == 0
         success = ok and success
         if args == APPEARANCE_INIT and ok:
             inited = True

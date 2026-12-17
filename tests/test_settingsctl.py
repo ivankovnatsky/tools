@@ -522,17 +522,54 @@ class ListRecordTest(SettingsctlCase):
             {"accessibility": ["A", "C"], "unconfirmed": {"accessibility": ["A"]}},
         )
         retry = [["accessibility", "enable", "A"]]
-        self.assert_preview_matches(raw, state, retry)
+        unknown = [
+            "  ? settings accessibility enable A: could not read the accessibility list"
+            " (settings accessibility list: could not read)"
+        ]
+        self.assertEqual(self.diff(raw, state=state), unknown)
         ok, commands = self._install(raw, state=state)
         self.assertFalse(ok)
         self.assertEqual(commands, retry)
         self.fake.stuck.clear()
-        self.assert_preview_matches(raw, state, retry)
+        self.assertEqual(self.diff(raw, state=state), unknown)
         ok, commands = self._install(raw, state=state)
         self.assertTrue(ok)
         self.assertEqual(commands, retry)
         self.assertEqual(state["settingsctl"], {"accessibility": ["A", "C"]})
         self.assertEqual(self.diff(raw, state=state), [])
+
+    def test_unreadable_pane_is_unknown_not_pending(self):
+        self.fake.unreadable.add("fulldiskaccess")
+        raw = {"fullDiskAccess": ["Rex", "Rex Server"]}
+        self.assertEqual(
+            self.diff(raw),
+            [
+                "  ? settings fulldiskaccess --enable 'Rex,Rex Server': could not read the"
+                " fulldiskaccess list (settings fulldiskaccess list: could not read)"
+            ],
+        )
+        ok, commands = self._install(raw, state={})
+        self.assertTrue(ok)
+        self.assertEqual(commands, [["fulldiskaccess", "--enable", "Rex,Rex Server"]])
+
+    def test_no_accessibility_skips_the_remaining_pane_steps(self):
+        orig = self.fake.run
+
+        def run(cmd, env=None, cwd=None):
+            if cmd[2:3] == ["fulldiskaccess"] and cmd[3:4] == ["--enable"]:
+                self.fake.calls.append(cmd[2:])
+                return settingsctl.NO_ACCESS_EXIT, "", "Give kitty Accessibility"
+            return orig(cmd, env, cwd)
+
+        self.fake.run = run
+        raw = {"fullDiskAccess": ["A"], "accessibility": ["B"], "loginItems": ["L"]}
+        with mock.patch.object(settingsctl, "log") as log:
+            ok, commands = self._install(raw, state={})
+        self.assertFalse(ok)
+        self.assertEqual(commands, [["fulldiskaccess", "--enable", "A"], ["login", "add", "L"]])
+        lines = [c.args[0] for c in log.call_args_list]
+        self.assertEqual(sum("Give kitty Accessibility" in line for line in lines), 1)
+        self.assertTrue(any("skipping settings accessibility enable B" in line for line in lines))
 
     def test_unconfirmed_names_are_revoked_when_dropped(self):
         self.grant("accessibility", "A", on=False)
@@ -930,6 +967,18 @@ class HostKeysTest(HostCase):
         self.assertEqual(self.diff(HOST, root=False), [])
         self.assertTrue(self.install(HOST, root=False))
         self.assertEqual(self.fake.sets(), [])
+
+    def test_user_install_hints_sudo_only_for_root_keys_that_differ(self):
+        def hints():
+            with mock.patch.object(settingsctl, "log") as log:
+                self.assertTrue(self.install(HOST, root=False))
+            return [c.args[0] for c in log.call_args_list if settingsctl.ROOT_HINT in c.args[0]]
+
+        self.assertEqual(hints(), [])
+        self.fake.names["hostName"] = "old"
+        self.assertEqual(
+            hints(), [f"settingsctl: 1 system setting(s) differ; {settingsctl.ROOT_HINT}"]
+        )
 
     def test_root_never_sets_user_keys(self):
         self.fake.browser["defaultBrowser"] = "safari"
