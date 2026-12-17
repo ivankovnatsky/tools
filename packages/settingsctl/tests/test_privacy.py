@@ -5,6 +5,8 @@ Run from the repo root: python -m unittest discover -s packages/settingsctl/test
 
 import io
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -266,6 +268,90 @@ class RemoveAppTest(unittest.TestCase):
         for out in ("no remove button: \n", "still listed\n", "not found\n", ""):
             self.assertFalse(self.run_remove(out)[0], out)
         self.assertFalse(self.run_remove("removed\n", returncode=1)[0])
+
+
+class RunInPaneTest(unittest.TestCase):
+    """run_in_pane drives osascript (mocked): the script and how failures read."""
+
+    def run_pane(self, returncode=0, stderr=""):
+        calls = []
+
+        def run(cmd, **_kw):
+            calls.append(cmd)
+            return mock.Mock(returncode=returncode, stdout="out", stderr=stderr)
+
+        with (
+            mock.patch.object(privacy_pane.subprocess, "run", run),
+            mock.patch.object(privacy_pane, "calling_app", lambda: "Rex"),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            try:
+                result = privacy_pane.run_in_pane("url", "        return 1")
+            except SystemExit as e:
+                result = e
+        return result, calls[0][2], err.getvalue()
+
+    def test_waits_for_the_quit_and_opens_the_pane_again_before_failing(self):
+        result, script, _ = self.run_pane()
+        self.assertEqual(result, "out")
+        quit_wait = script.index('if not (application "System Settings" is running)')
+        self.assertLess(quit_wait, script.index("do shell script \"open 'url'\""))
+        self.assertEqual(script.count("do shell script \"open 'url'\""), 2)
+        self.assertLess(script.rindex("open 'url'"), script.index(privacy_pane.LIST_MISSING))
+
+    def test_missing_list_says_the_list_could_not_be_read(self):
+        stderr = f'execution error: {privacy_pane.LIST_MISSING} (-2700)'
+        result, _, err = self.run_pane(1, stderr)
+        self.assertIsNone(result)
+        self.assertIn("could not read the pane list", err)
+        self.assertNotIn("-2700", err)
+
+    def test_no_assistive_access_names_the_app_once_and_exits(self):
+        for stderr in (
+            "osascript is not allowed assistive access. (-25211)",
+            "System Events got an error: osascript is not allowed assistive access. (-1719)",
+        ):
+            result, _, err = self.run_pane(1, stderr)
+            self.assertIsInstance(result, SystemExit)
+            self.assertEqual(result.code, privacy_pane.NO_ACCESS_EXIT)
+            self.assertEqual(err.strip().count("\n"), 0)
+            self.assertIn("Give Rex Accessibility", err)
+            self.assertNotIn("assistive", err)
+
+    @unittest.skipUnless(shutil.which("osacompile"), "needs osacompile")
+    def test_generated_scripts_compile(self):
+        # Compile only (never run): catches AppleScript syntax errors in the templates.
+        scripts = []
+
+        def run(cmd, **_kw):
+            scripts.append(cmd[2])
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(privacy_pane.subprocess, "run", run):
+            privacy_pane.list_apps("url")
+            privacy_pane.toggle_app("url", "a")
+            privacy_pane.set_listed("url", ["a", "b"])
+            privacy_pane.remove_app("url", "a")
+            privacy_pane.add_apps("url", ["/Applications/A.app"])
+        scripts = [s for s in scripts if "System Events" in s]
+        self.assertEqual(len(scripts), 5)
+        with tempfile.TemporaryDirectory() as tmp:
+            for script in scripts:
+                done = subprocess.run(
+                    ["osacompile", "-o", os.path.join(tmp, "out.scpt"), "-e", script],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_calling_app_walks_parents_to_the_first_app(self):
+        rows = {
+            os.getppid(): "200 /bin/zsh",
+            200: "300 /Applications/Rex Server.app/Contents/MacOS/Rex Server",
+        }
+        self.assertEqual(privacy_pane.calling_app(lambda pid: f" {rows[pid]}\n"), "Rex Server")
+        rows = {os.getppid(): "1 /bin/zsh"}
+        self.assertIn("terminal", privacy_pane.calling_app(lambda pid: rows[pid]))
 
 
 class NoStateTest(unittest.TestCase):

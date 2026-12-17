@@ -7,6 +7,7 @@ through osascript and the System Settings UI.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +18,13 @@ PANE_GROUP = (
 )
 PANE_OUTLINE = f"outline 1 of scroll area 1 of {PANE_GROUP}"
 PANE_READY_POLLS = 60  # x 0.5s
+QUIT_POLLS = 20  # x 0.5s
+# Worst-case seconds before the body runs: quit wait plus two waits for the list.
+PANE_SETUP = (QUIT_POLLS + 2 * PANE_READY_POLLS) * 0.5
+LIST_MISSING = "app list did not appear"
+# osascript's error (-25211 or -1719) when the app running it lacks Accessibility.
+NO_ASSISTIVE_ACCESS = "not allowed assistive access"
+NO_ACCESS_EXIT = 3
 
 # On current macOS the file picker runs in its own process, not as a sheet.
 OPEN_PANEL_PROCESS = "com.apple.appkit.xpc.openAndSavePanelService"
@@ -61,26 +69,56 @@ def quit_settings() -> None:
     )
 
 
-def run_in_pane(pane_url: str, body: str, timeout: int = 30) -> str | None:
+def calling_app(ps=None) -> str:
+    """The .app the parent process chain runs under (the one needing Accessibility)."""
+    ps = ps or (
+        lambda pid: subprocess.run(
+            ["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout
+    )
+    pid = os.getppid()
+    for _ in range(30):
+        ppid, _, comm = ps(pid).strip().partition(" ")
+        if ".app/" in comm:
+            return comm[: comm.index(".app/")].rsplit("/", 1)[-1]
+        if not ppid.isdigit() or int(ppid) <= 1:
+            break
+        pid = int(ppid)
+    return "the terminal or app running this"
+
+
+def run_in_pane(pane_url: str, body: str, timeout: int = 60 * 2) -> str | None:
     """Open the pane, run body inside `tell process "System Settings"`, quit.
 
-    Returns osascript stdout, or None if the script failed or timed out.
+    Returns osascript stdout, or None if the script failed or timed out. Exits
+    with NO_ACCESS_EXIT when the calling app lacks Accessibility, since every
+    later pane step would fail the same way.
     """
     # The app list is populated asynchronously after the pane opens; a fixed
     # delay is not enough under load (e.g. during nix-darwin activation), so
-    # wait for the outline to exist before touching it.
+    # wait for the outline to exist before touching it. A URL opened while the
+    # old instance still quits lands on its default pane, so wait for the quit
+    # and open the pane once more if the list does not show.
+    wait_list = f"""        repeat {PANE_READY_POLLS} times
+            if exists ({PANE_OUTLINE}) then exit repeat
+            delay 0.5
+        end repeat"""
     script = f"""
 tell application "System Settings" to quit
-delay 0.5
+repeat {QUIT_POLLS} times
+    if not (application "System Settings" is running) then exit repeat
+    delay 0.5
+end repeat
 do shell script "open '{pane_url}'"
 tell application "System Events"
     tell process "System Settings"
         set frontmost to true
-        repeat {PANE_READY_POLLS} times
-            if exists ({PANE_OUTLINE}) then exit repeat
-            delay 0.5
-        end repeat
-        if not (exists ({PANE_OUTLINE})) then error "app list did not appear"
+{wait_list}
+        if not (exists ({PANE_OUTLINE})) then
+            tell current application to do shell script "open '{pane_url}'"
+{wait_list}
+        end if
+        if not (exists ({PANE_OUTLINE})) then error "{LIST_MISSING}"
         delay 0.5
 {body}
     end tell
@@ -99,8 +137,21 @@ end tell
     finally:
         quit_settings()
     if result.returncode != 0:
-        if result.stderr:
-            print(f"  {result.stderr.strip()}", file=sys.stderr)
+        err = (result.stderr or "").strip()
+        if NO_ASSISTIVE_ACCESS in err or "-25211" in err:
+            print(
+                f"Give {calling_app()} Accessibility (System Settings > Privacy & "
+                "Security > Accessibility), then rerun",
+                file=sys.stderr,
+            )
+            sys.exit(NO_ACCESS_EXIT)
+        if LIST_MISSING in err:
+            print(
+                "  could not read the pane list: it did not appear after two tries",
+                file=sys.stderr,
+            )
+        elif err:
+            print(f"  {err}", file=sys.stderr)
         return None
     return result.stdout
 
@@ -246,7 +297,7 @@ def remove_app(pane_url: str, name: str) -> bool:
                     end if''')
         + '\n        return "not found"'
     )
-    out = (run_in_pane(pane_url, body, timeout=300) or "").strip()
+    out = (run_in_pane(pane_url, body, timeout=60 * 5) or "").strip()
     if out.startswith("no remove button"):
         seen = out.partition(":")[2].strip() or "none"
         print(
@@ -292,7 +343,7 @@ def set_listed(pane_url: str, apps: list[str], on: bool = True) -> dict[str, str
                     end if""")
         + "\n        return output"
     )
-    return _parse_pairs(run_in_pane(pane_url, body, timeout=300))
+    return _parse_pairs(run_in_pane(pane_url, body, timeout=60 * 5))
 
 
 def enable_listed(pane_url: str, apps: list[str]) -> dict[str, str] | None:
@@ -333,7 +384,7 @@ def add_apps(pane_url: str, paths: list[str]) -> None:
         for path in paths
     )
     out = run_in_pane(
-        pane_url, picks + '\n        return "done"', timeout=150 * len(paths)
+        pane_url, picks + '\n        return "done"', timeout=PANE_SETUP + (60 * 2 + 30) * len(paths)
     )
     if out is not None and "no picker" in out:
         print("  file picker did not open (authentication cancelled?)", file=sys.stderr)
