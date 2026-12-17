@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import math
 import os
 import shutil
 import signal
@@ -51,8 +52,9 @@ def awake_macos(
     user_active: bool,
     timeout: int | None,
     waitpid: int | None,
+    stop_battery: int | None = None,
 ) -> int:
-    """Prevent sleep on macOS using caffeinate(8)."""
+    """Prevent sleep on macOS using caffeinate(8); stop on battery at stop_battery."""
     cmd: list[str] = ["/usr/bin/caffeinate"]
     if display:
         cmd.append("-d")
@@ -66,18 +68,69 @@ def awake_macos(
         cmd.append("-u")
     if timeout is not None:
         cmd.extend(["-t", str(timeout)])
-    if waitpid is not None:
-        cmd.extend(["-w", str(waitpid)])
+    # Without --waitpid, -w ties caffeinate to awake, so it can't outlive a killed awake.
+    cmd.extend(["-w", str(os.getpid() if waitpid is None else waitpid)])
     print(f"Running: {' '.join(cmd)}")
+    if stop_battery is not None:
+        print(f"Awake: stops on battery at {stop_battery}% (--stop-battery)")
+    proc, msg, rc, code = None, None, 0, None
+    handlers = {sig: signal.getsignal(sig) for sig in LID_SIGNALS}
+    active = _stop_signals(handlers)
+    pending: list[int] = []
     try:
-        subprocess.run(cmd, check=True)
-        return 0
-    except KeyboardInterrupt:
-        print("\nStopped")
-        return 0
-    except subprocess.CalledProcessError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 1
+        try:
+            # A stop during launch waits until proc is known, so caffeinate can't be orphaned.
+            for sig in active:
+                signal.signal(sig, lambda signum, frame: pending.append(signum))
+            # Own session: terminal signals reach only awake, which ends caffeinate itself.
+            proc = subprocess.Popen(cmd, start_new_session=True)
+            # Every stop signal (Ctrl-Z too) ends awake through `finally`.
+            for sig in active:
+                signal.signal(sig, _raise_stop)
+            if pending:
+                _raise_stop(pending[0], None)
+            # Wall clock: caffeinate's -t may not count time the Mac slept.
+            end = None if timeout is None else time.time() + timeout
+            check = None if stop_battery is None else battery_check(stop_battery)
+            while True:
+                left = None if end is None else end - time.time()
+                if left is not None and left <= 0:
+                    msg = "Awake: time is up"
+                    break
+                # Wait for exit until the next battery check or the end, whichever is first.
+                step = None if check is None else LID_POLL
+                if left is not None:
+                    step = left if step is None else min(step, left)
+                try:
+                    code = proc.wait(timeout=step)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if check and (why := check()):
+                    msg = f"Awake: {why}; stopped"
+                    break
+            if msg is None and code:
+                msg, rc = f"Error: {subprocess.CalledProcessError(code, cmd)}", 1
+        except LidStop as e:
+            msg = f"Awake: stopped by {e}"
+        except OSError as e:
+            msg, rc = f"Error: {e}", 1
+        finally:
+            try:
+                # A stop signal now must not skip terminating caffeinate.
+                _ignore_stops()
+            except LidStop:
+                pass
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                proc.wait()
+            _restore(handlers)
+    except LidStop as e:
+        # A signal inside an except block above; cleanup already ran.
+        msg = msg or f"Awake: stopped by {e}"
+    if msg:
+        _say(msg, err=rc != 0)
+    return rc
 
 
 LID_MAX_TIMEOUT = 60 * 60
@@ -85,15 +138,32 @@ LID_POLL = 60
 LID_WATCHDOG_POLL = 5  # seconds
 LID_PARENT_POLL = LID_WATCHDOG_POLL
 LID_WATCHDOG_MARGIN = 60 * 2
-LID_MIN_BATTERY = 20
+STOP_BATTERY = 40
+AWAKE_UNREADABLE = "could not read the power source or battery charge"
+AWAKE_UNREADABLE_READS = 3
 LID_LOCK = "/var/run/settings-awake-lid.lock"
 # Exit codes of the root child (--lid-child); every outcome stays in 80-89, so an exit
 # code below 80 means sudo refused or the child never ran.
-LID_CHILD_DONE = 80  # lid mode ran; 81: ran, with an error (e.g. revert failed)
+LID_CHILD_DONE = 80  # lid mode ran
+LID_CHILD_ERROR = 81  # lid mode ran, with an error (e.g. revert failed)
 LID_CHILD_DECLINED = 82  # did not start lid mode (busy lock, guard); it printed why
 LID_CHILD_CRASHED = 83
 LID_CHILD_INTERRUPTED = 84  # stopped before lid mode started
+LID_CHILD_STOPPED = 85
+LID_CHILD_BATTERY = 87
 LID_CHILD_BAND = range(80, 90)
+# awake_lid outcomes, all but LID_ERROR with sleep re-enabled.
+LID_DONE = "done"  # time is up
+LID_ERROR = "error"
+LID_STOPPED = "stopped"  # by a signal or its parent exiting
+LID_BATTERY = "battery"  # at --stop-battery on battery: awake stops
+LID_CHILD_EXIT = {
+    LID_DONE: LID_CHILD_DONE,
+    LID_ERROR: LID_CHILD_ERROR,
+    LID_STOPPED: LID_CHILD_STOPPED,
+    LID_BATTERY: LID_CHILD_BATTERY,
+}
+LID_CHILD_OUTCOME = {code: outcome for outcome, code in LID_CHILD_EXIT.items()}
 LID_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP)
 
 # Runs detached. After the parent exits, or the deadline passes (wall or monotonic clock,
@@ -164,32 +234,35 @@ class LidError(Exception):
     """Lid mode could not be set up."""
 
 
-def lid_on_battery(info: dict) -> bool:
-    # An unknown source counts as battery, so the floor still applies.
-    return info.get("source") != "AC Power"
+def awake_stop_reason(info: dict | None, floor: int) -> str | None:
+    """Why awake (lid mode too) must stop, or not start, on a laptop; AC never stops it.
 
-
-def lid_check(timeout: int, min_battery: int, info: dict | None) -> str | None:
-    """Why lid mode must not start, or None."""
-    if info is None:
-        return "pmset shows no internal battery"
-    if timeout > LID_MAX_TIMEOUT:
-        return "--timeout is above its 1h maximum"
-    if info.get("percent") is None:
-        return "could not read the battery charge"
-    if lid_on_battery(info) and info["percent"] < min_battery:
-        return f"battery at {info['percent']}%, below --min-battery {min_battery}%"
-    return None
-
-
-def lid_stop_reason(info: dict | None, min_battery: int) -> str | None:
-    """Why a running lid mode must end; an unreadable battery ends it too."""
+    AWAKE_UNREADABLE if the power source or charge can't be read.
+    """
+    if info and info.get("source") == "AC Power":
+        return None
     percent = info.get("percent") if info else None
-    if percent is None:
-        return "could not read the battery charge"
-    if lid_on_battery(info) and percent < min_battery:
-        return f"battery at {percent}%, below {min_battery}%"
+    if percent is None or not info.get("source"):
+        return AWAKE_UNREADABLE
+    if percent <= floor:
+        return f"battery at {percent}%, at or below --stop-battery {floor}%"
     return None
+
+
+def battery_check(floor: int):
+    """A check for one run: why awake must stop now, or None.
+
+    A failed read stops it only after AWAKE_UNREADABLE_READS in a row.
+    """
+    failed = 0
+
+    def check() -> str | None:
+        nonlocal failed
+        why = awake_stop_reason(battery_get_macos(), floor)
+        failed = failed + 1 if why == AWAKE_UNREADABLE else 0
+        return None if 0 < failed < AWAKE_UNREADABLE_READS else why
+
+    return check
 
 
 def lid_flag() -> bool | None:
@@ -227,36 +300,52 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def lid_child_args(timeout: int, min_battery: int, display_off: bool) -> list[str]:
+def lid_child_args(
+    deadline: float, stop_battery: int, display_off: bool
+) -> list[str]:
     """Arguments for the root child, from the parsed options."""
-    args = ["awake", "--lid", "--timeout", str(timeout), "--min-battery", str(min_battery)]
+    args = ["awake", "--lid", "--lid-deadline", repr(deadline), "--stop-battery", str(stop_battery)]
     if display_off:
         args.append("--display-off")
     return args + ["--lid-child", "--lid-parent", str(os.getpid())]
 
 
-def lid_as_root(timeout: int, min_battery: int, display_off: bool) -> str:
-    """Run lid mode in a sudo child and exit with its outcome.
+def lid_exit(outcome: str) -> None:
+    """Exit for an outcome that ends awake; return for one that goes on without lid mode."""
+    if outcome == LID_ERROR:
+        sys.exit(1)
+    if outcome in (LID_STOPPED, LID_BATTERY):
+        sys.exit(0)
 
-    Returns only to fall back: a warning if sudo refused (or the child never ran), or ""
-    if the child declined (it printed why).
+
+def lid_as_root(
+    deadline: float, stop_battery: int, display_off: bool
+) -> tuple[str | None, str]:
+    """Run lid mode in a sudo child; (LID_DONE, "") if awake goes on.
+
+    Exits for an outcome that ends awake. Otherwise (None, why) to fall back: a warning
+    if sudo refused (or the child never ran), or "" if the child declined (it printed why).
     """
     print("Lid mode (pmset disablesleep) needs root; asking sudo", file=sys.stderr)
+    args = lid_child_args(deadline, stop_battery, display_off)
     try:
-        rc, interrupted = sudo_rerun(lid_child_args(timeout, min_battery, display_off))
+        rc, interrupted = sudo_rerun(args)
     except RuntimeError as e:
-        return str(e)
-    if rc in (LID_CHILD_DONE, LID_CHILD_DONE + 1):
-        sys.exit(rc - LID_CHILD_DONE)
+        return None, str(e)
+    if rc in LID_CHILD_OUTCOME:
+        outcome = LID_CHILD_OUTCOME[rc]
+        # Ctrl-C reached the child too: stop, whatever it reported.
+        lid_exit(LID_STOPPED if interrupted and outcome != LID_ERROR else outcome)
+        return outcome, ""
     if rc < 0:
         sys.exit(128 - rc)
     if interrupted or rc == LID_CHILD_INTERRUPTED:
         # Ctrl-C before lid mode ran (e.g. at the password prompt) means stop.
         sys.exit(130)
     if rc == LID_CHILD_DECLINED:
-        return ""
+        return None, ""
     if 1 <= rc < LID_CHILD_BAND.start:
-        return "sudo was refused or not allowed"
+        return None, "sudo was refused or not allowed"
     sys.exit(rc or 1)
 
 
@@ -297,6 +386,15 @@ def _ignore_stops() -> None:
         signal.signal(sig, signal.SIG_IGN)
 
 
+def _stop_signals(handlers: dict) -> list:
+    """Signals to stop on: all but a SIGHUP ignored on entry (nohup)."""
+    return [
+        sig
+        for sig in LID_SIGNALS
+        if not (sig == signal.SIGHUP and handlers[sig] is signal.SIG_IGN)
+    ]
+
+
 def _raise_stop(signum, frame):
     # Later signals must not interrupt the revert.
     _ignore_stops()
@@ -309,12 +407,20 @@ def _restore(handlers: dict) -> None:
 
 
 def awake_lid(
-    timeout: int, min_battery: int, display_off: bool, parent: int | None = None
-) -> int | None:
+    deadline: float,
+    stop_battery: int,
+    display_off: bool,
+    parent: int | None = None,
+) -> str | None:
     """Keep a laptop awake with the lid closed via `pmset disablesleep` (macOS).
 
-    None if another lid-mode run holds the lock.
+    Runs for at most LID_MAX_TIMEOUT, ending by deadline (the whole awake run's end).
+    Returns a LID_* outcome, or None if another lid-mode run holds the lock.
     """
+    now = time.time()
+    if deadline <= now:
+        # A slow sudo prompt used up the run: touch nothing.
+        return LID_DONE
     handlers = {sig: signal.getsignal(sig) for sig in LID_SIGNALS}
     # No stop signal between taking the lock and arming the watchdog.
     _ignore_stops()
@@ -322,7 +428,9 @@ def awake_lid(
     if lock is None:
         _restore(handlers)
         return None
-    wall, mono = time.time() + timeout, time.monotonic() + timeout
+    now = time.time()
+    timeout = min(LID_MAX_TIMEOUT, deadline - now)
+    wall, mono = now + timeout, time.monotonic() + timeout
     watchdog = subprocess.Popen(
         [sys.executable, "-I", "-c", LID_WATCHDOG, str(os.getpid())]
         + [str(wall + LID_WATCHDOG_MARGIN), LID_LOCK, PMSET, str(LID_WATCHDOG_POLL)],
@@ -332,7 +440,7 @@ def awake_lid(
         start_new_session=True,
     )
     caffeinate = None
-    lid_on, reverted, stopped, error = True, False, None, None
+    reverted, stopped, error, battery = False, None, None, None
 
     def check_parent() -> None:
         if parent and not _alive(parent):
@@ -343,7 +451,7 @@ def awake_lid(
         return min(wall - time.time(), mono - time.monotonic())
 
     try:
-        for sig in LID_SIGNALS:
+        for sig in _stop_signals(handlers):
             signal.signal(sig, _raise_stop)
         leftover = lid_flag()
         if leftover is None:
@@ -360,7 +468,13 @@ def awake_lid(
         )
         until = datetime.fromtimestamp(wall)
         _say(f"Lid: sleep disabled until {until:%H:%M}; the lid can be closed")
-        _say(f"Lid: lid mode ends on battery below {min_battery}%; Ctrl-C to stop")
+        if deadline > wall:
+            end = datetime.fromtimestamp(deadline)
+            _say(f"Lid: lid mode for the first 1h, then caffeinate only until {end:%H:%M}")
+        _say(
+            f"Lid: on battery, awake stops at {stop_battery}% (--stop-battery); "
+            "Ctrl-C to stop"
+        )
         if display_off:
             check_parent()
             rc, out, err = run_cmd([PMSET, "displaysleepnow"])
@@ -373,6 +487,7 @@ def awake_lid(
         # Under sudo, also stop soon after the unprivileged parent is gone.
         step = LID_PARENT_POLL if parent else LID_POLL
         tick = 0
+        check = battery_check(stop_battery)
         while (remaining := left()) > 0:
             time.sleep(min(step, remaining))
             if left() <= 0:
@@ -381,25 +496,14 @@ def awake_lid(
             tick += 1
             if tick % (LID_POLL // step):
                 continue
-            if not lid_on:
-                if not reverted and (reverted := lid_off(watchdog)):
-                    _say("Lid: sleep re-enabled")
-                continue
-            why = lid_stop_reason(battery_get_macos(), min_battery)
-            if why:
-                lid_on, reverted = False, lid_off(watchdog)
-                _say(
-                    f"Warning: {why}: lid mode off; awake without it until {until:%H:%M}",
-                    err=True,
-                )
-                if not reverted:
-                    _say("Error: could not re-enable sleep; retrying", err=True)
-                continue
+            if battery := check():
+                break
             # macOS can reset the flag on a power source switch.
             if lid_flag() is False:
                 _say("Lid: SleepDisabled was reset; setting it again")
                 lid_set(True)
-        _say("Lid: time is up")
+        if not battery:
+            _say("Lid: time is up")
     except KeyboardInterrupt:
         stopped = "SIGINT"
     except LidStop as e:
@@ -424,6 +528,8 @@ def awake_lid(
         _restore(handlers)
     if stopped:
         _say(f"Lid: stopped by {stopped}")
+    elif battery:
+        _say(f"Awake: {battery}; stopped")
     if error:
         _say(f"Error: {error}", err=True)
     if not reverted:
@@ -431,9 +537,13 @@ def awake_lid(
             f"Error: SleepDisabled is not 0; run: sudo {PMSET} -a disablesleep 0",
             err=True,
         )
-        return 1
+        return LID_ERROR
     _say("Lid: sleep re-enabled (SleepDisabled 0)")
-    return 1 if error else 0
+    if error:
+        return LID_ERROR
+    if stopped:
+        return LID_STOPPED
+    return LID_BATTERY if battery else LID_DONE
 
 
 def awake_linux_systemd() -> int:
@@ -522,7 +632,8 @@ def register(cli):
         help=(
             "Timeout before the assertion is dropped (caffeinate -t): seconds "
             "or a duration like 90s, 15m, 2h, 1d. "
-            f"Default when no flags are given: {DEFAULT_TIMEOUT} (12h); lid mode: 1h."
+            f"Default when no flags are given: {DEFAULT_TIMEOUT} (12h); lid mode: 1h. "
+            "Above 1h with lid mode: lid mode for the first 1h, then caffeinate only."
         ),
     )
     @click.option(
@@ -537,16 +648,20 @@ def register(cli):
         default=None,
         help=(
             "Stay awake with the lid closed too (pmset disablesleep 1). Default "
-            "on laptops: asks sudo itself, at most 1h (default 1h), always reverted. "
-            "--no-lid: caffeinate only."
+            "on laptops: asks sudo itself, for at most the first 1h of --timeout "
+            "(default 1h), always reverted; a longer --timeout goes on with caffeinate "
+            "only. --no-lid: caffeinate only."
         ),
     )
     @click.option(
-        "--min-battery",
+        "--stop-battery",
         type=click.IntRange(1, 100),
         default=None,
         metavar="PERCENT",
-        help=f"Lid mode: off on battery below this charge (default {LID_MIN_BATTERY}).",
+        help=(
+            "On a laptop on battery: stop awake at or below this charge (default "
+            f"{STOP_BATTERY}), lid mode included; it does not start at or below it."
+        ),
     )
     @click.option(
         "--display-off",
@@ -558,6 +673,7 @@ def register(cli):
     )
     @click.option("--lid-child", is_flag=True, hidden=True)
     @click.option("--lid-parent", type=click.IntRange(min=1), default=None, hidden=True)
+    @click.option("--lid-deadline", type=float, default=None, hidden=True)
     @click.option(
         "--manpage",
         is_flag=True,
@@ -572,22 +688,25 @@ def register(cli):
         timeout: int | None,
         waitpid: int | None,
         lid: bool | None,
-        min_battery: int | None,
+        stop_battery: int | None,
         display_off: bool,
         lid_child: bool,
         lid_parent: int | None,
+        lid_deadline: float | None,
         manpage: bool,
     ):
         """Prevent system from sleeping (macOS + Linux).
 
         On a macOS laptop this is lid mode by default (asks sudo itself): sleep
-        stays off with the lid closed too for --timeout (default and max 1h),
-        with idle/system/disk assertions held; --display-off also turns the
-        display off at start.
-        Battery below --min-battery or --timeout above 1h: a warning and
-        caffeinate only. Battery falling below it while running: lid mode
-        off, caffeinate until the timeout. Sleep is always re-enabled.
+        stays off with the lid closed too for at most 1h (default --timeout
+        1h), with idle/system/disk assertions held; --display-off also turns
+        the display off at start. --timeout above 1h: lid mode for the first
+        1h, then caffeinate only until the timeout. Sleep is always re-enabled.
         --no-lid, or a Mac without a battery, uses caffeinate only.
+
+        On a laptop on battery, awake (lid mode too) stops at --stop-battery
+        (default 40%) and does not start at or below it, nor with an
+        unreadable power source or charge; on AC it runs until --timeout.
 
         Without lid mode, options map directly to caffeinate(8) flags. With
         no options, defaults to --display --idle --disk --system
@@ -605,35 +724,69 @@ def register(cli):
                 sys.exit(1)
             sys.exit(open_manpage())
 
-        lid_options = lid or min_battery is not None or display_off
+        lid_options = lid or display_off
+        info = floor = outcome = None
+        if is_macos():
+            try:
+                info = battery_get_macos(strict=True)
+            except OSError:
+                # Not known to be a desktop: the checks below see an unreadable battery.
+                info = {"percent": None, "source": None}
+        if info is not None:
+            floor = STOP_BATTERY if stop_battery is None else stop_battery
+            why = awake_stop_reason(info, floor)
+            if why == AWAKE_UNREADABLE and lid_child:
+                # Time passed at the sudo prompt; the parent decides on an unreadable battery.
+                print(f"Warning: lid mode off ({why}); caffeinate only", file=sys.stderr)
+                sys.exit(LID_CHILD_DECLINED)
+            if why and lid_child:
+                print(f"Awake: {why}; stopped")
+                sys.exit(LID_CHILD_BATTERY)
+            if why:
+                print(f"Error: {why}; awake not started", file=sys.stderr)
+                sys.exit(1)
+        elif is_macos() and info is None and stop_battery is not None:
+            print("Warning: --stop-battery ignored without a battery", file=sys.stderr)
+        now = time.time()
+        total = timeout or LID_MAX_TIMEOUT
+        if lid_deadline is not None:
+            # Root child: the parent's end time, so the sudo prompt doesn't extend the run.
+            total = lid_deadline - now
+        # Wall clock counts time the Mac slept; monotonic ignores clock changes.
+        wall, mono = now + total, time.monotonic() + total
+        lid_mode = waited = False
         if not is_macos() and lid_options:
             print("Warning: lid mode is macOS-only; ignored", file=sys.stderr)
         elif is_macos() and lid is False and lid_options:
-            print("Warning: --min-battery and --display-off ignored with --no-lid", file=sys.stderr)
+            print("Warning: --display-off ignored with --no-lid", file=sys.stderr)
         elif is_macos() and lid is not False:
-            info = battery_get_macos()
             # Desktops: plain awake, with a warning if lid mode was asked for.
             if info is not None or lid_options:
                 caffeinate_flags = [display, idle, disk, system_, user_active]
                 if any(caffeinate_flags) or waitpid is not None:
                     print(
-                        "Error: lid mode takes only --timeout, --min-battery and "
+                        "Error: lid mode takes only --timeout, --stop-battery and "
                         "--display-off; pass --no-lid for caffeinate options",
                         file=sys.stderr,
                     )
                     sys.exit(1)
-                minimum = LID_MIN_BATTERY if min_battery is None else min_battery
-                lid_timeout = LID_MAX_TIMEOUT if timeout is None else timeout
-                reason = lid_check(lid_timeout, minimum, info)
+                lid_mode = True
+                # The battery floor was checked above, for lid mode too.
+                reason = "pmset shows no internal battery" if info is None else None
                 if not reason and lid_child and not is_root():
                     reason = "not root under sudo"
                 elif not reason and not is_root():
-                    reason = lid_as_root(lid_timeout, minimum, display_off)
+                    waited = True
+                    outcome, reason = lid_as_root(wall, floor, display_off)
                 elif not reason:
-                    rc = awake_lid(lid_timeout, minimum, display_off, lid_parent)
-                    if rc is not None:
-                        sys.exit(LID_CHILD_DONE + rc if lid_child else rc)
-                    reason = "another lid-mode run is active"
+                    waited = True
+                    outcome = awake_lid(wall, floor, display_off, lid_parent)
+                    if outcome is None:
+                        reason = "another lid-mode run is active"
+                    elif lid_child:
+                        sys.exit(LID_CHILD_EXIT[outcome])
+                    else:
+                        lid_exit(outcome)
                 if reason:
                     print(
                         f"Warning: lid mode off ({reason}); caffeinate only",
@@ -643,23 +796,50 @@ def register(cli):
             # The unprivileged parent runs the fallback, not root.
             sys.exit(LID_CHILD_DECLINED)
 
+        if outcome is not None and total <= LID_MAX_TIMEOUT:
+            sys.exit(0)
+        if waited and timeout is not None:
+            # Lid mode or the sudo prompt used part of the run: only the rest is left.
+            left = min(wall - time.time(), mono - time.monotonic())
+            if left < 1:
+                sys.exit(0)
+            timeout = math.ceil(left)
+        if floor is not None and waited:
+            # Re-read: lid mode or the sudo prompt took time. A failed read is left to
+            # awake_macos, which stops only after several in a row.
+            why = awake_stop_reason(battery_get_macos(), floor)
+            if why and why != AWAKE_UNREADABLE:
+                print(f"Awake: {why}; stopped")
+                sys.exit(0)
+        if outcome is not None:
+            until = datetime.fromtimestamp(time.time() + timeout)
+            print(f"Lid mode over; caffeinate only until {until:%H:%M}")
+
         if is_macos():
-            no_flags = (
-                not any(
-                    [display, idle, disk, system_, user_active, waitpid is not None]
-                )
-                and timeout is None
+            default = not any(
+                [display, idle, disk, system_, user_active, waitpid is not None]
             )
-            if no_flags:
-                display = idle = disk = system_ = True
-                timeout = DEFAULT_TIMEOUT
+            # Lid mode takes no caffeinate options: without it, the default assertions.
+            if lid_mode or (default and timeout is None):
+                # --display-off asked for a dark display: keep it.
+                display = not (lid_mode and display_off)
+                idle = disk = system_ = True
+                timeout = timeout or DEFAULT_TIMEOUT
             result = awake_macos(
-                display, idle, disk, system_, user_active, timeout, waitpid
+                display=display,
+                idle=idle,
+                disk=disk,
+                system=system_,
+                user_active=user_active,
+                timeout=timeout,
+                waitpid=waitpid,
+                stop_battery=floor,
             )
         elif is_linux():
             if (
                 any([display, idle, disk, system_, user_active, waitpid is not None])
                 or timeout is not None
+                or stop_battery is not None
             ):
                 print(
                     "Warning: caffeinate options are ignored on Linux; running indefinitely",

@@ -4,6 +4,7 @@ Run from the repo root: python -m unittest discover -s packages/settingsctl/test
 """
 
 import fcntl
+import io
 import os
 import signal
 import subprocess
@@ -60,6 +61,32 @@ class ParseTest(unittest.TestCase):
     def test_battery_desktop(self):
         self.assertIsNone(battery.battery_parse_macos(DESKTOP_BATT))
 
+    def test_battery_strict_read(self):
+        cases = (
+            (DESKTOP_BATT, None),
+            (LAPTOP_BATT, 80),
+            ("Now drawing from 'AC Power'\n -InternalBattery-0\n", OSError),
+            ("", OSError),
+            ("Now drawing from 'Battery Power'\n", OSError),
+            (subprocess.CalledProcessError(1, "pmset"), OSError),
+            (subprocess.TimeoutExpired("pmset", 10), OSError),
+        )
+        for out, want in cases:
+            with self.subTest(out=out):
+                run = mock.MagicMock()
+                if isinstance(out, Exception):
+                    run.side_effect = out
+                else:
+                    run.return_value.stdout = out
+                with mock.patch.object(battery.subprocess, "run", run):
+                    if want is OSError:
+                        with self.assertRaises(OSError):
+                            battery.battery_get_macos(strict=True)
+                        self.assertIsNone(battery.battery_get_macos())
+                    else:
+                        info = battery.battery_get_macos(strict=True)
+                        self.assertEqual(info and info["percent"], want)
+
     def test_live_default(self):
         live = sleep.sleep_parse_live(PMSET_G)
         self.assertEqual(live, {"lid": True, "prevented_by": ["caffeinate", "powerd"]})
@@ -80,29 +107,21 @@ class ParseTest(unittest.TestCase):
         self.assertIsNone(sleep.sleep_parse_live("Currently in use:\n sleep 1\n")["lid"])
 
 
-class LidCheckTest(unittest.TestCase):
-    def test_ok(self):
-        self.assertIsNone(awake.lid_check(60 * 60, 20, bat(50)))
-        self.assertIsNone(awake.lid_check(60 * 10, 20, bat(5, "AC Power")))
-
-    def test_refusals(self):
-        cases = {
-            "no internal battery": (60 * 60, None),
-            "1h maximum": (60 * 60 + 1, bat(50)),
-            "below --min-battery 20%": (60 * 60, bat(19)),
-            "could not read": (60 * 60, bat(None)),
-        }
-        for why, (timeout, info) in cases.items():
-            with self.subTest(why=why):
-                self.assertIn(why, awake.lid_check(timeout, 20, info))
-
-    def test_stop_reason(self):
-        self.assertIsNone(awake.lid_stop_reason(bat(30), 20))
-        self.assertIsNone(awake.lid_stop_reason(bat(5, "AC Power"), 20))
-        self.assertIn("below 20%", awake.lid_stop_reason(bat(19), 20))
-        self.assertIn("could not read", awake.lid_stop_reason(None, 20))
-        self.assertIn("could not read", awake.lid_stop_reason(bat(None), 20))
-        self.assertIn("below 20%", awake.lid_stop_reason(bat(19, None), 20))
+class StopReasonTest(unittest.TestCase):
+    def test_awake_stop_reason(self):
+        unreadable = awake.AWAKE_UNREADABLE
+        cases = (
+            (bat(None, "AC Power"), None),
+            (bat(5, "AC Power"), None),
+            (bat(41), None),
+            (bat(40), "battery at 40%, at or below --stop-battery 40%"),
+            (bat(80, None), unreadable),
+            (bat(None), unreadable),
+            (None, unreadable),
+        )
+        for info, want in cases:
+            with self.subTest(info=info):
+                self.assertEqual(awake.awake_stop_reason(info, 40), want)
 
     def test_duration_must_be_positive(self):
         for value in ("0", "-5m"):
@@ -268,7 +287,7 @@ class AwakeCliTest(unittest.TestCase):
             mock.patch.object(awake, "run_cmd", self.fake_run),
             mock.patch.object(awake, "is_macos", lambda: True),
             mock.patch.object(awake, "is_root", lambda: self.root),
-            mock.patch.object(awake, "battery_get_macos", lambda: self.battery),
+            mock.patch.object(awake, "battery_get_macos", self.fake_battery),
             mock.patch.object(awake, "time", self.clock),
             mock.patch.object(awake.subprocess, "Popen", self.popen),
             mock.patch.object(awake, "awake_macos", self.plain),
@@ -280,6 +299,14 @@ class AwakeCliTest(unittest.TestCase):
             self.addCleanup(p.stop)
         self.handlers = {s: signal.getsignal(s) for s in awake.LID_SIGNALS}
         self.addCleanup(lambda: [signal.signal(s, h) for s, h in self.handlers.items()])
+
+    def fake_battery(self, strict=False):
+        """battery_get_macos stand-in; self.battery "fail" is a failed pmset read."""
+        if self.battery == "fail":
+            if strict:
+                raise OSError("pmset -g batt failed")
+            return None
+        return self.battery
 
     def fake_run(self, cmd):
         self.calls.append(cmd[1:])
@@ -363,14 +390,15 @@ class AwakeCliTest(unittest.TestCase):
         self.assertIn("needs root; asking sudo", out)
         self.assertIn("lid mode off (sudo was refused or not allowed)", out)
         self.assertEqual(self.sets(), [])
-        self.assertEqual(self.plain.call_args.args[5], awake.DEFAULT_TIMEOUT)
+        self.assertEqual(self.plain.call_args.kwargs["timeout"], awake.DEFAULT_TIMEOUT)
 
     def test_child_args_from_parsed_options(self):
         self.root = False
-        self.cli("--display-off", "--min-battery", "30", "--timeout", "30m", "--")
+        self.cli("--display-off", "--stop-battery", "30", "--timeout", "30m", "--")
         self.assertEqual(
             self.sudo.call_args.args[0],
-            ["awake", "--lid", "--timeout", "1800", "--min-battery", "30", "--display-off"]
+            ["awake", "--lid", "--lid-deadline", repr(1000.0 + 60 * 30)]
+            + ["--stop-battery", "30", "--display-off"]
             + ["--lid-child", "--lid-parent", str(os.getpid())],
         )
 
@@ -379,6 +407,8 @@ class AwakeCliTest(unittest.TestCase):
         cases = (
             ((80, False), 0),
             ((80, True), 0),
+            ((85, False), 0),
+            ((87, False), 0),
             ((81, True), 1),
             ((83, False), 83),
             ((84, False), 130),
@@ -455,7 +485,7 @@ class AwakeCliTest(unittest.TestCase):
 
     def test_child_parent_gone_before_start(self):
         rc, out = self.cli("--lid-child", "--lid-parent", str(self.dead_pid))
-        self.assertEqual(rc, awake.LID_CHILD_DONE)
+        self.assertEqual(rc, awake.LID_CHILD_STOPPED)
         self.assertIn("stopped by its parent process exiting", out)
         self.assertNotIn("1", self.sets())
 
@@ -463,7 +493,7 @@ class AwakeCliTest(unittest.TestCase):
         alive = iter([True, False])
         with mock.patch.object(awake, "_alive", lambda pid: next(alive)):
             rc, _ = self.cli("--lid-child", "--lid-parent", "4242", "--display-off")
-        self.assertEqual(rc, awake.LID_CHILD_DONE)
+        self.assertEqual(rc, awake.LID_CHILD_STOPPED)
         self.assertNotIn(["displaysleepnow"], self.calls)
         self.assertEqual(self.sets(), ["1", "0"])
 
@@ -472,7 +502,7 @@ class AwakeCliTest(unittest.TestCase):
         self.clock.on_sleep = lambda now: alive.__setitem__(0, now < 60 * 2)
         with mock.patch.object(awake, "_alive", lambda pid: alive[0]):
             rc, out = self.cli("--lid-child", "--lid-parent", "4242")
-        self.assertEqual(rc, awake.LID_CHILD_DONE)
+        self.assertEqual(rc, awake.LID_CHILD_STOPPED)
         self.assertIn("stopped by its parent process exiting", out)
         self.assertEqual(self.clock.now, 1000.0 + 60 * 2)
         self.assertEqual(self.sets(), ["1", "0"])
@@ -484,7 +514,7 @@ class AwakeCliTest(unittest.TestCase):
         self.assertEqual(self.sets(), [])
 
     def test_child_never_falls_back_as_root(self):
-        cases = ((True, bat(10)), (False, bat(80)), (True, None))
+        cases = ((True, bat(None)), (False, bat(80)), (True, None))
         for root, info in cases:
             with self.subTest(root=root, info=info):
                 self.root, self.battery = root, info
@@ -496,25 +526,154 @@ class AwakeCliTest(unittest.TestCase):
 
     def test_no_sudo_without_lid_mode(self):
         self.root = False
-        for args, info in (((), None), (("--no-lid",), bat(80)), (("--timeout", "2h"), bat(80))):
+        for args, info in (((), None), (("--no-lid",), bat(80))):
             with self.subTest(args=args):
                 self.battery = info
                 self.assertEqual(self.cli(*args)[0], 0)
         self.sudo.assert_not_called()
 
-    def test_low_battery_falls_back(self):
+    def test_low_battery_refused(self):
         self.battery = bat(10)
-        rc, out = self.cli()
-        self.assertEqual(rc, 0)
-        self.assertIn("lid mode off (battery at 10%", out)
-        self.assertEqual(self.sets(), [])
-        self.assertEqual(self.plain.call_args.args[5], awake.DEFAULT_TIMEOUT)
+        rc, out = self.cli("--timeout", "3h")
+        self.assertEqual(rc, 1)
+        self.assertIn("at or below --stop-battery 40%; awake not started", out)
+        self.assertNotIn("first 1h", out)
+        self.plain.assert_not_called()
+        self.sudo.assert_not_called()
 
-    def test_long_timeout_falls_back(self):
-        rc, out = self.cli("--timeout", "2h")
+    def test_long_timeout_lid_first_hour_then_caffeinate(self):
+        rc, out = self.cli("--timeout", "3h")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("lid mode off", out)
+        self.assertIn("Lid: lid mode for the first 1h, then caffeinate only until", out)
+        self.assertIn("Lid mode over; caffeinate only until", out)
+        self.assertEqual(self.sets(), ["1", "0"])
+        self.assertEqual(self.clock.now, 1000.0 + 60 * 60)
+        kwargs = self.plain.call_args.kwargs
+        self.assertEqual(kwargs["timeout"], 60 * 60 * 2)
+        self.assertEqual(kwargs["stop_battery"], awake.STOP_BATTERY)
+        # The --no-lid default assertions: -d -i -m -s.
+        for flag in ("display", "idle", "disk", "system"):
+            self.assertTrue(kwargs[flag], flag)
+
+    def test_long_timeout_via_sudo_child(self):
+        self.root = False
+
+        def child_runs_an_hour(args):
+            self.clock.sleep(60 * 60)
+            return awake.LID_CHILD_DONE, False
+
+        self.sudo.side_effect = child_runs_an_hour
+        rc, out = self.cli("--timeout", "3h")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(
+            self.sudo.call_args.args[0][2:4], ["--lid-deadline", repr(1000.0 + 60 * 60 * 3)]
+        )
+        self.assertEqual(self.plain.call_args.kwargs["timeout"], 60 * 60 * 2)
+        self.assertIn("Lid mode over", out)
+
+    def test_long_timeout_child_stopped_or_failed_no_caffeinate(self):
+        self.root = False
+        for result, want in (((80, True), 0), ((85, False), 0), ((81, False), 1)):
+            with self.subTest(result=result):
+                self.child(*result)
+                self.assertEqual(self.cli("--timeout", "3h")[0], want)
+        self.plain.assert_not_called()
+
+    def test_long_timeout_stopped_in_lid_hour_no_caffeinate(self):
+        def interrupt(now):
+            raise KeyboardInterrupt
+
+        self.clock.on_sleep = interrupt
+        rc, out = self.cli("--timeout", "3h")
         self.assertEqual(rc, 0)
-        self.assertIn("1h maximum", out)
-        self.assertEqual(self.plain.call_args.args[5], 60 * 60 * 2)
+        self.assertIn("stopped by SIGINT", out)
+        self.plain.assert_not_called()
+
+    def test_long_timeout_lid_refused_falls_back_full_time(self):
+        self.root = False
+        rc, out = self.cli("--timeout", "3h")
+        self.assertEqual(rc, 0)
+        self.assertIn("lid mode off (sudo was refused", out)
+        self.assertNotIn("first 1h", out)
+        self.assertEqual(self.plain.call_args.kwargs["timeout"], 60 * 60 * 3)
+
+    def test_long_timeout_unreadable_battery_after_lid_hour_goes_on(self):
+        def lose(now):
+            if now >= 60 * 60:
+                self.battery = None
+
+        self.clock.on_sleep = lose
+        rc, out = self.cli("--timeout", "3h")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("; stopped", out)
+        self.assertEqual(self.plain.call_args.kwargs["timeout"], 60 * 60 * 2)
+        self.assertEqual(self.plain.call_args.kwargs["stop_battery"], awake.STOP_BATTERY)
+
+    def test_long_timeout_battery_at_floor_after_lid_hour_stops(self):
+        def drain(now):
+            # At the hour the lid loop ends without a check: the re-check after it sees this.
+            if now >= 60 * 60:
+                self.battery = bat(35)
+
+        self.battery = bat(60)
+        self.clock.on_sleep = drain
+        rc, out = self.cli("--timeout", "3h")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Awake: battery at 35%, at or below --stop-battery 40%; stopped", out)
+        self.assertEqual(self.sets(), ["1", "0"])
+        self.plain.assert_not_called()
+
+    def test_short_timeout_lid_only(self):
+        rc, out = self.cli("--timeout", "30m")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("first 1h", out)
+        self.plain.assert_not_called()
+
+    def test_stop_battery_at_start(self):
+        cases = (
+            ((), bat(40), 1, "battery at 40%, at or below --stop-battery 40%"),
+            ((), bat(41), 0, None),
+            ((), bat(30, "AC Power"), 0, None),
+            ((), bat(None, "AC Power"), 0, None),
+            (("--stop-battery", "20"), bat(30), 0, None),
+            ((), bat(None), 1, "could not read the power source or battery charge; awake"),
+            ((), bat(50, None), 1, "could not read the power source"),
+        )
+        for args, info, want, why in cases:
+            with self.subTest(args=args, info=info):
+                self.battery = info
+                self.plain.reset_mock()
+                rc, out = self.cli("--no-lid", *args)
+                self.assertEqual(rc, want, out)
+                if why:
+                    self.assertIn(why, out)
+                    self.plain.assert_not_called()
+                else:
+                    floor = 20 if args else awake.STOP_BATTERY
+                    self.assertEqual(self.plain.call_args.kwargs["stop_battery"], floor)
+
+    def test_stop_battery_desktop_no_checks(self):
+        self.battery = None
+        rc, out = self.cli("--no-lid")
+        self.assertEqual(rc, 0)
+        self.assertIsNone(self.plain.call_args.kwargs["stop_battery"])
+        rc, out = self.cli("--stop-battery", "50")
+        self.assertEqual(rc, 0)
+        self.assertIn("--stop-battery ignored without a battery", out)
+        self.assertIsNone(self.plain.call_args.kwargs["stop_battery"])
+
+    def test_stop_battery_range(self):
+        for value in ("0", "101"):
+            with self.subTest(value=value):
+                self.assertEqual(self.cli("--no-lid", "--stop-battery", value)[0], 2)
+        self.plain.assert_not_called()
+
+    def test_help_texts(self):
+        out = " ".join(CliRunner().invoke(settings.cli, ["awake", "--help"]).output.split())
+        self.assertIn("--stop-battery PERCENT", out)
+        self.assertIn("lid mode for the first 1h, then caffeinate only", out)
+        self.assertIn("a longer --timeout goes on with caffeinate only", out)
 
     def test_zero_timeout_rejected(self):
         self.assertEqual(self.cli("--timeout", "0")[0], 2)
@@ -533,11 +692,11 @@ class AwakeCliTest(unittest.TestCase):
         for sig, handler in self.handlers.items():
             self.assertEqual(signal.getsignal(sig), handler)
 
-    def test_unknown_power_source_counts_as_battery(self):
-        self.battery = bat(10, None)
+    def test_unknown_power_source_refused(self):
+        self.battery = bat(80, None)
         rc, out = self.cli()
-        self.assertEqual(rc, 0)
-        self.assertIn("below --min-battery", out)
+        self.assertEqual(rc, 1)
+        self.assertIn("could not read the power source", out)
         self.assertEqual(self.sets(), [])
 
     def test_desktop_and_no_lid_plain(self):
@@ -552,7 +711,7 @@ class AwakeCliTest(unittest.TestCase):
 
     def test_lid_options_without_lid_mode_warn(self):
         cases = (
-            (("--min-battery", "30"), None, "no internal battery"),
+            (("--display-off",), None, "no internal battery"),
             (("--lid",), None, "no internal battery"),
             (("--no-lid", "--display-off"), bat(80), "ignored with --no-lid"),
         )
@@ -590,33 +749,147 @@ class AwakeCliTest(unittest.TestCase):
                 self.assertIn(f"stopped by {sig.name}", out)
                 self.assertEqual(signal.getsignal(sig), self.handlers[sig])
 
-    def test_battery_drop_turns_lid_off_and_keeps_awake(self):
+    def test_stop_battery_during_lid_mode_stops_awake(self):
         def drain(now):
             if now >= 60 * 2:
-                self.battery = bat(15)
+                self.battery = bat(40)
 
-        self.battery = bat(30)
+        self.battery = bat(60)
         self.clock.on_sleep = drain
+        rc, out = self.cli("--timeout", "3h")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.sets(), ["1", "0"])
+        self.assertNotIn("lid mode off", out)
+        self.assertIn("Awake: battery at 40%, at or below --stop-battery 40%; stopped", out)
+        self.assertNotIn("Lid mode over", out)
+        self.plain.assert_not_called()
+
+    def test_failed_battery_read_at_start_refused(self):
+        self.battery = "fail"
+        rc, out = self.cli()
+        self.assertEqual(rc, 1)
+        self.assertIn("could not read the power source or battery charge; awake not", out)
+        self.sudo.assert_not_called()
+        self.plain.assert_not_called()
+
+    def test_battery_rechecked_after_sudo_declined(self):
+        self.root = False
+
+        def declined_while_draining(args):
+            self.battery = bat(30)
+            return awake.LID_CHILD_DECLINED, False
+
+        self.sudo.side_effect = declined_while_draining
         rc, out = self.cli()
         self.assertEqual(rc, 0)
-        self.assertEqual(self.sets(), ["1", "0"])
-        self.assertIn("below 20%: lid mode off", out)
-        self.assertEqual(self.clock.now, 1000.0 + 60 * 60)
+        self.assertIn("Awake: battery at 30%, at or below --stop-battery 40%; stopped", out)
+        self.plain.assert_not_called()
 
-    def test_failed_battery_revert_retried(self):
-        self.revert_failures = 1
-        self.battery = bat(30)
+    def test_battery_stop_with_failed_revert_errors(self):
+        self.revert_failures = 99
 
         def drain(now):
             if now >= 60:
                 self.battery = bat(15)
 
+        self.battery = bat(30)
         self.clock.on_sleep = drain
-        rc, out = self.cli()
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(self.sets(), ["1", "0", "0"])
-        self.assertIn("could not re-enable sleep; retrying", out)
-        self.assertIn("Lid: sleep re-enabled\n", out)
+        rc, out = self.cli("--stop-battery", "20")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.sets(), ["1", "0"])
+        self.assertIn("SleepDisabled is not 0", out)
+        self.plain.assert_not_called()
+
+    def test_child_start_check_at_floor(self):
+        self.battery = bat(30)
+        rc, out = self.cli("--lid-child", "--stop-battery", "40")
+        self.assertEqual(rc, awake.LID_CHILD_BATTERY)
+        self.assertIn("battery at 30%, at or below --stop-battery 40%; stopped", out)
+        self.assertEqual(self.sets(), [])
+
+    def test_child_deadline_passed_touches_nothing(self):
+        rc, _ = self.cli("--lid-child", "--lid-deadline", repr(1000.0 - 1))
+        self.assertEqual(rc, awake.LID_CHILD_DONE)
+        self.assertEqual(self.calls, [])
+        self.popen.assert_not_called()
+
+    def test_child_unreadable_battery_declines_with_reason(self):
+        self.battery = bat(None)
+        rc, out = self.cli("--lid-child")
+        self.assertEqual(rc, awake.LID_CHILD_DECLINED)
+        self.assertIn("Warning: lid mode off (could not read the power source", out)
+        self.assertNotIn("stopped", out)
+
+    def test_fallback_after_slow_sudo_uses_the_rest(self):
+        self.root = False
+        for spent, want in ((60 * 60, 60 * 60 * 2), (60 * 60 * 4, None)):
+            with self.subTest(spent=spent):
+                self.clock.now, self.clock.mono = 1000.0, 50.0
+                self.plain.reset_mock()
+
+                def refused_after(args, spent=spent):
+                    self.clock.sleep(spent)
+                    return 1, False
+
+                self.sudo.side_effect = refused_after
+                self.assertEqual(self.cli("--timeout", "3h")[0], 0)
+                if want is None:
+                    self.plain.assert_not_called()
+                else:
+                    self.assertEqual(self.plain.call_args.kwargs["timeout"], want)
+
+    def test_child_runs_with_one_second_left(self):
+        rc, _ = self.cli("--lid-child", "--lid-deadline", repr(1000.0 + 1))
+        self.assertEqual(rc, awake.LID_CHILD_DONE)
+        self.assertEqual(self.sets(), ["1", "0"])
+        self.assertEqual(self.clock.now, 1000.0 + 1)
+
+    def test_child_ends_by_parent_deadline(self):
+        deadline = repr(1000.0 + 60 * 10)
+        rc, out = self.cli("--lid-child", "--lid-deadline", deadline)
+        self.assertEqual(rc, awake.LID_CHILD_DONE)
+        self.assertEqual(self.clock.now, 1000.0 + 60 * 10)
+        self.assertNotIn("first 1h", out)
+
+    def test_battery_stop_in_lid_mode_not_reread(self):
+        reads = []
+        real = self.fake_battery
+
+        def counting(strict=False):
+            reads.append(self.clock.now)
+            return real(strict)
+
+        def drain(now):
+            if now >= 60 * 2:
+                self.battery = bat(40)
+
+        self.battery = bat(60)
+        self.clock.on_sleep = drain
+        with mock.patch.object(awake, "battery_get_macos", counting):
+            rc, _ = self.cli("--timeout", "3h")
+        self.assertEqual(rc, 0)
+        # Start read, then one per minute; none after lid mode stopped awake.
+        self.assertEqual(len(reads), 1 + 2)
+
+    def test_display_off_kept_after_lid_hour(self):
+        rc, _ = self.cli("--timeout", "3h", "--display-off")
+        self.assertEqual(rc, 0)
+        kwargs = self.plain.call_args.kwargs
+        self.assertFalse(kwargs["display"])
+        self.assertTrue(kwargs["idle"] and kwargs["disk"] and kwargs["system"])
+
+    def test_ignored_sighup_stays_ignored_in_lid_mode(self):
+        # sudo_rerun leaves SIGTSTP ignored in the child; Ctrl-Z must still stop lid mode.
+        for sig in (signal.SIGHUP, signal.SIGTSTP):
+            signal.signal(sig, signal.SIG_IGN)
+        seen = []
+        self.clock.on_sleep = lambda now: seen.append(
+            (signal.getsignal(signal.SIGHUP), signal.getsignal(signal.SIGTSTP))
+        )
+        rc, _ = self.cli("--timeout", "5m")
+        self.assertEqual(rc, 0)
+        self.assertEqual(set(seen), {(signal.SIG_IGN, awake._raise_stop)})
+        self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
 
     def test_unreadable_battery_stops_lid(self):
         def lose(now):
@@ -627,7 +900,20 @@ class AwakeCliTest(unittest.TestCase):
         rc, out = self.cli()
         self.assertEqual(rc, 0)
         self.assertEqual(self.sets(), ["1", "0"])
-        self.assertIn("could not read the battery charge: lid mode off", out)
+        self.assertIn("could not read the power source or battery charge; stopped", out)
+        # Stops at the third failed read in a row.
+        self.assertEqual(self.clock.now, 1000.0 + 60 * awake.AWAKE_UNREADABLE_READS)
+        self.plain.assert_not_called()
+
+    def test_one_failed_read_keeps_lid_mode(self):
+        def blip(now):
+            self.battery = None if now == 60 else bat(80, "AC Power")
+
+        self.clock.on_sleep = blip
+        rc, out = self.cli()
+        self.assertEqual(rc, 0)
+        self.assertIn("time is up", out)
+        self.assertEqual(self.clock.now, 1000.0 + 60 * 60)
 
     def test_reset_flag_reapplied(self):
         def reset(now):
@@ -712,6 +998,211 @@ class AwakeCliTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("could not set pmset disablesleep 1", out)
         self.assertIn("SleepDisabled is not 0", out)
+
+
+class AwakeMacosTest(unittest.TestCase):
+    """awake_macos with caffeinate, the clock and the battery faked; real caffeinate never runs."""
+
+    def setUp(self):
+        self.code = None  # caffeinate's exit code; None while it runs
+        self.batteries = []
+        self.reads = 0
+        self.clock = FakeClock()
+        self.proc = mock.MagicMock()
+        self.proc.poll.side_effect = lambda: self.code
+        self.proc.wait.side_effect = self.wait
+        self.proc.terminate.side_effect = self.terminated
+        self.popen = mock.MagicMock(return_value=self.proc)
+        for p in (
+            mock.patch.object(awake.subprocess, "Popen", self.popen),
+            mock.patch.object(awake, "battery_get_macos", self.battery),
+            mock.patch.object(awake, "time", self.clock),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        self.handlers = {s: signal.getsignal(s) for s in awake.LID_SIGNALS}
+        self.addCleanup(lambda: [signal.signal(s, h) for s, h in self.handlers.items()])
+
+    def terminated(self):
+        self.code = -signal.SIGTERM
+
+    def wait(self, timeout=None):
+        """Popen.wait stand-in: time passes on the fake clock until caffeinate exits."""
+        if timeout is not None:
+            self.clock.sleep(timeout)
+            if self.code is None:
+                raise subprocess.TimeoutExpired("caffeinate", timeout)
+        for _ in range(1000):
+            if self.code is not None:
+                return self.code
+            self.clock.sleep(awake.LID_POLL)
+        raise AssertionError("caffeinate never exited")
+
+    def exits_at(self, seconds, code=0):
+        self.clock.on_sleep = lambda now: setattr(self, "code", code) if now >= seconds else None
+
+    def battery(self):
+        self.reads += 1
+        return self.batteries.pop(0)
+
+    def awake(self, floor, waitpid=None):
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            rc = awake.awake_macos(
+                False, False, False, False, False, 60 * 60 * 3, waitpid, floor
+            )
+        return rc, out.getvalue()
+
+    def test_no_floor_no_battery_reads_and_tied_to_awake(self):
+        self.exits_at(60)
+        self.assertEqual(self.awake(None)[0], 0)
+        self.assertEqual(self.reads, 0)
+        cmd = self.popen.call_args.args[0]
+        self.assertEqual(cmd[-2:], ["-w", str(os.getpid())])
+        self.assertTrue(self.popen.call_args.kwargs["start_new_session"])
+        self.proc.terminate.assert_not_called()
+        # One wait until the end, so caffeinate's exit is seen at once.
+        self.assertEqual(self.proc.wait.call_args_list[0], mock.call(timeout=60 * 60 * 3))
+
+    def test_floor_waits_until_next_battery_check(self):
+        self.exits_at(30)
+        self.assertEqual(self.awake(40)[0], 0)
+        self.assertEqual(self.proc.wait.call_args_list[0], mock.call(timeout=awake.LID_POLL))
+        self.assertEqual(self.reads, 0)
+
+    def test_waitpid_kept(self):
+        self.exits_at(60)
+        self.awake(None, waitpid=4242)
+        cmd = self.popen.call_args.args[0]
+        self.assertEqual(cmd.count("-w"), 1)
+        self.assertEqual(cmd[-2:], ["-w", "4242"])
+
+    def test_wall_clock_deadline_releases_caffeinate(self):
+        rc, out = self.awake(None)
+        self.assertEqual(rc, 0)
+        self.assertIn("Awake: time is up", out)
+        self.assertEqual(self.clock.now, 1000.0 + 60 * 60 * 3)
+        self.proc.terminate.assert_called_once()
+
+    def test_stop_during_launch_still_terminates(self):
+        def launch(cmd, **kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return self.proc
+
+        self.popen.side_effect = launch
+        rc, out = self.awake(40)
+        self.assertEqual(rc, 0)
+        self.assertIn("stopped by SIGTERM", out)
+        self.proc.terminate.assert_called_once()
+
+    def test_ignored_sighup_kept_other_stops_installed(self):
+        for sig in (signal.SIGHUP, signal.SIGTSTP):
+            signal.signal(sig, signal.SIG_IGN)
+        seen = []
+
+        def record(now):
+            seen.append((signal.getsignal(signal.SIGHUP), signal.getsignal(signal.SIGTSTP)))
+            self.code = 0
+
+        self.clock.on_sleep = record
+        self.assertEqual(self.awake(None)[0], 0)
+        self.assertEqual(seen, [(signal.SIG_IGN, awake._raise_stop)])
+        self.assertIs(signal.getsignal(signal.SIGTSTP), signal.SIG_IGN)
+
+    def test_signal_during_cleanup_ignore_step(self):
+        real, calls = awake._ignore_stops, []
+
+        def signal_midway():
+            calls.append(1)
+            if len(calls) == 1:
+                os.kill(os.getpid(), signal.SIGINT)
+            real()
+
+        self.exits_at(60, code=3)
+        with mock.patch.object(awake, "_ignore_stops", signal_midway):
+            with mock.patch("sys.stderr", new_callable=io.StringIO):
+                rc, _ = self.awake(None)
+        self.assertEqual(rc, 1)
+        self.assertEqual({s: signal.getsignal(s) for s in awake.LID_SIGNALS}, self.handlers)
+
+    def test_on_ac_runs_until_caffeinate_ends(self):
+        self.exits_at(60 * 3)
+        self.batteries = [bat(10, "AC Power")] * 2
+        self.assertEqual(self.awake(40)[0], 0)
+        self.assertEqual(self.reads, 2)
+        self.proc.terminate.assert_not_called()
+
+    def test_switch_to_battery_at_floor_stops(self):
+        self.batteries = [bat(41), bat(30, "AC Power"), bat(40)]
+        rc, out = self.awake(40)
+        self.assertEqual(rc, 0)
+        self.assertIn("battery at 40%, at or below --stop-battery 40%; stopped", out)
+        self.assertEqual(self.clock.now, 1000.0 + awake.LID_POLL * 3)
+        self.proc.terminate.assert_called_once()
+
+    def test_unreadable_battery_stops_after_three_reads_in_a_row(self):
+        self.batteries = [None, bat(None), bat(80), None, bat(50, None), None]
+        rc, out = self.awake(40)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.reads, 6)
+        self.assertIn("could not read the power source or battery charge; stopped", out)
+        self.proc.terminate.assert_called_once()
+
+    def test_unreadable_battery_skipped_then_caffeinate_ends(self):
+        self.exits_at(60 * 3)
+        self.batteries = [None, bat(None)]
+        rc, out = self.awake(40)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("stopped", out)
+        self.proc.terminate.assert_not_called()
+
+    def test_ac_unreadable_charge_never_stops(self):
+        self.exits_at(60 * 5)
+        self.batteries = [bat(None, "AC Power")] * 4
+        self.assertEqual(self.awake(40)[0], 0)
+        self.proc.terminate.assert_not_called()
+
+    def test_stop_signals_terminate_caffeinate(self):
+        for sig in awake.LID_SIGNALS:
+            with self.subTest(sig=sig):
+                self.code = None
+                self.proc.reset_mock()
+                self.clock.on_sleep = lambda now, sig=sig: os.kill(os.getpid(), sig)
+                rc, out = self.awake(None)
+                self.assertEqual(rc, 0)
+                self.assertIn(f"stopped by {sig.name}", out)
+                self.proc.terminate.assert_called_once()
+                self.assertEqual({s: signal.getsignal(s) for s in awake.LID_SIGNALS}, self.handlers)
+
+    def test_stop_signal_during_cleanup_still_terminates(self):
+        for name, batteries, first in (
+            ("battery stop", [bat(40)], None),
+            ("Ctrl-C", [], signal.SIGINT),
+        ):
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                with self.subTest(name=name, sig=sig):
+                    self.code, self.batteries = None, list(batteries)
+                    self.proc.reset_mock()
+                    self.clock.on_sleep = lambda now, first=first: (
+                        os.kill(os.getpid(), first) if first else None
+                    )
+
+                    def terminate(sig=sig):
+                        os.kill(os.getpid(), sig)
+                        self.terminated()
+
+                    self.proc.terminate.side_effect = terminate
+                    with mock.patch("sys.stderr", new_callable=io.StringIO):
+                        rc, _ = self.awake(40)
+                    self.assertEqual(rc, 0)
+                    self.proc.terminate.assert_called_once()
+                    self.assertEqual(self.proc.wait.call_args_list[-1], mock.call())
+                    restored = {s: signal.getsignal(s) for s in awake.LID_SIGNALS}
+                    self.assertEqual(restored, self.handlers)
+
+    def test_caffeinate_failure(self):
+        self.exits_at(60, code=3)
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(self.awake(40)[0], 1)
 
 
 class SudoRerunTest(unittest.TestCase):

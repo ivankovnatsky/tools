@@ -13,12 +13,16 @@ import click
 from common import is_linux, is_macos
 
 
-def battery_get_macos() -> dict | None:
+PMSET_TIMEOUT = 10  # seconds
+
+
+def battery_get_macos(strict: bool = False) -> dict | None:
     """Read battery state on macOS via pmset -g batt.
 
     Returns dict with keys: percent (int), state (charging|discharging|charged|ac|unknown),
     time_remaining (str or None), source (AC Power|Battery Power|None), present (bool).
-    Returns None if no internal battery is present (e.g. desktop Macs).
+    Returns None if no internal battery is present (e.g. desktop Macs), or if pmset
+    fails; with strict, any reply but a battery or a plain AC one raises OSError instead.
     """
     try:
         result = subprocess.run(
@@ -26,10 +30,19 @@ def battery_get_macos() -> dict | None:
             capture_output=True,
             text=True,
             check=True,
+            # A hung pmset counts as a failed read, not a stuck awake loop.
+            timeout=PMSET_TIMEOUT,
         )
-    except (subprocess.CalledProcessError, FileNotFoundError):
+    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as e:
+        if strict:
+            raise OSError(f"pmset -g batt failed: {e}") from e
         return None
-    return battery_parse_macos(result.stdout)
+    info = battery_parse_macos(result.stdout)
+    # Only a plain AC reply without a battery line means a desktop.
+    desktop = "InternalBattery" not in result.stdout and "'AC Power'" in result.stdout
+    if strict and info is None and not desktop:
+        raise OSError("could not parse pmset -g batt")
+    return info
 
 
 def battery_parse_macos(out: str) -> dict | None:
