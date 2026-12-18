@@ -289,6 +289,25 @@ class AnyNestedTest(unittest.TestCase):
         self.assertFalse(fsutil.any_nested(["/x/a", "/x/a-b", "/x/b"]))
         self.assertFalse(fsutil.any_nested([]))
 
+    def test_detects_nesting_as_written_through_a_symlink(self):
+        with tempfile.TemporaryDirectory() as root:
+            app, other = os.path.join(root, "app"), os.path.join(root, "other")
+            os.makedirs(app)
+            os.makedirs(other)
+            os.symlink(other, os.path.join(app, "cache"))
+            self.assertTrue(fsutil.any_nested([app, os.path.join(app, "cache", "plugin")]))
+
+    def test_nesting_as_written_ignores_case_where_the_volume_does(self):
+        with tempfile.TemporaryDirectory() as root:
+            if not fsutil._case_insensitive(root):
+                self.skipTest("case-sensitive volume")
+            app, other = os.path.join(root, "app"), os.path.join(root, "other")
+            os.makedirs(app)
+            os.makedirs(other)
+            os.symlink(other, os.path.join(app, "cache"))
+            outer = os.path.join(root, "App")
+            self.assertTrue(fsutil.any_nested([outer, os.path.join(app, "cache", "plugin")]))
+
 
 class UnmountedVolumeTest(unittest.TestCase):
     def test_only_paths_under_an_unmounted_volume(self):

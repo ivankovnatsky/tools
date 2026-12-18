@@ -355,9 +355,16 @@ def is_within(path: str, root: str) -> bool:
 
 
 def any_nested(paths) -> bool:
-    """True if one of ``paths`` is, or lies inside, another."""
+    """True if one of ``paths`` is, or lies inside, another, resolved or as written."""
+    paths = list(paths)
+    written = [os.path.normpath(os.path.abspath(os.path.expanduser(p))) for p in paths]
+    written = [_fold(w, os.path.dirname(w)) for w in written]
     real = [canonical_real(p) for p in paths]
-    return any(i != j and is_within(b, a) for i, a in enumerate(real) for j, b in enumerate(real))
+    return any(
+        i != j and (is_within(b, a) or is_within(written[j], written[i]))
+        for i, a in enumerate(real)
+        for j, b in enumerate(real)
+    )
 
 
 SECRETS_DIR_MODE = 0o751  # as sops-nix's /run/secrets
