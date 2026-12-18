@@ -1,8 +1,36 @@
+import contextlib
+import io
+import os
+import signal
+import subprocess
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 from tools.user import curl_shell
+
+
+def fake_popen(run):
+    """Popen stand-in for detached installers, answering through ``run``."""
+
+    class FakePopen:
+        pid = 999999  # above any real pid: stopping it finds no such process
+
+        def __init__(self, argv, **kw):
+            self.argv, self.kw, self.returncode = argv, kw, None
+
+        def communicate(self, data):
+            kw = {k: v for k, v in self.kw.items() if k not in ("stdin", "stdout", "stderr")}
+            result = run(self.argv, input=data, capture_output=True, **kw)
+            self.returncode = result.returncode
+            return result.stdout, result.stderr
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    return FakePopen
 
 
 class CurlShellTest(unittest.TestCase):
@@ -25,6 +53,7 @@ class CurlShellTest(unittest.TestCase):
             mock.patch.object(curl_shell, "system_dir", return_value="/usr/bin"),
             mock.patch.object(curl_shell, "system_dir_optional", return_value=None),
             mock.patch.object(curl_shell.subprocess, "run", side_effect=fake_subprocess_run),
+            mock.patch.object(curl_shell.subprocess, "Popen", fake_popen(fake_subprocess_run)),
             mock.patch.object(curl_shell, "run_command", side_effect=fake_run),
         ):
             return curl_shell.install_curl_shell_scripts(scripts, state)
@@ -218,6 +247,221 @@ class CurlShellTest(unittest.TestCase):
 
                 self.assertEqual(self.uninstalls, [])
                 self.assertEqual(state["curlShell"], record)
+
+    def test_concurrent_installs_keep_order_and_survive_a_failure(self):
+        urls = [f"https://example/{n}.sh" for n in ("a", "b", "c")]
+        started = threading.Barrier(3, timeout=5)
+
+        def fake_subprocess_run(cmd, **kw):
+            if "curl" in cmd[0]:
+                started.wait()  # all three fetch at once
+                if cmd[-1] == urls[0]:
+                    threading.Event().wait(0.1)
+                return SimpleNamespace(returncode=0, stdout=cmd[-1].encode(), stderr=b"")
+            rc = 1 if kw["input"] == urls[1].encode() else 0
+            return SimpleNamespace(returncode=rc, stdout=b"", stderr=b"boom" if rc else b"")
+
+        scripts = {u: {"shell": "bash", "uninstall": f"rm {u}"} for u in urls}
+        state = {}
+        out = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": "3"}),
+            mock.patch.object(curl_shell, "system_bin", return_value="/usr/bin/curl"),
+            mock.patch.object(curl_shell, "system_dir", return_value="/usr/bin"),
+            mock.patch.object(curl_shell, "system_dir_optional", return_value=None),
+            mock.patch.object(curl_shell.subprocess, "run", side_effect=fake_subprocess_run),
+            mock.patch.object(curl_shell.subprocess, "Popen", fake_popen(fake_subprocess_run)),
+            contextlib.redirect_stdout(out),
+        ):
+            ok = curl_shell.install_curl_shell_scripts(scripts, state)
+
+        self.assertFalse(ok)
+        self.assertEqual(state["curlShell"]["installed"], [urls[0], urls[2]])
+        self.assertEqual(
+            state["curlShell"]["uninstall"], {u: f"rm {u}" for u in (urls[0], urls[2])}
+        )
+        lines = [line.replace("\033[0m", "")[5:] for line in out.getvalue().splitlines()]
+        self.assertEqual(
+            lines,
+            [
+                f"Running: curl -fsSL {urls[0]} | bash",
+                f"Successfully installed from {urls[0]}",
+                f"Running: curl -fsSL {urls[1]} | bash",
+                f"Failed to run script from {urls[1]}: boom",
+                f"Running: curl -fsSL {urls[2]} | bash",
+                f"Successfully installed from {urls[2]}",
+            ],
+        )
+
+    def _kwargs_by_job_count(self, jobs):
+        seen = []
+
+        def fake_subprocess_run(cmd, **kw):
+            seen.append((cmd[0], kw))
+            out = b"echo hi" if "curl" in cmd[0] else b""
+            return SimpleNamespace(returncode=0, stdout=out, stderr=b"")
+
+        urls = ["https://example/a.sh", "https://example/b.sh"]
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": str(jobs)}),
+            mock.patch.object(curl_shell, "system_bin", return_value="/usr/bin/curl"),
+            mock.patch.object(curl_shell, "system_dir", return_value="/usr/bin"),
+            mock.patch.object(curl_shell, "system_dir_optional", return_value=None),
+            mock.patch.object(curl_shell.subprocess, "run", side_effect=fake_subprocess_run),
+            mock.patch.object(curl_shell.subprocess, "Popen", fake_popen(fake_subprocess_run)),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertTrue(curl_shell.install_curl_shell_scripts(dict.fromkeys(urls, "bash"), {}))
+        return seen
+
+    def test_concurrent_installers_get_no_terminal(self):
+        for cmd, kw in self._kwargs_by_job_count(2):
+            if "curl" in cmd:
+                self.assertIs(kw["stdin"], subprocess.DEVNULL)
+            else:
+                self.assertTrue(kw["start_new_session"])
+        for cmd, kw in self._kwargs_by_job_count(1):
+            self.assertIsNone(kw.get("stdin"))
+            self.assertFalse(kw.get("start_new_session"))
+
+    def test_interrupt_keeps_finished_installs(self):
+        urls = ["https://example/a.sh", "https://example/b.sh"]
+
+        def fake_subprocess_run(cmd, **kw):
+            if "curl" in cmd[0]:
+                return SimpleNamespace(returncode=0, stdout=cmd[-1].encode(), stderr=b"")
+            if kw["input"] == urls[1].encode():
+                raise KeyboardInterrupt
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        state = {}
+        scripts = {u: {"shell": "bash", "uninstall": "rm x"} for u in urls}
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": "1"}),
+            mock.patch.object(curl_shell, "system_bin", return_value="/usr/bin/curl"),
+            mock.patch.object(curl_shell, "system_dir", return_value="/usr/bin"),
+            mock.patch.object(curl_shell, "system_dir_optional", return_value=None),
+            mock.patch.object(curl_shell.subprocess, "run", side_effect=fake_subprocess_run),
+            mock.patch.object(curl_shell.subprocess, "Popen", fake_popen(fake_subprocess_run)),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            curl_shell.install_curl_shell_scripts(scripts, state)
+        self.assertEqual(
+            state["curlShell"], {"installed": [urls[0]], "uninstall": {urls[0]: "rm x"}}
+        )
+
+    def _deploy(self, urls, fake_subprocess_run, jobs, state):
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": str(jobs)}),
+            mock.patch.object(curl_shell, "system_bin", return_value="/usr/bin/curl"),
+            mock.patch.object(curl_shell, "system_dir", return_value="/usr/bin"),
+            mock.patch.object(curl_shell, "system_dir_optional", return_value=None),
+            mock.patch.object(curl_shell.subprocess, "run", side_effect=fake_subprocess_run),
+            mock.patch.object(curl_shell.subprocess, "Popen", fake_popen(fake_subprocess_run)),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            return curl_shell.install_curl_shell_scripts(dict.fromkeys(urls, "bash"), state)
+
+    def test_ctrl_c_propagates_after_finished_installs_are_kept(self):
+        urls = ["https://example/a.sh", "https://example/b.sh"]
+        release, b_done = threading.Event(), threading.Event()
+
+        def fake_subprocess_run(cmd, **kw):
+            if "curl" in cmd[0]:
+                return SimpleNamespace(returncode=0, stdout=cmd[-1].encode(), stderr=b"")
+            if kw["input"] == urls[0].encode():
+                release.wait(5)
+            else:
+                b_done.set()
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        def interrupt():
+            b_done.wait(5)
+            threading.Event().wait(0.1)
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+            threading.Event().wait(0.1)
+            release.set()
+
+        threading.Thread(target=interrupt).start()
+        state = {}
+        with self.assertRaises(KeyboardInterrupt):
+            self._deploy(urls, fake_subprocess_run, 4, state)
+        self.assertEqual(state["curlShell"]["installed"], urls)
+
+    def test_installer_that_cannot_start_is_a_failure(self):
+        urls = ["https://example/a.sh", "https://example/b.sh"]
+
+        def fake_subprocess_run(cmd, **kw):
+            if "curl" in cmd[0]:
+                return SimpleNamespace(returncode=0, stdout=cmd[-1].encode(), stderr=b"")
+            if kw["input"] == urls[0].encode():
+                raise FileNotFoundError(2, "No such file", "bash")
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        for jobs in (1, 2):
+            state = {}
+            self.assertFalse(self._deploy(urls, fake_subprocess_run, jobs, state))
+            self.assertEqual(state["curlShell"]["installed"], [urls[1]])
+
+    def test_ctrl_c_stops_hung_concurrent_installers(self):
+        urls = ["https://example/a.sh", "https://example/b.sh"]
+        bodies = {urls[0]: b"sleep 30\n", urls[1]: b"trap '' TERM; sleep 30\n"}
+        real_run = subprocess.run
+
+        def fake_curl(cmd, **kw):
+            if "curl" in cmd[0]:
+                return SimpleNamespace(returncode=0, stdout=bodies[cmd[-1]], stderr=b"")
+            return real_run(cmd, **kw)
+
+        def interrupt():
+            threading.Event().wait(1)
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+
+        threading.Thread(target=interrupt).start()
+        start = time.monotonic()
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": "2"}),
+            mock.patch.object(curl_shell, "STOP_GRACE", 1.0),
+            mock.patch.object(curl_shell, "system_bin", return_value="/usr/bin/curl"),
+            mock.patch.object(curl_shell, "system_dir", return_value="/bin"),
+            mock.patch.object(curl_shell, "system_dir_optional", return_value=None),
+            mock.patch.object(curl_shell.subprocess, "run", side_effect=fake_curl),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            curl_shell.install_curl_shell_scripts(dict.fromkeys(urls, "bash"), {})
+        self.assertLess(time.monotonic() - start, 10)
+
+    def test_ctrl_c_kills_a_child_that_ignores_sigterm(self):
+        url = "https://example/a.sh"
+        body = b"(trap '' TERM; exec sleep 30) &\nwait\n"
+        real_run = subprocess.run
+
+        def fake_curl(cmd, **kw):
+            if "curl" in cmd[0]:
+                return SimpleNamespace(returncode=0, stdout=body, stderr=b"")
+            return real_run(cmd, **kw)
+
+        def interrupt():
+            threading.Event().wait(1)
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+
+        threading.Thread(target=interrupt).start()
+        start = time.monotonic()
+        other = "https://example/b.sh"
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": "2"}),
+            mock.patch.object(curl_shell, "STOP_GRACE", 1.0),
+            mock.patch.object(curl_shell, "system_bin", return_value="/usr/bin/curl"),
+            mock.patch.object(curl_shell, "system_dir", return_value="/bin"),
+            mock.patch.object(curl_shell, "system_dir_optional", return_value=None),
+            mock.patch.object(curl_shell.subprocess, "run", side_effect=fake_curl),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            curl_shell.install_curl_shell_scripts({url: "bash", other: "bash"}, {})
+        self.assertLess(time.monotonic() - start, 10)
 
 
 class CurlShellDiffTest(unittest.TestCase):

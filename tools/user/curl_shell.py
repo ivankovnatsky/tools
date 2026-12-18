@@ -1,14 +1,74 @@
 import os
 import shutil
+import signal
 import subprocess
+import threading
+import time
 from collections.abc import Mapping
 from typing import Dict, List, Optional, Tuple
 
 from tools.log import Color, debug, log
 from tools.system_paths import system_bin, system_dir, system_dir_optional
-from tools.util import run_command
+from tools.util import for_each_ordered, in_no_tty, install_jobs, run_command
 
 _KEYS = {"shell", "uninstall"}
+STOP_GRACE = 5.0
+
+
+class _Detached:
+    """Runs installers in their own sessions, where Ctrl-C does not reach them,
+    and stops them all on ``stop``: SIGTERM to each process group, then SIGKILL
+    after ``STOP_GRACE`` seconds."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._procs = set()
+        self._stopping = False
+
+    def run(self, argv, data: bytes, env) -> subprocess.CompletedProcess:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            start_new_session=True,
+        )
+        with self._lock:
+            self._procs.add(proc)
+            stopping = self._stopping
+        if stopping:
+            _killpg(proc, signal.SIGKILL)
+        try:
+            out, err = proc.communicate(data)
+        finally:
+            with self._lock:
+                self._procs.discard(proc)
+        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopping = True
+            procs = list(self._procs)
+        for proc in procs:
+            _killpg(proc, signal.SIGTERM)
+        deadline = time.monotonic() + STOP_GRACE
+        for proc in procs:
+            try:
+                proc.wait(max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+        # Also after the leader exited: a child that ignores SIGTERM keeps the pipes open.
+        for proc in procs:
+            _killpg(proc, signal.SIGKILL)
+
+
+def _killpg(proc, sig) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass  # already gone (macOS gives EPERM for an exited, unreaped leader)
+
 
 Script = Tuple[str, Optional[str]]
 
@@ -118,44 +178,79 @@ def install_curl_shell_scripts(raw: Dict, state: Dict):
     elif not stale:
         debug("All curl shell scripts already installed", Color.BLUE)
 
-    for url in to_install:
-        shell, uninstall = scripts[url]
+    def run(url: str) -> bool:
+        shell = scripts[url][0]
         log(f"Running: curl -fsSL {url} | {shell}", Color.GREEN)
 
+        # Run concurrently, an installer must fail instead of prompting: no
+        # stdin and no controlling terminal, so sudo cannot ask either.
+        quiet = in_no_tty()
         # Fetched whole before the shell sees a byte: a cut-off download must not half-run.
-        fetch = subprocess.run(
-            [curl_bin, "--proto", "=https", "--proto-redir", "=https", "-fsSL", url],
-            capture_output=True,
-            env=env,
-        )
+        try:
+            fetch = subprocess.run(
+                [curl_bin, "--proto", "=https", "--proto-redir", "=https", "-fsSL", url],
+                capture_output=True,
+                env=env,
+                stdin=subprocess.DEVNULL if quiet else None,
+            )
+        except OSError as err:
+            log(f"Failed to fetch {url}: {err}", Color.RED)
+            return False
         if fetch.returncode != 0 or not fetch.stdout.strip():
             reason = f"curl exit {fetch.returncode}" if fetch.returncode else "empty body"
             log(
                 f"Failed to fetch {url} ({reason}): {fetch.stderr.decode(errors='replace')}",
                 Color.RED,
             )
-            success = False
-            continue
+            return False
 
-        shell_proc = subprocess.run([shells[url]], input=fetch.stdout, capture_output=True, env=env)
+        try:
+            if quiet:
+                shell_proc = detached.run([shells[url]], fetch.stdout, env)
+            else:
+                shell_proc = subprocess.run(
+                    [shells[url]], input=fetch.stdout, capture_output=True, env=env
+                )
+        except OSError as err:
+            log(f"Failed to run script from {url}: {err}", Color.RED)
+            return False
 
         if shell_proc.returncode != 0:
-            log(f"Failed to run script from {url}: {shell_proc.stderr.decode()}", Color.RED)
-            success = False
-            continue
+            output = (shell_proc.stdout + shell_proc.stderr).decode(errors="replace")
+            log(f"Failed to run script from {url}: {output}", Color.RED)
+            return False
 
         log(f"Successfully installed from {url}", Color.GREEN)
-        installed.add(url)
-        if uninstall:
-            recorded[url] = uninstall
+        return True
 
-    if installed != set(section.get("installed", [])) or recorded != section.get("uninstall", {}):
+    def save():
         out = state.setdefault("curlShell", {})
         out["installed"] = sorted(installed)
         if recorded:
             out["uninstall"] = dict(sorted(recorded.items()))
         else:
             out.pop("uninstall", None)
+
+    failed = []
+
+    def record(url: str, ok: bool):
+        if not ok:
+            failed.append(url)
+            return
+        installed.add(url)
+        uninstall = scripts[url][1]
+        if uninstall:
+            recorded[url] = uninstall
+        save()
+
+    detached = _Detached()
+    for_each_ordered(
+        run, to_install, install_jobs(), record, prompts=False, on_interrupt=detached.stop
+    )
+    success = success and not failed
+
+    if installed != set(section.get("installed", [])) or recorded != section.get("uninstall", {}):
+        save()
 
     return success
 
