@@ -129,6 +129,8 @@ def resolve_tar(backend: str) -> str:
 # Defaults
 DEFAULT_STORAGE_PATH = "/Volumes/External/Data"
 DEFAULT_MINISERVE_URL = "http://192.0.2.4:8080"
+# Must match miniserve's --upload-files on server (case-sensitive).
+UPLOAD_ROOT = "/Backup/Machines"
 
 # These globs are bsdtar-flavoured but behave identically under GNU tar, whose
 # exclude defaults (--wildcards-match-slash, unanchored) make `**` and `*`
@@ -320,16 +322,16 @@ def upload_miniserve(
 ) -> bool:
     """Upload backup using curl to miniserve."""
     date_dir = datetime.now().strftime("%Y-%m-%d")
-    upload_path = f"/backup/Machines/{hostname}/{home_parent_dir}/{date_dir}"
+    upload_path = f"{UPLOAD_ROOT}/{hostname}/{home_parent_dir}/{date_dir}"
 
     click.echo(f"Creating directory: {upload_path}")
 
     # Create directories
     auth = f"{user}:{password}"
     for mkdir_path, mkdir_name in [
-        ("/backup/Machines", hostname),
-        (f"/backup/Machines/{hostname}", home_parent_dir),
-        (f"/backup/Machines/{hostname}/{home_parent_dir}", date_dir),
+        (UPLOAD_ROOT, hostname),
+        (f"{UPLOAD_ROOT}/{hostname}", home_parent_dir),
+        (f"{UPLOAD_ROOT}/{hostname}/{home_parent_dir}", date_dir),
     ]:
         subprocess.run(
             [
@@ -349,6 +351,9 @@ def upload_miniserve(
     result = subprocess.run(
         [
             "curl",
+            "--fail",
+            "--show-error",
+            "--silent",
             "-u",
             auth,
             "-F",
