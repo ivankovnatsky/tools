@@ -20,14 +20,15 @@ tools validate CONFIG... [--platform darwin|linux] [--config-dir DIR]          #
 - `tools deploy` previews, asks for confirmation when there is anything to
   approve, then reconciles. `--approve` skips the prompt. A clean preview still
   deploys (state housekeeping, `--update` upgrades).
-- `uv` and `go` installs, `gitRepos` clones and pulls, `skills` git sources,
-  `ollamaModels` pulls and `mgmt` jobs (deploy and preview) run concurrently,
-  at most `TOOLS_JOBS` at a time (default: CPU count). Each item's output is
-  held back and printed whole, and output, state and restartUnits still follow
-  config order. Nested `gitRepos` paths, or worktrees of one repo, run one at a
-  time. Concurrent git commands get no stdin and no askpass helpers, so a repo
-  that needs a password fails instead of prompting. ssh can still ask for a key
-  passphrase on the terminal: use an ssh agent, or `TOOLS_JOBS=1` to keep
+- `uv` and `go` installs, npm `subpackages`, `gitRepos` clones and pulls,
+  `skills` git sources, `ollamaModels` pulls, `fetch` downloads, `curlShell`
+  installs and `mgmt` jobs (deploy and preview) run concurrently, at most
+  `TOOLS_JOBS` at a time (default: CPU count). Each item's output is held back
+  and printed whole, and output, state and restartUnits still follow config
+  order. Nested `gitRepos` or `fetch` paths, or worktrees of one repo, run one
+  at a time. Concurrent git commands get no stdin and no askpass helpers, so a
+  repo that needs a password fails instead of prompting. ssh can still ask for a
+  key passphrase on the terminal: use an ssh agent, or `TOOLS_JOBS=1` to keep
   prompts.
 - A plain deploy never upgrades anything already installed: it installs what is
   missing, removes what was dropped, reinstalls what changed in config (a new

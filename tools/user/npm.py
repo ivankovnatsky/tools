@@ -9,8 +9,10 @@ from tools.user import secrets_flow
 from tools.util import (
     binary_missing,
     checked_packages,
+    for_each_ordered,
     get_pkg_post_install,
     get_pkg_subpackages,
+    install_jobs,
     pkg_install_spec,
     pkg_spec_full,
     pkg_state_entry,
@@ -266,9 +268,11 @@ def install_npm_packages(
                 r.changed = True
 
     # 4. SUBPACKAGES: Install additional deps inside package's node_modules
-    # pkg -> its previously recorded subpackages, kept when an install fails so
-    # the next run still sees the mismatch and retries.
+    # pkg -> its previously recorded subpackages, kept while an install is
+    # pending or after it failed, so the next run still sees the mismatch.
     subpkg_failed: Dict[str, Dict] = {}
+    subpkg_pending: Dict[str, Dict] = {}
+    batch = []
     for pkg, pkg_info in packages.items():
         subpkgs = get_pkg_subpackages(pkg_info)
         if not subpkgs:
@@ -295,8 +299,12 @@ def install_npm_packages(
             version_diff = sp_version != stored_version
             if missing or version_diff:
                 to_install_sub.append(pkg_install_spec(sp_name, sp_version))
-        if not to_install_sub:
-            continue
+        if to_install_sub:
+            batch.append((pkg, pkg_dir, to_install_sub))
+            subpkg_pending[pkg] = stored_subpkgs
+
+    def install_sub(item) -> bool:
+        pkg, pkg_dir, to_install_sub = item
         log(
             f"Installing subpackages for {pkg}: {', '.join(to_install_sub)}",
             Color.GREEN,
@@ -305,24 +313,42 @@ def install_npm_packages(
         returncode, stdout, stderr = run_command(cmd, env, cwd=str(pkg_dir))
         if returncode != 0:
             log(f"Failed to install subpackages for {pkg}: {stderr}", Color.RED)
-            subpkg_failed[pkg] = stored_subpkgs
-        else:
-            log(f"Installed subpackages for {pkg}", Color.GREEN)
-            r.changed = True
+            return False
+        log(f"Installed subpackages for {pkg}", Color.GREEN)
+        return True
 
-    record_state(
-        NPM,
-        r,
-        paths,
-        state,
-        lambda pkg, pkg_info: {
-            **pkg_state_entry(pkg_info),
-            "subpackages": subpkg_failed.get(pkg, get_pkg_subpackages(pkg_info)),
-            # A failed hook records the empty "never ran" marker, so the next
-            # run still sees a mismatch and retries it — keeping the old
-            # command would mask a failure of an *unchanged* hook after a
-            # version update.
-            "postInstall": ("" if pkg in post_install_failed else get_pkg_post_install(pkg_info)),
-        },
-    )
+    def save():
+        record_state(
+            NPM,
+            r,
+            paths,
+            state,
+            lambda pkg, pkg_info: {
+                **pkg_state_entry(pkg_info),
+                "subpackages": {**subpkg_pending, **subpkg_failed}.get(
+                    pkg, get_pkg_subpackages(pkg_info)
+                ),
+                # A failed hook records the empty "never ran" marker, so the next
+                # run still sees a mismatch and retries it — keeping the old
+                # command would mask a failure of an *unchanged* hook after a
+                # version update.
+                "postInstall": (
+                    "" if pkg in post_install_failed else get_pkg_post_install(pkg_info)
+                ),
+            },
+        )
+
+    # Each install runs in its own package dir, so they do not share a lockfile.
+    def record(item, ok: bool):
+        pkg = item[0]
+        stored_subpkgs = subpkg_pending.pop(pkg)
+        if ok:
+            r.changed = True
+        else:
+            subpkg_failed[pkg] = stored_subpkgs
+        save()
+
+    for_each_ordered(install_sub, batch, install_jobs(), record, prompts=False)
+
+    save()
     return r.success and not subpkg_failed and not post_install_failed

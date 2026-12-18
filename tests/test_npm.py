@@ -1,4 +1,8 @@
+import contextlib
+import io
+import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -100,6 +104,73 @@ class NpmPartialFailureTest(unittest.TestCase):
                 self.assertFalse(install_npm_packages(packages, paths, state, {}))
 
         self.assertEqual(state["npm"]["packages"]["pkg"]["subpackages"], old)
+
+    def test_concurrent_subpackage_installs_keep_order_and_survive_a_failure(self):
+        pkgs = ("a", "b", "c")
+        started = threading.Barrier(3, timeout=5)
+
+        def fake_run(cmd, env=None, cwd=None):
+            if cmd[1:3] != ["install", "--save=false"]:
+                return 0, "", ""
+            started.wait()  # all three install at once
+            name = os.path.basename(cwd)
+            if name == "a":
+                threading.Event().wait(0.1)
+            return (1, "", "boom") if name == "b" else (0, "", "")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bin_dir = Path(temp_dir) / "bin"
+            for pkg in pkgs:
+                (Path(temp_dir) / "lib" / "node_modules" / pkg).mkdir(parents=True)
+            paths = {"nodejs": "/n", "npmBin": str(bin_dir)}
+            entry = {"installed": True, "version": "latest", "subpackages": {}, "postInstall": ""}
+            state = {"npm": {"prefix": str(bin_dir), "packages": {p: dict(entry) for p in pkgs}}}
+            packages = {p: {"subpackages": {"sub": {"version": "2.0"}}} for p in pkgs}
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"TOOLS_JOBS": "3"}),
+                mock.patch.object(npm_mod, "run_command", fake_run),
+                contextlib.redirect_stdout(out),
+            ):
+                self.assertFalse(install_npm_packages(packages, paths, state, {}))
+
+        recorded = {p: e["subpackages"] for p, e in state["npm"]["packages"].items()}
+        new = {"sub": {"version": "2.0"}}
+        self.assertEqual(recorded, {"a": new, "b": {}, "c": new})
+        lines = [line.replace("\033[0m", "")[5:] for line in out.getvalue().splitlines()]
+        expected = []
+        for pkg in pkgs:
+            expected.append(f"Installing subpackages for {pkg}: sub@2.0")
+            if pkg == "b":
+                expected.append("Failed to install subpackages for b: boom")
+            else:
+                expected.append(f"Installed subpackages for {pkg}")
+        self.assertEqual(lines, expected)
+
+    def test_interrupt_keeps_finished_subpackage_installs(self):
+        def fake_run(cmd, env=None, cwd=None):
+            if cmd[1:3] == ["install", "--save=false"] and cwd.endswith("b"):
+                raise KeyboardInterrupt
+            return 0, "", ""
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bin_dir = Path(temp_dir) / "bin"
+            for pkg in ("a", "b"):
+                (Path(temp_dir) / "lib" / "node_modules" / pkg).mkdir(parents=True)
+            paths = {"nodejs": "/n", "npmBin": str(bin_dir)}
+            entry = {"installed": True, "version": "latest", "subpackages": {}, "postInstall": ""}
+            state = {"npm": {"prefix": str(bin_dir), "packages": {p: dict(entry) for p in "ab"}}}
+            packages = {p: {"subpackages": {"sub": {"version": "2.0"}}} for p in "ab"}
+            with (
+                mock.patch.dict(os.environ, {"TOOLS_JOBS": "1"}),
+                mock.patch.object(npm_mod, "run_command", fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                install_npm_packages(packages, paths, state, {})
+
+        recorded = {p: e["subpackages"] for p, e in state["npm"]["packages"].items()}
+        self.assertEqual(recorded, {"a": {"sub": {"version": "2.0"}}, "b": {}})
 
     def test_missing_paths_fail_cleanly(self):
         state = {"npm": {"packages": {"x": {"installed": True}}}}
