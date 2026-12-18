@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -479,6 +480,7 @@ class RunTest(unittest.TestCase):
             {
                 "jellyfin": ["      UPDATE: something in jellyfin-mgmt"],
                 "forgejo": ["      UPDATE: something in forgejo-mgmt"],
+                "arr": ["    ~ run (a *File it names cannot be read)"],
             },
         )
         for service in SERVICES:
@@ -574,22 +576,155 @@ class StateTest(unittest.TestCase):
         self.install({"jellyfin": {"baseUrl": "v"}}, state)
         self.assertEqual(self.runs("jellyfin"), (0, 2))
 
-    def test_always_run_services_and_update_skip_the_check(self):
-        config = {"arr": {"radarr": {"baseUrl": "u"}}, "jellyfin": {"baseUrl": "u"}}
+    def arr_config(self, password="pw"):
+        secrets_dir = os.path.join(self.tmp, "secrets")
+        os.makedirs(secrets_dir, exist_ok=True)
+        for name, value in (("radarr", "key"), ("tp", password)):
+            with open(os.path.join(secrets_dir, name), "w") as f:
+                f.write(value)
+        radarr = {
+            "baseUrl": "u",
+            "apiKeyFile": "secrets/radarr",
+            "downloadClients": [{"name": "t", "passwordFile": "secrets/tp"}],
+        }
+        return {"arr": {"radarr": radarr}, "jellyfin": {"baseUrl": "u"}}
+
+    def install_at(self, config, state, update=False):
+        with mock.patch("tools.mgmt.log"):
+            return mgmt.install_mgmt(config, self.tmp, state, update=update)
+
+    def test_hashed_service_skips_unchanged_input_without_a_dry_run(self):
+        config, state = self.arr_config(), {}
+        self.assertEqual(
+            dict(mgmt.diff_mgmt(config, self.tmp, state))["arr"],
+            ["    ~ run (not applied yet)"],
+        )
+        self.assertTrue(self.install_at(config, state))
+        salt, record = state[mgmt.SALT_KEY], state["mgmt"]["arr"]
+        self.assertEqual(len(bytes.fromhex(salt)), 32)
+        self.assertNotEqual(record, mgmt.plan(config, self.tmp)[0][0].fingerprint())
+        self.assertTrue(self.install_at(config, state))
+        self.assertEqual(self.runs("arr"), (1, 1))  # the dry run is the first diff's
+        self.assertEqual(mgmt.diff_mgmt(config, self.tmp, state), [])
+        self.assertEqual(self.runs("arr"), (1, 1))
+        self.assertEqual((state[mgmt.SALT_KEY], state["mgmt"]["arr"]), (salt, record))
+        self.assertEqual(
+            mgmt.diff_mgmt(config, self.tmp, state, update=True),
+            [(s, ["    ~ run again (--update)"]) for s in ("arr", "jellyfin")],
+        )
+        self.assertTrue(self.install_at(config, state, update=True))
+        self.assertEqual(self.runs("arr"), (2, 2))
+
+    def test_changed_secret_file_reruns_and_rerecords(self):
+        state = {}
+        self.install_at(self.arr_config(), state)
+        record = state["mgmt"]["arr"]
+        config = self.arr_config(password="rotated")
+        self.assertEqual(
+            dict(mgmt.diff_mgmt(config, self.tmp, state))["arr"],
+            ["    ~ run (input changed since last apply)"],
+        )
+        self.install_at(config, state)
+        self.assertEqual(self.runs("arr")[1], 2)
+        self.assertNotEqual(state["mgmt"]["arr"], record)
+
+    def test_hashed_record_holds_no_plain_or_unsalted_secret(self):
+        state = {}
+        self.install_at(self.arr_config(password="hunter2"), state)
+        dumped = json.dumps(state)
+        self.assertNotIn("hunter2", dumped)
+        for secret in (b"hunter2", b"key"):
+            self.assertNotIn(hashlib.sha256(secret).hexdigest(), dumped)
+        other = {}
+        self.install_at(self.arr_config(password="hunter2"), other)
+        self.assertNotEqual(other["mgmt"]["arr"], state["mgmt"]["arr"])
+
+    def test_hashed_service_failure_or_unreadable_file_records_nothing_to_skip(self):
+        config, state = self.arr_config(), {}
+        with mock.patch.dict(os.environ, {"FAKE_EXIT_ARR": "1"}):
+            self.assertFalse(self.install_at(config, state))
+        self.assertNotIn("arr", state.get("mgmt", {}))
+        os.remove(os.path.join(self.tmp, "secrets", "tp"))
+        self.assertTrue(self.install_at(config, state))
+        self.assertTrue(self.install_at(config, state))
+        self.assertEqual(self.runs("arr"), (0, 3))
+
+    def test_failed_hashed_run_drops_its_record(self):
+        config, state = self.arr_config(), {}
+        self.install_at(config, state)
+        with mock.patch.dict(os.environ, {"FAKE_EXIT_ARR": "1"}):
+            self.assertFalse(self.install_at(self.arr_config(password="b"), state))
+        self.assertNotIn("arr", state.get("mgmt", {}))
+        self.install_at(self.arr_config(), state)
+        self.assertEqual(self.runs("arr"), (0, 3))
+
+    def test_interrupted_hashed_run_drops_its_record_before_it_starts(self):
+        config, state = self.arr_config(), {}
+        self.install_at(config, state)
+        persisted = []
+
+        def run(job, dry_run, capture=False):
+            raise KeyboardInterrupt
+
+        with (
+            mock.patch.object(mgmt, "_run", side_effect=run),
+            mock.patch("tools.mgmt.log"),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            mgmt.install_mgmt(
+                self.arr_config(password="b"),
+                self.tmp,
+                state,
+                persist=lambda: persisted.append(json.loads(json.dumps(state))),
+            )
+        self.assertNotIn("arr", state.get("mgmt", {}))
+        self.assertNotIn("arr", persisted[0].get("mgmt", {}))
+        self.install_at(config, state)
+        self.assertEqual(self.runs("arr"), (0, 2))
+
+    def test_non_ascii_record_is_a_mismatch(self):
+        config = self.arr_config()
+        for record in ("\u00e9", 5):
+            with self.subTest(record=record):
+                state = {"mgmt": {"arr": record}, mgmt.SALT_KEY: "ab" * 32}
+                self.assertEqual(
+                    dict(mgmt.diff_mgmt(config, self.tmp, state))["arr"],
+                    ["    ~ run (input changed since last apply)"],
+                )
+                self.assertTrue(self.install_at(config, state))
+                self.assertEqual(len(state["mgmt"]["arr"]), 64)
+
+    def test_nul_byte_in_a_file_path_is_unreadable(self):
+        config = self.arr_config()
+        config["arr"]["radarr"]["apiKeyFile"] = "secrets/a\0b"
+        self.assertEqual(
+            dict(mgmt.diff_mgmt(config, self.tmp, {}))["arr"],
+            ["    ~ run (a *File it names cannot be read)"],
+        )
+        self.assertTrue(self.install_at(config, {}))
+
+    def test_malformed_salt_is_replaced(self):
+        config, state = self.arr_config(), {mgmt.SALT_KEY: "nothex"}
+        self.install_at(config, state)
+        self.assertEqual(len(bytes.fromhex(state[mgmt.SALT_KEY])), 32)
+        self.install_at(config, state)
+        self.assertEqual(self.runs("arr"), (0, 1))
+
+    def test_release_drops_the_salt(self):
+        state = {}
+        self.install_at(self.arr_config(), state)
+        with mock.patch("tools.mgmt.log"):
+            mgmt.release_mgmt(state)
+        self.assertNotIn(mgmt.SALT_KEY, state)
+
+    def test_update_skips_the_dry_run_check(self):
+        config = {"jellyfin": {"baseUrl": "u"}}
         state = {}
         self.install(config, state)
         self.install(config, state)
-        self.assertEqual(self.runs("arr"), (0, 2))
-        self.assertEqual(
-            mgmt.diff_mgmt(config, "/cfg", state, update=True),
-            [(s, ["    ~ run again (--update)"]) for s in ("arr", "jellyfin")],
-        )
-        self.assertEqual(mgmt.diff_mgmt(config, "/cfg", state), [])
         with mock.patch("tools.mgmt.log"):
             self.assertTrue(mgmt.install_mgmt(config, "/cfg", state, update=True))
-        # One dry run from the second deploy, two from the diffs; none from --update.
-        self.assertEqual(self.runs("jellyfin"), (3, 2))
-        self.assertEqual(self.runs("arr"), (2, 3))
+        self.assertEqual(self.runs("jellyfin"), (1, 2))
 
     def test_failed_job_keeps_its_old_record(self):
         state = {"mgmt": {"jellyfin": "old"}}
@@ -611,7 +746,8 @@ class StateTest(unittest.TestCase):
         forget = [f"    ~ forget ({mgmt.FORGET})"]
         self.assertEqual(rows["forgejo"], forget)
         self.assertEqual(rows["nextdns desktop"], forget)
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows["arr"], ["    ~ run (a *File it names cannot be read)"])
+        self.assertEqual(len(rows), 4)
         forgejo_calls = len(self.calls("forgejo"))
         ok, logged = self.install(config, state)
         self.assertTrue(ok)
@@ -769,6 +905,16 @@ class OnlyTest(unittest.TestCase):
         self.assertTrue(self.deploy())
         with open(f"{self.tmp}/state.json") as f:
             self.assertEqual(set(json.load(f)["mgmt"]), set(applied))
+
+    def test_narrowed_run_keeps_the_salt_of_unselected_records(self):
+        salt = "ab" * 32
+        with open(f"{self.tmp}/state.json", "w") as f:
+            json.dump({"mgmt": {"arr": "h"}, mgmt.SALT_KEY: salt}, f)
+        self.assertTrue(self.deploy("mgmt:jellyfin"))
+        with open(f"{self.tmp}/state.json") as f:
+            state = json.load(f)
+        self.assertEqual(state["mgmt"]["arr"], "h")
+        self.assertEqual(state[mgmt.SALT_KEY], salt)
 
     def test_malformed_state_refuses_a_narrowed_run(self):
         state = {"mgmt": ["x"]}

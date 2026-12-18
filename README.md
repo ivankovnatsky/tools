@@ -62,7 +62,8 @@ tools validate CONFIG... [--platform darwin|linux] [--config-dir DIR]          #
   - `files`: every distinct `onUpdate` command runs once (see below).
   - `settingsctl`: `scalingInit`, and a `defaultBrowser` the read cannot name,
     run again even though state records them applied; `mgmt`: every service
-    runs, also those whose dry-run reports nothing to change.
+    runs, also those whose dry-run reports nothing to change, and arr when
+    its input is unchanged.
   - `pi`, `mcp` and `curlShell` have no upgrade step.
 - `--config` accepts a file or a directory and may be repeated; configs are
   deep-merged in order (scalars replace, dicts recurse, lists replace).
@@ -1679,8 +1680,9 @@ module builds it, and deploy runs:
 | syncthing | `syncthing-mgmt declarative --base-url U --config-xml <configDir>/config.xml --config-file F [--restart]` |
 
 - `F` is a 0600 temp file removed after the run. It holds only paths and
-  plain settings: secrets are `*File` paths the package reads itself; an
-  inline secret key (`apiKey`, `password`, ...) is a config error.
+  plain settings: secrets are `*File` paths the package reads itself (tools
+  reads arr's only to hash them, see below); an inline secret key (`apiKey`,
+  `password`, ...) is a config error.
 - Every service but nextdns needs `baseUrl` (each arr app its own); forgejo
   also needs `forgejoBin`. There is no built-in default address or path.
 - Relative `*File`, `configDir`, `baseUrlFiles` and `varsFiles` paths resolve
@@ -1698,9 +1700,17 @@ module builds it, and deploy runs:
   re-sent on every deploy without counting as pending.
 - Deploy skips a service (or NextDNS profile) whose recorded fingerprint
   matches its input when its `--dry-run` exits 0; any other exit runs it.
-  arr always runs (its masked secrets), and so does every service under
-  `deploy --update`, whose preview lists them as `~ run again (--update)`. The fingerprint covers paths, not file contents: an edited
-  profile or secret file is caught by the dry-run, not the fingerprint.
+  The fingerprint covers paths, not file contents: an edited profile or
+  secret file is caught by the dry-run, not the fingerprint.
+- arr's dry-run can't see its masked secrets, so arr is skipped, without a
+  dry-run, only when its recorded salted hash (HMAC-SHA256 keyed by a random
+  `mgmtSalt` kept in state) of the payload and the contents of every `*File`
+  it names matches. A changed setting or secret file runs it (`tools diff`:
+  `~ run (input changed since last apply)`); so does an unreadable `*File`,
+  which records nothing to skip on. **Changes made in an arr app's UI are not
+  reverted until `deploy --update`.**
+- `deploy --update` runs every service; its preview lists those that would
+  otherwise be skipped as `~ run again (--update)`.
 - A config error or a failing package fails that service; the others still run.
 - `onlySelected: true` on a service leaves it out of whole-section runs
   (`tools deploy`, `--scope mgmt`); it runs only with `--only mgmt:<service>`,
@@ -1708,7 +1718,8 @@ module builds it, and deploy runs:
   config is still checked in every run.
 
 State keeps one record per service and per NextDNS profile (`mgmt`: label
--> fingerprint of the package input, e.g. `"nextdns server": "sha256:..."`), written when its sync succeeds. A record
+-> fingerprint of the package input, e.g. `"nextdns server": "sha256:..."`; arr:
+the salted hash above), written when its sync succeeds. A record
 whose service or profile is no longer in config shows as `~ forget` in
 `tools diff` and is dropped on deploy; nothing is removed from the service
 itself. A service with a config error keeps its records, and so does a

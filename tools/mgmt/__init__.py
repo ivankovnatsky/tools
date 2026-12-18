@@ -2,19 +2,24 @@
 
 Each service's config is translated into that package's config file (or flags),
 written to a private temp file and passed to its CLI, the way the nix-config
-`*-mgmt` modules do. Secrets stay `*File` paths: the packages read them; tools
-never does.
+`*-mgmt` modules do. Secrets stay `*File` paths in the payload: the packages read
+them; tools reads them only to hash them (INPUT_HASHED services).
 
 State records what each job last applied (`mgmt`: label -> fingerprint of its
 argv and payload). A job whose fingerprint matches its record runs its package's
-`--dry-run` first and is skipped when that reports nothing to change; `--update`
-runs it anyway. A label no longer in config is forgotten; nothing is removed
-from the service.
+`--dry-run` first and is skipped when that reports nothing to change. An
+INPUT_HASHED job records instead an HMAC-SHA256, keyed by a random per-state
+salt (`mgmtSalt`), of its argv, payload and the contents of every `*File` it
+names, and is skipped without a dry-run when that matches. `--update` runs
+every job. A label no longer in config is forgotten; nothing is removed from
+the service.
 """
 
 import hashlib
+import hmac
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -43,8 +48,11 @@ class MgmtError(Exception):
 # A package's `--dry-run` exits 0 when it would change nothing and this when it would.
 PENDING_EXIT = 10
 
-# Their dry-run cannot see all a sync sends (arr: masked secrets), so deploy always runs them.
-ALWAYS_RUN = {"arr"}
+# Their dry-run cannot see all a sync sends (arr: masked secrets), so they are skipped
+# only on a salted hash of their whole input, secrets included, and never on a dry-run.
+# Changes made on the service side are then not undone until `--update`.
+INPUT_HASHED = {"arr"}
+SALT_KEY = "mgmtSalt"
 
 
 @dataclass
@@ -57,11 +65,41 @@ class Job:
     payload: Optional[Dict] = None
     only_selected: bool = False
 
-    def fingerprint(self) -> str:
+    def _blob(self) -> bytes:
         # The round trip turns non-str keys (YAML allows ints) into strings, so sorting never fails.
         plain = json.loads(json.dumps([self.argv, self.payload], default=str))
-        blob = json.dumps(plain, sort_keys=True)
-        return hashlib.sha256(blob.encode()).hexdigest()
+        return json.dumps(plain, sort_keys=True).encode()
+
+    def fingerprint(self) -> str:
+        return hashlib.sha256(self._blob()).hexdigest()
+
+    def input_hash(self, salt: str) -> Optional[str]:
+        """HMAC of argv, payload and every `*File` the payload names (contents
+        included), keyed by ``salt``; None when a file cannot be read."""
+        mac = hmac.new(bytes.fromhex(salt), digestmod=hashlib.sha256)
+        mac.update(self._blob())
+        for path in sorted(set(_file_values(self.payload))):
+            try:
+                with open(path, "rb") as f:
+                    data = f.read()
+            except (OSError, ValueError):  # ValueError: a NUL byte in the path
+                return None
+            for part in (path.encode(), data):
+                mac.update(len(part).to_bytes(8, "big"))
+                mac.update(part)
+        return mac.hexdigest()
+
+
+def _file_values(value):
+    if isinstance(value, list):
+        for v in value:
+            yield from _file_values(v)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and k.endswith("File") and isinstance(v, str) and v:
+                yield os.path.expanduser(v)
+            else:
+                yield from _file_values(v)
 
 
 # -- config -> package input ------------------------------------------------
@@ -336,6 +374,44 @@ def _applied(state: Dict) -> Dict[str, str]:
     return dict(sec) if isinstance(sec, dict) else {}
 
 
+def _salt(state: Dict, create: bool) -> Optional[str]:
+    salt = state.get(SALT_KEY)
+    if isinstance(salt, str) and len(salt) == 64:
+        try:
+            bytes.fromhex(salt)
+            return salt
+        except ValueError:
+            pass
+    if not create:
+        return None
+    state[SALT_KEY] = secrets.token_hex(32)
+    return state[SALT_KEY]
+
+
+def _record(job: Job, salt: Optional[str]) -> str:
+    """What a successful run of ``job`` records: its salted input hash when it has one."""
+    hashed = job.input_hash(salt) if job.service in INPUT_HASHED and salt else None
+    return hashed or job.fingerprint()
+
+
+def _unchanged(job: Job, recorded: Dict[str, str], salt: Optional[str]) -> bool:
+    """An INPUT_HASHED job whose salted input hash matches its record."""
+    record = recorded.get(job.label)
+    if not salt or not isinstance(record, str) or not record.isascii():
+        return False
+    hashed = job.input_hash(salt)
+    return hashed is not None and hmac.compare_digest(hashed, record)
+
+
+def _why_run(job: Job, recorded: Dict[str, str], salt: Optional[str]) -> str:
+    """Why an INPUT_HASHED job that is not unchanged would run."""
+    if job.input_hash(salt or "00" * 32) is None:
+        return "a *File it names cannot be read"
+    if job.label not in recorded:
+        return "not applied yet"
+    return "input changed since last apply"
+
+
 def has_records(state: Dict) -> bool:
     return bool(_applied(state))
 
@@ -368,11 +444,23 @@ def diff_mgmt(
     stale = _stale(config, _applied(state), jobs, errors)
     out += [(label, [f"    ~ forget ({FORGET})"]) for label in stale]
     jobs = [job for job in jobs if not job.only_selected]
-    results = map_ordered(lambda job: _run(job, dry_run=True), jobs, install_jobs())
+    recorded, salt = _applied(state), _salt(state, create=False)
+    skipped = {
+        job.label
+        for job in jobs
+        if not update and job.service in INPUT_HASHED and _unchanged(job, recorded, salt)
+    }
+
+    def dry_run(job: Job) -> Tuple[int, str]:
+        return (0, "") if job.label in skipped else _run(job, dry_run=True)
+
+    results = map_ordered(dry_run, jobs, install_jobs())
     for job, (code, output) in zip(jobs, results):
         if code == 0:
             if update:
                 out.append((job.label, ["    ~ run again (--update)"]))
+            elif job.service in INPUT_HASHED and job.label not in skipped:
+                out.append((job.label, [f"    ~ run ({_why_run(job, recorded, salt)})"]))
             continue
         rows = [f"    {line}" for line in output.splitlines() if line.strip()]
         if code != PENDING_EXIT:
@@ -393,13 +481,19 @@ def _forget(state: Dict, applied: Dict[str, str], stale: List[str]) -> None:
 
 def _converged(job: Job, recorded: Dict[str, str]) -> bool:
     """Applied before with this input, and its package's dry-run reports nothing to change."""
-    if job.service in ALWAYS_RUN or recorded.get(job.label) != job.fingerprint():
+    if recorded.get(job.label) != job.fingerprint():
         return False
     code, _output = _run(job, dry_run=True)
     return code == 0
 
 
-def install_mgmt(config, config_dir: str, state: Dict, update: bool = False) -> bool:
+def install_mgmt(
+    config,
+    config_dir: str,
+    state: Dict,
+    update: bool = False,
+    persist: Callable[[], None] = lambda: None,
+) -> bool:
     """Run every configured service; one failing never stops the others. A job that
     succeeds records its fingerprint; a failed one keeps what it had. A recorded job
     the package reports converged is skipped, unless ``update``."""
@@ -415,23 +509,43 @@ def install_mgmt(config, config_dir: str, state: Dict, update: bool = False) -> 
     # Concurrent jobs capture their output so it prints whole, in config order.
     capture = workers > 1 and len(jobs) > 1
 
-    def run(job: Job) -> int:
-        if not update and _converged(job, recorded):
+    def run(job: Job) -> Tuple[int, Optional[str]]:
+        if job.service in INPUT_HASHED:
+            skip = job.label in unchanged
+        else:
+            skip = not update and _converged(job, recorded)
+        if skip:
             debug(f"mgmt: {job.label}: up to date")
-            return 0
+            return 0, None
+        # Hashed before the run: a file edited meanwhile then reruns next deploy.
+        record = _record(job, salt)
         log(f"mgmt: {job.label}", Color.BLUE)
         code, output = _run(job, dry_run=False, capture=capture)
         if output.strip():
             log(output.rstrip("\n"), Color.RED if code else "")
         if code != 0:
             log(f"mgmt: {job.label}: {job.service}-mgmt failed (exit {code})", Color.RED)
-        return code
+        return code, record
 
+    salt = _salt(state, create=any(job.service in INPUT_HASHED for job in jobs))
+    unchanged = set()
+    dropped = False
+    for job in jobs:
+        if job.service not in INPUT_HASHED:
+            continue
+        if not update and _unchanged(job, recorded, salt):
+            unchanged.add(job.label)
+        else:
+            # Dropped before the run: a partial or interrupted apply must not leave a
+            # hash that a later revert of the input would match.
+            dropped = applied.pop(job.label, None) is not None or dropped
     _forget(state, applied, stale)
-    for job, code in zip(jobs, map_ordered(run, jobs, workers)):
+    if dropped:
+        persist()
+    for job, (code, record) in zip(jobs, map_ordered(run, jobs, workers)):
         ok = ok and code == 0
-        if code == 0:
-            applied[job.label] = job.fingerprint()
+        if code == 0 and record is not None:
+            applied[job.label] = record
             state["mgmt"] = applied
     if not ok:
         log("mgmt: one or more services failed (see above)", Color.RED)
@@ -442,3 +556,4 @@ def release_mgmt(state: Dict) -> None:
     """No services configured: forget every record; nothing remote is touched."""
     applied = _applied(state)
     _forget(state, applied, list(applied))
+    state.pop(SALT_KEY, None)

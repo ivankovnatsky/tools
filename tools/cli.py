@@ -1189,7 +1189,7 @@ def _run_sections(
 
     # Talks to service APIs; gated so an absent section makes no network calls.
     if "mgmt" in active and mgmt_has_work(config.get("mgmt")):
-        success &= install_mgmt(config.get("mgmt"), config_dir, state, update)
+        success &= install_mgmt(config.get("mgmt"), config_dir, state, update, persist)
     elif "mgmt" in active:
         release_mgmt(state)
 
