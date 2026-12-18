@@ -2,9 +2,12 @@ import contextlib
 import hashlib
 import io
 import os
+import signal
 import stat
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 from unittest import mock
@@ -433,11 +436,9 @@ class FetchTest(unittest.TestCase):
 
     def test_records_survive_interrupted_run(self):
         other = os.path.join(self.tmp, "spell", "b.spl")
-        calls = []
 
         def opener(url, timeout):
-            calls.append(url)
-            if len(calls) == 2:
+            if url != URL:
                 raise KeyboardInterrupt
             return io.BytesIO(b"v1")
 
@@ -522,6 +523,153 @@ class FetchTest(unittest.TestCase):
         self.assertTrue(self.deploy({first: URL, self.target: URL}))
         self.assertEqual(self.read(), b"edited")
         self.assertEqual(stat.S_IMODE(os.stat(self.target).st_mode), 0o600)
+
+    def test_concurrent_downloads_keep_order_and_survive_a_failure(self):
+        names = ("a", "b", "c")
+        targets = [os.path.join(self.tmp, "spell", n) for n in names]
+        urls = [f"https://example.com/{n}" for n in names]
+        started = threading.Barrier(3, timeout=5)
+
+        def opener(url, timeout):
+            started.wait()  # all three download at once
+            if url == urls[0]:
+                threading.Event().wait(0.1)
+            if url == urls[1]:
+                raise urllib.error.URLError("down")
+            return io.BytesIO(url.encode())
+
+        out = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": "3"}),
+            contextlib.redirect_stdout(out),
+        ):
+            ok = fetch.install_fetch(dict(zip(targets, urls)), self.state, None, False, opener)
+
+        self.assertFalse(ok)
+        self.assertEqual(sorted(self.state["fetch"]), [targets[0], targets[2]])
+        with open(targets[2], "rb") as f:
+            self.assertEqual(f.read(), urls[2].encode())
+        lines = [line.replace("\033[0m", "")[5:] for line in out.getvalue().splitlines()]
+        self.assertEqual(
+            lines,
+            [
+                f"Fetched: {targets[0]} <- {urls[0]}",
+                f"fetch: {targets[1]} <- {urls[1]}: <urlopen error down>",
+                f"Fetched: {targets[2]} <- {urls[2]}",
+            ],
+        )
+
+    def test_nested_targets_download_one_at_a_time(self):
+        outer = os.path.join(self.tmp, "app")
+        inner = os.path.join(outer, "plugin")
+        jobs = []
+        real = fetch.for_each_ordered
+
+        def spy(fn, items, n, on_result, **kwargs):
+            jobs.append(n)
+            return real(fn, items, n, on_result, **kwargs)
+
+        install = 'mkdir "$out"'
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": "4"}),
+            mock.patch.object(fetch, "for_each_ordered", spy),
+        ):
+            self.assertTrue(self.deploy({outer: {"url": URL, "install": install}, inner: URL}))
+            self.assertTrue(self.deploy({self.target: URL, inner: URL}))
+        self.assertEqual(jobs, [1, 4])
+
+    def test_target_inside_a_backup_downloads_one_at_a_time(self):
+        app = os.path.join(self.tmp, "app")
+        with open(app, "wb") as f:
+            f.write(b"untracked")  # replaced: moved aside to app.tools
+        jobs = []
+        real = fetch.for_each_ordered
+
+        def spy(fn, items, n, on_result, **kwargs):
+            jobs.append(n)
+            return real(fn, items, n, on_result, **kwargs)
+
+        child = fsutil.backup_path(app) + "/child"
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": "4"}),
+            mock.patch.object(fetch, "for_each_ordered", spy),
+        ):
+            self.deploy({app: URL, child: "https://example.com/child"})
+        self.assertEqual(jobs, [1])
+
+    def test_install_record_taken_by_the_download_thread(self):
+        threads = []
+        real = fetch._fetch_record
+
+        def spy(e, sha):
+            threads.append(threading.current_thread() is threading.main_thread())
+            return real(e, sha)
+
+        other = os.path.join(self.tmp, "spell", "b.spl")
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": "2"}),
+            mock.patch.object(fetch, "_fetch_record", spy),
+        ):
+            self.assertTrue(self.deploy({self.target: URL, other: "https://example.com/b"}))
+        self.assertEqual(threads, [False, False])
+
+    def test_ctrl_c_while_recording_keeps_later_downloads(self):
+        other = os.path.join(self.tmp, "spell", "b.spl")
+        b_done = threading.Event()
+
+        def opener(url, timeout):
+            if url != URL:
+                b_done.set()
+            return io.BytesIO(b"v1")
+
+        def owe(state, e):
+            if e.target == self.target:
+                b_done.wait(5)
+                threading.Event().wait(0.2)  # b has finished by now
+                raise KeyboardInterrupt
+
+        self.opener = opener
+        raw = {
+            self.target: {"url": URL, "restartUnits": ["launchd:x"]},
+            other: "https://example.com/b",
+        }
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": "2"}),
+            mock.patch.object(fetch, "_owe_restarts", owe),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.deploy(raw)
+        self.assertIn(other, self.state["fetch"])
+
+    def test_ctrl_c_aborts_running_downloads(self):
+        other = os.path.join(self.tmp, "spell", "b.spl")
+
+        class Slow(io.RawIOBase):
+            chunks = 100
+
+            def read(self, n=-1):
+                threading.Event().wait(0.05)
+                Slow.chunks -= 1
+                return b"x" if Slow.chunks > 0 else b""
+
+        self.opener = lambda url, timeout: Slow()
+
+        def interrupt():
+            threading.Event().wait(0.5)
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+
+        threading.Thread(target=interrupt).start()
+        start = time.monotonic()
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": "2"}),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.deploy({self.target: URL, other: "https://example.com/b"})
+        self.assertLess(time.monotonic() - start, 2.5)
+        self.assertFalse(os.path.lexists(self.target))
+        self.assertFalse(os.path.lexists(other))
+        self.assertEqual(self.state["fetch"], {})
+        self.assertEqual(os.listdir(os.path.dirname(self.target)), [])
 
     def test_bad_port_is_config_error(self):
         entries, errors = fetch.parse({self.target: "https://example.com:not-a-port/f"})

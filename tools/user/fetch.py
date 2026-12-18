@@ -40,6 +40,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -50,7 +51,7 @@ from tools.log import Color, debug, log
 from tools.system_paths import system_bin_optional
 from tools.user import files, secrets_flow
 from tools.user.files import _file_hash, _is_real_dir, _record, _removable, _tracked
-from tools.util import SKIPPED_ROW
+from tools.util import SKIPPED_ROW, for_each_ordered, install_jobs
 
 DEFAULT_MODE = 0o644
 TIMEOUT = 60
@@ -451,12 +452,22 @@ def _rmtree(path: str) -> None:
         log(f"fetch: could not clean up {path}: {err}", Color.YELLOW)
 
 
+def _check_stop(stop: Optional[threading.Event]) -> None:
+    if stop is not None and stop.is_set():
+        raise FetchError("interrupted")
+
+
 def download(
-    e: Entry, opener: Callable, expect=None, on_aside: Optional[Callable[[str], None]] = None
+    e: Entry,
+    opener: Callable,
+    expect=None,
+    on_aside: Optional[Callable[[str], None]] = None,
+    stop: Optional[threading.Event] = None,
 ) -> str:
     """Stream ``e.url`` into a scratch directory beside the target, verify, install.
 
-    Returns the sha256 of the download.
+    Returns the sha256 of the download. A set ``stop`` aborts it before the
+    target is touched.
 
     ``expect`` guards the rename against changes made during the download:
     ``_ABSENT`` (target must still be missing), a record (target must still
@@ -476,6 +487,7 @@ def download(
         size = 0
         with open(src, "xb") as f, opener(e.url, timeout=TIMEOUT) as resp:
             while chunk := resp.read(1 << 16):
+                _check_stop(stop)
                 digest.update(chunk)
                 f.write(chunk)
                 size += len(chunk)
@@ -495,6 +507,7 @@ def download(
             _run_install(e, src, tmp, staged)
             if os.path.isfile(staged) and e.mode is not None:
                 os.chmod(staged, e.mode)
+        _check_stop(stop)
         if expect is _ABSENT:
             try:
                 if os.path.isdir(staged):
@@ -546,6 +559,9 @@ def _owe_restarts(state: Dict, e: Entry) -> None:
     secrets_flow.owe_restarts(state, e.restart_units, f"fetch/{e.target}")
 
 
+_DOWNLOADS = ("fetch", "update", "replace")
+
+
 def install_fetch(
     raw, state: Dict, conflicts=None, update: bool = False, opener: Optional[Callable] = None
 ) -> bool:
@@ -559,7 +575,36 @@ def install_fetch(
     changed = False
     for err in p.errors:
         log(f"fetch: {err}", Color.RED)
-    for ch in p.changes:
+
+    expects = {
+        ch.entry.target: {"fetch": _ABSENT, "update": installed.get(ch.entry.target) or {}}.get(
+            ch.action
+        )
+        for ch in p.changes
+        if ch.action in _DOWNLOADS
+    }
+
+    stop = threading.Event()
+
+    def run_download(ch: Change):
+        """(record, None) or (None, error) for a download, off this thread; None
+        for other changes, which are applied in ``apply``."""
+        if ch.action not in _DOWNLOADS:
+            return None
+        e = ch.entry
+
+        def aside(moved):
+            log(f"Moved aside ({ch.reason}): {e.target} -> {moved}", Color.YELLOW)
+
+        try:
+            sha = download(e, opener, expects[e.target], aside, stop)
+            # Taken right after the move, before anything else can touch the target.
+            return _fetch_record(e, sha), None
+        except (OSError, ValueError, http.client.HTTPException, FetchError) as err:
+            return None, err
+
+    def apply(ch: Change, result) -> None:
+        nonlocal success, changed
         e = ch.entry
         if ch.action == "error":
             log(f"fetch: {ch.reason}", Color.RED)
@@ -580,13 +625,13 @@ def install_fetch(
             ):
                 log(f"fetch: {e.target} changed during this run; left as is", Color.YELLOW)
                 success = success and ch.action == "chmod"
-                continue
+                return
             try:
                 fsutil.apply_attrs(e.target, e.mode)
             except OSError as err:
                 log(f"fetch: failed to chmod {e.target}: {err}", Color.RED)
                 success = False
-                continue
+                return
             if ch.action == "adopt":
                 installed[e.target] = _fetch_record(e, e.sha256)
             else:
@@ -595,23 +640,24 @@ def install_fetch(
                 log(f"Chmod: {e.target} -> {oct(e.mode)}", Color.GREEN)
                 changed = True
         else:
-            try:
-                expect = {"fetch": _ABSENT, "update": installed.get(e.target) or {}}
-
-                def aside(moved, e=e, why=ch.reason):
-                    log(f"Moved aside ({why}): {e.target} -> {moved}", Color.YELLOW)
-
-                sha = download(e, opener, expect.get(ch.action), aside)
-            except (OSError, ValueError, http.client.HTTPException, FetchError) as err:
+            record, err = result
+            if err is not None:
                 log(f"fetch: {e.target} <- {e.url}: {err}", Color.RED)
                 success = False
-                continue
-            installed[e.target] = _fetch_record(e, sha)
+                return
+            installed[e.target] = record
             _owe_restarts(state, e)
             verb = {"fetch": "Fetched", "update": "Updated", "replace": "Replaced"}
             suffix = f" ({ch.reason})" if ch.reason and ch.action != "replace" else ""
             log(f"{verb[ch.action]}: {e.target} <- {e.url}{suffix}", Color.GREEN)
             changed = True
+
+    # A target inside another's, or inside its backup, would race on the outer
+    # one being moved into place or aside.
+    paths = [ch.entry.target for ch in p.changes]
+    paths += [fsutil.backup_path(ch.entry.target) for ch in p.changes if ch.action == "replace"]
+    jobs = 1 if fsutil.any_nested(paths) else install_jobs()
+    for_each_ordered(run_download, p.changes, jobs, apply, on_interrupt=stop.set)
 
     for target, reason in p.keep:
         log(f"fetch: not removing {target}: {reason}; still tracked", Color.YELLOW)
