@@ -113,6 +113,9 @@ class ArrClient:
         """Get current host configuration."""
         return self._api_call("GET", f"/api/v{self.api_version}/config/host")
 
+    def system_status(self):
+        return self._api_call("GET", f"/api/v{self.api_version}/system/status")
+
     def update_host_config(self, data):
         """Update host configuration (includes bind address)."""
         return self._api_call("PUT", f"/api/v{self.api_version}/config/host", data=data)
@@ -161,9 +164,15 @@ class ProwlarrClient(ArrClient):
         return self._api_call("DELETE", f"/api/v1/indexer/{indexer_id}")
 
     def sync_app_indexers(self):
-        """Force-push all indexers to apps (the UI's "Sync App Indexers")."""
+        """Force-push all indexers to apps (the UI's "Sync App Indexers"); returns the
+        queued command (`id`, `status`, ...)."""
         return self._api_call(
             "POST",
             "/api/v1/command",
             data={"name": "ApplicationIndexerSync", "forceSync": True},
         )
+
+    def get_command(self, command_id: int):
+        """A command's state; `status` is queued, started, completed, failed, aborted,
+        cancelled or orphaned."""
+        return self._api_call("GET", f"/api/v1/command/{command_id}")

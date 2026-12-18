@@ -2,6 +2,7 @@
 
 import copy
 import os
+import time
 
 import click
 
@@ -12,13 +13,24 @@ SECRET_KEYS = ("apiKey", "username", "password")
 # Servarr APIs return secrets as this placeholder instead of their value.
 MASKED = "********"
 
+COMMAND_TIMEOUT = 120
+COMMAND_POLL = 2
+_COMMAND_RUNNING = {"queued", "started"}
+
 # `sync --dry-run` exits with this when it would change something, 0 when not.
 PENDING_EXIT = 10
 CHANGES = []
+# Problems the sync reports and goes past; any of them fails the run at its end.
+ERRORS = []
 
 
 def _change(message):
     CHANGES.append(message)
+    click.echo(message, err=True)
+
+
+def _error(message):
+    ERRORS.append(message)
     click.echo(message, err=True)
 
 
@@ -164,10 +176,60 @@ def sync_prowlarr(config, dry_run=False):
         click.echo("", err=True)
         click.echo("Forcing app indexer sync...", err=True)
         if not dry_run:
-            client.sync_app_indexers()
+            _wait_for_command(client, client.sync_app_indexers(), "app indexer sync")
+            _check_apps_reachable(config["applications"])
 
     click.echo("", err=True)
     click.echo("Prowlarr sync complete!", err=True)
+
+
+def _app_implementation(name):
+    name_lower = name.lower()
+    if "radarr" in name_lower:
+        return "Radarr"
+    if "lidarr" in name_lower:
+        return "Lidarr"
+    return "Sonarr"
+
+
+def _check_apps_reachable(apps):
+    """Each enabled app Prowlarr syncs to must answer its system status."""
+    for app in apps:
+        # Prowlarr derives an app's enablement from syncLevel alone.
+        if app.get("enable", True) is False or app.get("syncLevel") == "disabled":
+            continue
+        name = app["name"]
+        if app.get("apiKey") == MASKED:
+            click.echo(f"  SKIP: {name} reachability (apiKey is the masked placeholder)", err=True)
+            continue
+        api_version = 1 if _app_implementation(name) == "Lidarr" else 3
+        client = ArrClient(app["baseUrl"], app["apiKey"], timeout=15, api_version=api_version)
+        try:
+            client.system_status()
+        except Exception as e:
+            _error(f"  ERROR: {name} not reachable at {app['baseUrl']}: {e}")
+        else:
+            click.echo(f"  OK: {name} reachable", err=True)
+
+
+def _wait_for_command(client, command, what):
+    """Wait for a queued Prowlarr command; anything but `completed` is an error.
+
+    Prowlarr catches an unreachable app inside the command, which still completes.
+    """
+    deadline = time.monotonic() + COMMAND_TIMEOUT
+    status = (command or {}).get("status")
+    while status in _COMMAND_RUNNING and time.monotonic() < deadline:
+        time.sleep(COMMAND_POLL)
+        command = client.get_command(command["id"])
+        status = command.get("status")
+    if status == "completed":
+        return
+    if status in _COMMAND_RUNNING:
+        _error(f"  ERROR: {what} still {status} after {COMMAND_TIMEOUT}s")
+    else:
+        detail = (command or {}).get("exception") or (command or {}).get("message") or ""
+        _error(f"  ERROR: {what} {status or 'not queued'}{f': {detail}' if detail else ''}")
 
 
 def _sync_host_config(client, desired_config: dict, dry_run: bool):
@@ -360,14 +422,7 @@ def _sync_applications(client: ProwlarrClient, desired_apps: list, dry_run: bool
         else:
             _change(f"  CREATE: {name}")
             if not dry_run:
-                # Determine implementation based on name
-                name_lower = name.lower()
-                if "radarr" in name_lower:
-                    implementation = "Radarr"
-                elif "lidarr" in name_lower:
-                    implementation = "Lidarr"
-                else:
-                    implementation = "Sonarr"
+                implementation = _app_implementation(name)
                 create_data = {
                     "syncLevel": desired.get("syncLevel", "fullSync"),
                     "enable": desired.get("enable", True),
@@ -467,10 +522,7 @@ def _sync_indexers(client: ProwlarrClient, desired_indexers: list, dry_run: bool
         else:
             # Create new indexer
             if "definitionName" not in desired:
-                click.echo(
-                    f"  ERROR: {name} (missing definitionName - required for creation)",
-                    err=True,
-                )
+                _error(f"  ERROR: {name} (missing definitionName - required for creation)")
                 continue
 
             _change(f"  CREATE: {name} (definitionName: {desired['definitionName']})")

@@ -11,6 +11,7 @@ import click
 
 from sync import (
     CHANGES,
+    ERRORS,
     PENDING_EXIT,
     resolve_secret_files,
     sync_lidarr,
@@ -42,6 +43,7 @@ def sync(config_file, dry_run):
         sys.exit(1)
 
     CHANGES.clear()
+    ERRORS.clear()
     try:
         if "lidarr" in config:
             sync_lidarr(config["lidarr"], dry_run=dry_run)
@@ -55,6 +57,10 @@ def sync(config_file, dry_run):
         if "prowlarr" in config:
             sync_prowlarr(config["prowlarr"], dry_run=dry_run)
 
+        if ERRORS:
+            click.echo("", err=True)
+            click.echo(f"{len(ERRORS)} error(s), see above.", err=True)
+            sys.exit(1)
         if dry_run:
             click.echo("", err=True)
             click.echo("Dry-run complete - no changes made.", err=True)
