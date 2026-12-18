@@ -5,7 +5,7 @@ from tools import fsutil
 from tools.log import Color, debug, log
 from tools.state import StateFileError
 from tools.system_paths import system_bin, system_dir
-from tools.util import install_jobs, map_ordered, run_command
+from tools.util import for_each_ordered, install_jobs, run_command
 
 
 def is_checkout(path: str) -> bool:
@@ -297,12 +297,20 @@ def install_git_repos(repos: Dict[str, str], state: Dict, update: bool = False):
     # worktrees of one repo share its refs, so pulling them at once races on ref locks.
     serial = fsutil.any_nested(dests) or (update and _share_git_dir(git_bin, dests, env))
     jobs = 1 if serial else install_jobs()
-    results = map_ordered(sync, dests, jobs, prompts=False)
-    for dest_path, (tracked, ok) in zip(dests, results):
-        success = success and ok
+    failed = []
+
+    def record(dest_path, result):
+        nonlocal state_changed
+        tracked, ok = result
+        if not ok:
+            failed.append(dest_path)
         if tracked:
             installed.add(dest_path)
             state_changed = True
+            state["gitRepos"] = sorted(installed)
+
+    for_each_ordered(sync, dests, jobs, record, prompts=False)
+    success = success and not failed
 
     if state_changed or installed != stored:
         state["gitRepos"] = sorted(installed)

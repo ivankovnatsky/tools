@@ -8,6 +8,7 @@ from tools.log import Color, debug, log
 from tools.user import secrets_flow
 from tools.util import (
     checked_packages,
+    for_each_ordered,
     get_pkg_commit,
     get_pkg_source,
     get_pkg_version,
@@ -15,7 +16,6 @@ from tools.util import (
     pkg_state_entry,
     pkg_unpinned,
     run_command,
-    run_parallel,
     version_changed,
 )
 
@@ -285,22 +285,27 @@ def install_go_packages(packages: Dict, paths: Dict, state: Dict, update: bool =
             if not any(f == "-p" or f.startswith("-p=") for f in flags.split()):
                 per_job = max(1, (os.cpu_count() or 1) // workers)
                 go_env["GOFLAGS"] = f"{flags} -p={per_job}".strip()
-        results = run_parallel(run_command, [cmd for *_, cmd in batch], go_env, jobs)
-        for (pkg, spec, new_path, _), (returncode, _, stderr) in zip(batch, results):
+        failed = []
+
+        def record(entry, result):
+            pkg, spec, new_path, _ = entry
+            returncode, _, stderr = result
             if returncode != 0:
                 log(f"Failed to install Go package {spec}: {stderr}", Color.RED)
-                success = False
+                failed.append(pkg)
                 # The old record belongs to the previous install dir; keeping
                 # it would mark the package installed here and never retry.
                 if context_changed:
                     tracked.pop(pkg, None)
                     _save_packages(state, state_pkgs, tracked)
-                continue
+                return
             log(f"Installed: {spec}", Color.GREEN)
             tracked[pkg] = _go_entry(packages[pkg], new_path)
-            # Persisted now, so an interrupt later in the batch keeps the record.
             _save_packages(state, state_pkgs, tracked)
             secrets_flow.owe_restarts(state, units[pkg], f"go/{pkg}")
+
+        for_each_ordered(lambda entry: run_command(entry[3], go_env), batch, jobs, record)
+        success = success and not failed
     elif not orphaned:
         debug("All Go packages already installed", Color.BLUE)
 

@@ -8,39 +8,38 @@ import threading
 import unittest
 from unittest import mock
 
+from tools import util
 from tools.log import log
 from tools.util import (
+    for_each_ordered,
     install_jobs,
     map_ordered,
     no_tty,
     run_command,
-    run_parallel,
     sh_quote,
     version_changed,
 )
 
 
 class RunParallelTest(unittest.TestCase):
-    def test_results_keep_command_order(self):
-        def run(cmd, env):
-            if cmd[0] == "slow":
+    def test_results_keep_item_order(self):
+        def work(item):
+            if item == "slow":
                 threading.Event().wait(0.05)
-            return 0, cmd[0], ""
+            return item
 
-        results = run_parallel(run, [["slow"], ["fast"]], {}, 2)
-        self.assertEqual([r[1] for r in results], ["slow", "fast"])
+        self.assertEqual(map_ordered(work, ["slow", "fast"], 2), ["slow", "fast"])
 
     def test_results_arrive_before_the_batch_ends(self):
-        def run(cmd, env):
-            if cmd[0] == "boom":
+        def work(item):
+            if item == "boom":
                 raise KeyboardInterrupt
-            return 0, cmd[0], ""
+            return item
 
         for jobs in (1, 2):
             seen = []
             with self.assertRaises(KeyboardInterrupt):
-                for result in run_parallel(run, [["a"], ["b"], ["boom"]], {}, jobs):
-                    seen.append(result[1])
+                for_each_ordered(work, ["a", "b", "boom"], jobs, lambda _, r: seen.append(r))
             self.assertEqual(seen, ["a", "b"])
 
     def test_logs_print_with_their_item_in_order(self):
@@ -54,7 +53,7 @@ class RunParallelTest(unittest.TestCase):
         for jobs in (1, 3):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                results = list(map_ordered(work, ["slow", "a", "b"], jobs))
+                results = map_ordered(work, ["slow", "a", "b"], jobs)
             self.assertEqual(results, ["slow", "a", "b"])
             lines = [line.replace("\033[0m", "") for line in out.getvalue().splitlines()]
             expected = [f"{w} {i}" for i in ("slow", "a", "b") for w in ("start", "end")]
@@ -70,10 +69,119 @@ class RunParallelTest(unittest.TestCase):
         out = io.StringIO()
         seen = []
         with contextlib.redirect_stdout(out), self.assertRaises(ValueError):
-            for result in map_ordered(work, ["a", "bad", "c"], 3):
-                seen.append(result)
-        self.assertEqual(seen, ["a"])
+            for_each_ordered(work, ["a", "bad", "c"], 3, lambda _, r: seen.append(r))
+        self.assertEqual(seen, ["a", "c"])
         self.assertIn("ran bad", out.getvalue())
+
+    def _interrupt_main_when(self, ready: threading.Event, release: threading.Event):
+        def interrupt():
+            ready.wait(5)
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+            threading.Event().wait(0.1)
+            release.set()
+
+        threading.Thread(target=interrupt).start()
+
+    def test_ctrl_c_still_hands_over_finished_results(self):
+        release, third_started, ran = threading.Event(), threading.Event(), []
+
+        def work(item):
+            ran.append(item)
+            if item == "third":
+                third_started.set()
+            if item in ("slow", "third"):
+                release.wait(5)
+            return item
+
+        self._interrupt_main_when(third_started, release)
+        seen = []
+        with self.assertRaises(KeyboardInterrupt):
+            for_each_ordered(
+                work, ["slow", "fast", "third", "queued"], 2, lambda _, r: seen.append(r)
+            )
+        self.assertEqual(seen, ["slow", "fast", "third"])
+        self.assertNotIn("queued", ran)
+
+    def test_ctrl_c_propagates_when_every_item_already_started(self):
+        release, fast_done = threading.Event(), threading.Event()
+
+        def work(item):
+            if item == "fast":
+                fast_done.set()
+            else:
+                release.wait(5)
+            return item
+
+        self._interrupt_main_when(fast_done, release)
+        seen = []
+        with self.assertRaises(KeyboardInterrupt):
+            for_each_ordered(work, ["slow", "fast"], 4, lambda _, r: seen.append(r))
+        self.assertEqual(seen, ["slow", "fast"])
+
+    def test_ctrl_c_while_handling_a_result_keeps_later_results(self):
+        b_done = threading.Event()
+
+        def work(item):
+            if item == "b":
+                b_done.set()
+            return item
+
+        seen = []
+
+        def on_result(item, result):
+            if item == "a":
+                b_done.wait(5)
+                raise KeyboardInterrupt
+            seen.append(result)
+
+        with self.assertRaises(KeyboardInterrupt):
+            for_each_ordered(work, ["a", "b"], 2, on_result)
+        self.assertEqual(seen, ["b"])
+
+    def test_ctrl_c_while_submitting_keeps_submitted_results(self):
+        real = util.ThreadPoolExecutor
+
+        class Pool(real):
+            submitted = 0
+
+            def submit(self, *args, **kwargs):
+                Pool.submitted += 1
+                if Pool.submitted == 3:
+                    threading.Event().wait(0.1)  # the first two are done by now
+                    raise KeyboardInterrupt
+                return super().submit(*args, **kwargs)
+
+        seen = []
+        with (
+            mock.patch.object(util, "ThreadPoolExecutor", Pool),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            for_each_ordered(lambda i: i, ["a", "b", "c", "d"], 4, lambda _, r: seen.append(r))
+        self.assertEqual(seen, ["a", "b"])
+
+    def test_queued_items_do_not_start_while_stopping(self):
+        release, both_started, ran = threading.Event(), threading.Barrier(3, timeout=5), []
+
+        def work(item):
+            ran.append(item)
+            if item != "queued":
+                both_started.wait()
+                release.wait(5)
+            return item
+
+        def stopping():
+            release.set()
+            threading.Event().wait(0.2)  # long enough for a freed worker to pick up more
+
+        def interrupt():
+            both_started.wait()
+            threading.Event().wait(0.1)  # every item submitted by now
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+
+        threading.Thread(target=interrupt).start()
+        with self.assertRaises(KeyboardInterrupt):
+            for_each_ordered(work, ["a", "b", "queued"], 2, lambda *_: None, on_interrupt=stopping)
+        self.assertNotIn("queued", ran)
 
     def test_ctrl_c_stops_concurrent_commands(self):
         script = (

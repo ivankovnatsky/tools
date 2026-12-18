@@ -43,7 +43,7 @@ from typing import Dict, List, Optional, Tuple
 from tools import fsutil
 from tools.log import Color, debug, log
 from tools.system_paths import system_bin, system_dir
-from tools.util import install_jobs, map_ordered, run_command
+from tools.util import for_each_ordered, install_jobs, run_command
 
 DEFAULT_CACHE_DIR = "~/.cache/tools/skills"
 
@@ -605,15 +605,19 @@ def install_skills(skills_config: Dict, config_dir: str, state: Dict, update: bo
         or cached.get(name) != _source_fingerprint(source)
         or not _is_checkout(os.path.join(cache_dir, name))
     ]
-    synced = map_ordered(
-        lambda item: sync_git_source(*item, cache_dir), stale, install_jobs(), prompts=False
-    )
-    for (name, source), ok in zip(stale, synced):
+
+    def record(item, ok):
+        name, source = item
         if ok:
             cached[name] = _source_fingerprint(source)
+            section["sources"] = cached
         else:
             failed.add(name)
-            success = False
+
+    for_each_ordered(
+        lambda item: sync_git_source(*item, cache_dir), stale, install_jobs(), record, prompts=False
+    )
+    success = success and not failed
 
     p = plan(skills_config, config_dir, {"skills": {"installed": installed}})
     # A failed fetch or checkout leaves the old ref in the cache; installing

@@ -345,6 +345,24 @@ class GitSourceTest(SkillsTestBase):
         with open(os.path.join(self.t1, "pdf", "SKILL.md")) as f:
             return f.read()
 
+    def test_interrupt_keeps_finished_syncs(self):
+        cfg = self.git_config()
+        cfg["sources"]["up2"] = dict(cfg["sources"]["up"])
+        cfg["enable"] = ["up/pdf", "up2/pdf"]
+
+        def sync(name, source, cache_dir):
+            if name == "up2":
+                raise KeyboardInterrupt
+            return True
+
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": "1"}),
+            mock.patch.object(skills, "sync_git_source", sync),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.deploy(cfg)
+        self.assertEqual(list(self.state["skills"]["sources"]), ["up"])
+
     def test_clones_default_branch(self):
         self.assertTrue(self.deploy(self.git_config()))
         self.assertEqual(self.read_installed(), "v2")

@@ -14,6 +14,7 @@ from tools.user import secrets_flow
 from tools.util import (
     binary_missing,
     checked_packages,
+    for_each_ordered,
     get_pkg_commit,
     get_pkg_source,
     get_pkg_version,
@@ -22,7 +23,6 @@ from tools.util import (
     pkg_state_entry,
     pkg_unpinned,
     run_command,
-    run_parallel,
     version_changed,
 )
 
@@ -499,17 +499,22 @@ def install_uv_packages(
         # later one owns it as before; the name is `binary`, else the package name.
         names = [packages[pkg].get("binary") or pkg for pkg, _, _ in batch]
         jobs = install_jobs() if len(set(names)) == len(names) else 1
-        results = run_parallel(run_command, [cmd for _, _, cmd in batch], env, jobs)
-        for (pkg, spec, _), (returncode, _, stderr) in zip(batch, results):
+        failed = []
+
+        def record(entry, result):
+            pkg, spec, _ = entry
+            returncode, _, stderr = result
             if returncode != 0:
                 log(f"Failed to install UV package {spec}: {stderr}", Color.RED)
-                success = False
-                continue
+                failed.append(pkg)
+                return
             log(f"Installed: {spec}", Color.GREEN)
             tracked[pkg] = pkg_state_entry(packages[pkg])
-            # Persisted now, so an interrupt later in the batch keeps the record.
             state.setdefault("uv", {})["packages"] = tracked
             secrets_flow.owe_restarts(state, units[pkg], f"uv/{pkg}")
+
+        for_each_ordered(lambda entry: run_command(entry[2], env), batch, jobs, record)
+        success = success and not failed
     elif not to_remove:
         debug("All UV packages already installed", Color.BLUE)
 

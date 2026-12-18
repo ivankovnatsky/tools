@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
 from tools.log import Color, debug, log
-from tools.util import install_jobs, map_ordered
+from tools.util import for_each_ordered, install_jobs, map_ordered
 
 INLINE_SECRET_KEYS = {"apiKey", "password", "token", "webhook", "discordWebhook"}
 _PATH_KEYS = {"configDir"}
@@ -542,11 +542,19 @@ def install_mgmt(
     _forget(state, applied, stale)
     if dropped:
         persist()
-    for job, (code, record) in zip(jobs, map_ordered(run, jobs, workers)):
-        ok = ok and code == 0
-        if code == 0 and record is not None:
+    failed = []
+
+    def on_result(job: Job, result: Tuple[int, Optional[str]]):
+        code, record = result
+        if code != 0:
+            failed.append(job)
+            return
+        if record is not None:
             applied[job.label] = record
             state["mgmt"] = applied
+
+    for_each_ordered(run, jobs, workers, on_result)
+    ok = ok and not failed
     if not ok:
         log("mgmt: one or more services failed (see above)", Color.RED)
     return ok

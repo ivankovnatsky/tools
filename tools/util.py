@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, TypeVar
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, TypeVar
 
 from tools.log import Color, buffered, log, replay
 
@@ -46,6 +46,11 @@ def no_tty() -> Iterator[None]:
         _thread.no_tty = previous
 
 
+def in_no_tty() -> bool:
+    """Whether this thread runs under ``no_tty``."""
+    return getattr(_thread, "no_tty", False)
+
+
 def run_command(cmd: List[str], env: Dict = None, cwd: str = None) -> tuple[int, str, str]:
     """(returncode, stdout, stderr); a command that cannot start (e.g. its runtime is
     not installed yet) is exit 127 with the reason in stderr instead of an exception."""
@@ -68,20 +73,28 @@ def install_jobs() -> int:
     return os.cpu_count() or 1
 
 
-def map_ordered(
-    fn: Callable[[T], R], items: Iterable[T], jobs: int, prompts: bool = True
-) -> Iterator[R]:
-    """``fn(item)`` for each item on at most ``jobs`` threads, yielding results in
-    ``items`` order as each is ready. What ``fn`` logs is held back and printed
-    just before its result, so output reads as if the items ran one by one.
-    Callers update state per result on their own thread, so an interrupt keeps
-    what already finished. Without ``prompts``, concurrent items run their
-    commands under ``no_tty``; run one at a time they stay interactive."""
+def for_each_ordered(
+    fn: Callable[[T], R],
+    items: Iterable[T],
+    jobs: int,
+    on_result: Callable[[T, R], None],
+    prompts: bool = True,
+    on_interrupt: Optional[Callable[[], None]] = None,
+) -> None:
+    """``fn(item)`` for each item on at most ``jobs`` threads; ``on_result(item,
+    result)`` runs on this thread in ``items`` order as each is ready, so callers
+    record state there. What ``fn`` logs is held back and printed just before its
+    ``on_result``, so output reads as if the items ran one by one. On Ctrl-C or an
+    exception, items not started are cancelled, running ones finish, and every
+    item that finished without raising still gets its ``on_result`` before the
+    exception propagates; on Ctrl-C, ``on_interrupt`` runs first so it can stop
+    work that Ctrl-C does not reach. Without ``prompts``, concurrent items run
+    their commands under ``no_tty``; run one at a time they stay interactive."""
     items = list(items)
     # Root forks user children later; no threads there (see privilege.run_as_user).
     if jobs <= 1 or len(items) <= 1 or os.geteuid() == 0:
         for item in items:
-            yield fn(item)
+            on_result(item, fn(item))
         return
 
     def task(item):
@@ -93,23 +106,42 @@ def map_ordered(
             return lines, None, exc
 
     pool = ThreadPoolExecutor(max_workers=min(jobs, len(items)))
+    futures = []
+    i = 0
     try:
-        futures = [pool.submit(task, item) for item in items]
-        for future in futures:
-            lines, result, exc = future.result()
+        for item in items:
+            futures.append(pool.submit(task, item))
+        while i < len(futures):
+            lines, result, exc = futures[i].result()
             replay(lines)
+            i += 1
             if exc is not None:
                 raise exc
-            yield result
+            on_result(items[i - 1], result)
+    except BaseException as exc:
+        pool.shutdown(wait=False, cancel_futures=True)
+        if on_interrupt is not None and isinstance(exc, KeyboardInterrupt):
+            on_interrupt()
+        pool.shutdown(wait=True)
+        for item, future in zip(items[i:], futures[i:]):
+            if future.cancelled():
+                continue
+            lines, result, exc = future.result()
+            replay(lines)
+            if exc is None:
+                on_result(item, result)
+        raise
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
 
 
-def run_parallel(
-    run: Callable[..., tuple], cmds: Sequence[List[str]], env: Dict, jobs: int
-) -> Iterator[tuple]:
-    """``run(cmd, env)`` for each of ``cmds`` through ``map_ordered``."""
-    return map_ordered(lambda cmd: run(cmd, env), cmds, jobs)
+def map_ordered(
+    fn: Callable[[T], R], items: Iterable[T], jobs: int, prompts: bool = True
+) -> List[R]:
+    """``for_each_ordered`` collecting the results, for callers that record no state."""
+    results: List[R] = []
+    for_each_ordered(fn, items, jobs, lambda _, result: results.append(result), prompts)
+    return results
 
 
 def run_streaming(cmd: List[str], env: Dict = None, cwd: str = None) -> tuple[int, str]:

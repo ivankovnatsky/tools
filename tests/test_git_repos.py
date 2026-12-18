@@ -356,13 +356,13 @@ class GitReposUpdateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             outer, inner = root + "/o", root + "/o/i"
             jobs = []
-            real = git_repos.map_ordered
+            real = git_repos.for_each_ordered
 
-            def spy(fn, items, n, **kwargs):
+            def spy(fn, items, n, on_result, **kwargs):
                 jobs.append(n)
-                return real(fn, items, n, **kwargs)
+                return real(fn, items, n, on_result, **kwargs)
 
-            with mock.patch.object(git_repos, "map_ordered", spy):
+            with mock.patch.object(git_repos, "for_each_ordered", spy):
                 self._reconcile({outer: "u", inner: "v"}, {}, FakeGit())
             self.assertEqual(jobs, [1])
 
@@ -380,17 +380,17 @@ class GitReposUpdateTest(unittest.TestCase):
                 return fake.run(cmd, env, cwd)
 
             jobs = []
-            real = git_repos.map_ordered
+            real = git_repos.for_each_ordered
 
-            def spy(fn, items, n, **kwargs):
+            def spy(fn, items, n, on_result, **kwargs):
                 jobs.append(n)
-                return real(fn, items, n, **kwargs)
+                return real(fn, items, n, on_result, **kwargs)
 
             repos = {d: "u" for d in (main, linked, other)}
             state = {"gitRepos": sorted(repos)}
             with (
                 mock.patch.dict(os.environ, {"TOOLS_JOBS": "3"}),
-                mock.patch.object(git_repos, "map_ordered", spy),
+                mock.patch.object(git_repos, "for_each_ordered", spy),
             ):
                 self.assertTrue(self._reconcile(repos, state, mock.Mock(run=run), update=True))
                 del common[linked]
@@ -398,6 +398,25 @@ class GitReposUpdateTest(unittest.TestCase):
                     self._reconcile({main: "u", other: "u"}, state, mock.Mock(run=run), update=True)
                 )
             self.assertEqual(jobs, [1, 3])
+
+    def test_interrupt_keeps_finished_clones(self):
+        with tempfile.TemporaryDirectory() as root:
+            first, second = os.path.join(root, "a"), os.path.join(root, "b")
+            fake = FakeGit()
+
+            def run(cmd, env=None, cwd=None):
+                if cmd[1] == "clone" and cmd[-1] == second:
+                    raise KeyboardInterrupt
+                return fake.run(cmd, env, cwd)
+
+            state = {}
+            with (
+                mock.patch.dict(os.environ, {"TOOLS_JOBS": "1"}),
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                self._reconcile({first: "u", second: "v"}, state, mock.Mock(run=run))
+            self.assertEqual(state["gitRepos"], [first])
 
 
 class GitReposSpellingTest(unittest.TestCase):

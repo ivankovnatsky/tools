@@ -801,9 +801,12 @@ class UvParallelTest(unittest.TestCase):
             state = {}
             with self.assertRaises(KeyboardInterrupt):
                 self.deploy(runner, jobs=jobs, state=state)
+            done = list(state["uv"]["packages"])
+            # Run concurrently, d and e may have finished too, and are kept if so.
+            self.assertEqual(done[:2], ["a", "b"])
+            self.assertLessEqual(set(done[2:]), {"d", "e"} if jobs > 1 else set())
             owed = state["restartUnits"]["launchd:org.example.svc"]
-            self.assertEqual(owed["sources"], ["uv/a", "uv/b"])
-            self.assertEqual(list(state["uv"]["packages"]), ["a", "b"])
+            self.assertEqual(owed["sources"], [f"uv/{n}" for n in done])
 
     def test_uv_lock_timeout_is_raised_unless_set(self):
         runner = mock.Mock(return_value=(0, "", ""))

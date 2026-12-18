@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest import mock
 
@@ -180,6 +181,22 @@ class OllamaModelsTest(unittest.TestCase):
                     "ollamaModels", {}
                 ).get("installed", [])
                 self.assertEqual(bool(changes), acted or state_moved)
+
+    def test_interrupt_keeps_finished_pulls(self):
+        fake = FakeOllama()
+
+        def run(cmd, env=None, cwd=None):
+            if cmd[1:] == ["pull", "b:latest"]:
+                raise KeyboardInterrupt
+            return fake.run(cmd, env, cwd)
+
+        state = {}
+        with (
+            mock.patch.dict(os.environ, {"TOOLS_JOBS": "1"}),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self._reconcile({"models": ["a", "b"]}, state, mock.Mock(run=run))
+        self.assertEqual(state["ollamaModels"]["installed"], ["a:latest"])
 
 
 class OllamaUpdateTest(unittest.TestCase):
