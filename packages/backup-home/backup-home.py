@@ -312,6 +312,12 @@ def create_backup(
         return False
 
 
+def _curl_auth_config(user: str, password: str) -> str:
+    """curl config (read with -K -) so the credentials stay off the command line."""
+    value = f"{user}:{password}".replace("\\", "\\\\").replace('"', '\\"')
+    return f'user = "{value}"\n'
+
+
 def upload_miniserve(
     archive_path: Path,
     url: str,
@@ -327,7 +333,7 @@ def upload_miniserve(
     click.echo(f"Creating directory: {upload_path}")
 
     # Create directories
-    auth = f"{user}:{password}"
+    auth = _curl_auth_config(user, password)
     for mkdir_path, mkdir_name in [
         (UPLOAD_ROOT, hostname),
         (f"{UPLOAD_ROOT}/{hostname}", home_parent_dir),
@@ -337,12 +343,14 @@ def upload_miniserve(
             [
                 "curl",
                 "-s",
-                "-u",
-                auth,
+                "-K",
+                "-",
                 "-F",
                 f"mkdir={mkdir_name}",
                 f"{url}/upload?path={mkdir_path}",
             ],
+            input=auth,
+            text=True,
             check=False,
         )
 
@@ -354,14 +362,16 @@ def upload_miniserve(
             "--fail",
             "--show-error",
             "--silent",
-            "-u",
-            auth,
+            "-K",
+            "-",
             "-F",
             f"path=@{archive_path}",
             "-o",
             "/dev/null",
             f"{url}/upload?path={upload_path}",
         ],
+        input=auth,
+        text=True,
         check=False,
     )
     return result.returncode == 0
