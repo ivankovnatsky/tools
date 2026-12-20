@@ -155,7 +155,7 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
   config resolution, the user's state file, `HOME`/`USER`/`LOGNAME`/`SHELL`
   from the user's account, no `TMPDIR` or `SUDO_*` variables.
 - Then, as root, in this order (`ROOT_SECTIONS` in `tools/privilege.py`):
-  `pacman`, `files` entries the user cannot write, `users` login shells,
+  `pacman`, `aur`, `files` entries the user cannot write, `users` login shells,
   `sops` secrets and `templates` the user cannot write, `settingsctl` host
   settings, then those files' and templates' `onChange` hooks, then
   `launchd` daemons, `systemd` system units and `defaults` `system:` keys. Their records go under `system` in the user's state file, saved by a
@@ -178,7 +178,7 @@ sudo "$(command -v tools)" deploy --config PATH   # sudo's secure_path may hide 
   phase and `mgmt` after it; agents still run, as in a plain deploy. A failure
   in any exits non-zero.
 - `--scope` restricts both phases; a scope without `files`, `launchd`, `systemd`,
-  `defaults`, `settingsctl`, `users`, `pacman`, `sops` or `templates` skips the root phase. `sudo tools diff` shows both diffs the same way.
+  `defaults`, `settingsctl`, `users`, `pacman`, `aur`, `sops` or `templates` skips the root phase. `sudo tools diff` shows both diffs the same way.
   `watch` refuses root.
 - Without sudo, `deploy` runs only the user part and prints one note per
   section pointing at `sudo tools deploy --scope ...` for the system part.
@@ -1540,8 +1540,55 @@ pacman:
 - `IgnorePkg`, `IgnoreGroup`, `HoldPkg` and repositories like `[multilib]`
   live in `/etc/pacman.conf` (a system `files` entry, applied after pacman in
   the same run). With `--noconfirm` pacman refuses to remove a `HoldPkg`.
-- AUR is not managed: makepkg refuses root, and PKGBUILDs need review. Build
-  them by hand (`makepkg -si`) and list them if they should stay explicit.
+- AUR packages go in the `aur` section. One cleanup covers both: names listed
+  in `aur` count as wanted here (marked explicit, never removed), and what
+  `aur` builds is recorded here, so pacman's removals cover it; `aur` config
+  errors hold removals.
+
+## aur
+
+`aur:` builds Arch Linux packages with makepkg, from the AUR or from a
+PKGBUILD folder in the config, and installs them. Root only, like `pacman`;
+ignored on macOS.
+
+```yaml
+aur:
+  packages:
+    - zsa-zapp                     # AUR repo of the same name
+    - name: immich-server
+      pkgbase: immich              # split package: the AUR repo it is built from
+    - name: foo
+      pin: 4b667f1                 # AUR git commit; only where an entry must not move
+    - name: postgresql16
+      path: machines/desktop/system/packages/aur/postgresql16   # PKGBUILD folder
+```
+
+- Entries build one at a time in config order, each installed before the next
+  one builds: list an entry after the AUR packages it depends on. Entries from
+  the same `pkgbase` or `path` build once.
+- The invoking user (`SUDO_USER`) clones or fetches the AUR repo under
+  `~/.cache/tools/aur` and runs `makepkg --cleanbuild --clean --nocheck`
+  (makepkg refuses root); a `path` folder is copied there first and built from
+  the copy. Root installs the repo packages makepkg
+  checks for (the pkgbase's `depends` and `makedepends`) with `pacman -S
+  --asdeps`, then the built packages with `pacman -U --needed`. A dependency
+  only the AUR has fails the build with a hint: list it in `aur` first.
+  `base-devel` and `git` must be in `pacman`.
+- A plain deploy builds only entries not installed. `deploy --update` fetches
+  the AUR (or reads the folder's PKGBUILD) and rebuilds an entry whose version
+  differs from the installed one; `-git` entries rebuild on every `--update`.
+  `diff --update` asks the AUR RPC for versions.
+- Nothing builds while `pacman -Qu` lists upgrades: run `sudo tools deploy
+  --update --scope pacman` first. Under sudo, builds run right after pacman's
+  installs, before the user phase; a failed `pacman` install skips `aur`.
+- No cleanup of its own: what it builds is recorded in `pacman`'s records and
+  its names count as wanted there, so `pacman`'s removal step (even with
+  `--scope pacman`) removes an entry that left both lists. Exactly the repo
+  packages installed for a build are removed after it with `pacman -Rn`,
+  except ones something installed needs or `protected` lists; a failure only
+  warns.
+- PKGBUILDs run as the user with network access: read each one, and use `pin`
+  for an entry that must not change without review.
 
 ## plist
 

@@ -38,6 +38,7 @@ from tools.state import (
     state_file_path,
     state_lock,
 )
+from tools.user import aur as aur_section
 from tools.user import brew as brew_section
 from tools.user import pacman as pacman_section
 from tools.user import secrets_flow
@@ -349,14 +350,15 @@ def _sudo_deploy(
     daemons: list = []
     failed = packages_failed = False
     try:
-        # Packages first: user sections may run what pacman installs (npm, uv, go).
+        # Packages first: user sections may run what pacman and aur install (npm, uv, go).
         merged = _load_merged_config(config_paths)
-        if "pacman" in system and merged.get("pacman") is not None:
+        packages = tuple(s for s in ("pacman", "aur") if s in system and merged.get(s) is not None)
+        if packages:
             config_dir = _resolve_config_dir(config_paths)
             packages_failed = not _deploy(
                 merged,
                 config_dir,
-                ("pacman",),
+                packages,
                 update,
                 True,
                 restarts,
@@ -378,7 +380,8 @@ def _sudo_deploy(
                         Color.RED,
                     )
         # No removals after failed installs: a failed -Syu must be finished first.
-        rest = tuple(s for s in system if s != "pacman") if packages_failed else system
+        held = ("pacman", "aur") if packages_failed else ("aur",)
+        rest = tuple(s for s in system if s not in held)
         if rest and not failed:
             merged = _load_merged_config(config_paths)
             config_dir = _resolve_config_dir(config_paths)
@@ -816,7 +819,23 @@ def _run_root_sections(
     steps = {
         "pacman": (
             lambda: pacman_has_work(config.get("pacman"), state),
-            lambda: install_pacman(config.get("pacman"), state, update, phase=pacman_phase),
+            lambda: install_pacman(
+                config.get("pacman"),
+                state,
+                update,
+                phase=pacman_phase,
+                aur=aur_section.names(config),
+            ),
+        ),
+        "aur": (
+            lambda: aur_section.has_work(config.get("aur"), state),
+            lambda: aur_section.install_aur(
+                config.get("aur"),
+                state,
+                update,
+                config_dir=config_dir,
+                guard=aur_section.protected(config),
+            ),
         ),
         "files": (
             lambda: files_has_system_work(config.get("files"), state),
@@ -851,12 +870,19 @@ def _run_root_sections(
         ),
     }
     try:
+        pacman_failed = "pacman" in null_section_errors(config)
         for name in privilege.ROOT_SECTIONS:
             if name in privilege.ROOT_SERVICES:
                 success &= _run_deferred(hooks)
             has_work, run = steps[name]
             if name in active and has_work():
-                success &= run()
+                if name == "aur" and pacman_failed:
+                    log("pacman failed or is held; not building aur packages", Color.RED)
+                    success = False
+                    continue
+                ok = run()
+                pacman_failed |= name == "pacman" and not ok
+                success &= ok
         success &= _run_deferred(hooks)
     finally:
         _finish_restarts(restarts, deferred)
@@ -1138,7 +1164,22 @@ def _run_sections(
         success &= install_users(config.get("users"), root_state)
 
     if "pacman" in active and pacman_has_work(config.get("pacman"), root_state):
-        success &= install_pacman(config.get("pacman"), root_state, update, root=False)
+        success &= install_pacman(
+            config.get("pacman"),
+            root_state,
+            update,
+            root=False,
+            aur=aur_section.names(config),
+        )
+
+    if "aur" in active and aur_section.has_work(config.get("aur"), root_state):
+        success &= aur_section.install_aur(
+            config.get("aur"),
+            root_state,
+            update,
+            root=False,
+            config_dir=config_dir,
+        )
 
     # After brew, which installs the apps whose files these are. Gated on state
     # too, so dropping the last key still restores what tools wrote.

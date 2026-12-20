@@ -572,7 +572,7 @@ class RootOrderTest(unittest.TestCase):
             "defaults": "install_defaults",
         }
         self.assertEqual(
-            set(names) | {"systemd", "sops", "templates"}, set(privilege.ROOT_SECTIONS)
+            set(names) | {"aur", "systemd", "sops", "templates"}, set(privilege.ROOT_SECTIONS)
         )
         seen = []
         with contextlib.ExitStack() as stack:
@@ -608,6 +608,14 @@ class RootOrderTest(unittest.TestCase):
                     systemd_section,
                     "install_systemd",
                     side_effect=lambda *a, **k: seen.append("systemd") or True,
+                )
+            )
+            stack.enter_context(mock.patch.object(cli.aur_section, "has_work", return_value=True))
+            stack.enter_context(
+                mock.patch.object(
+                    cli.aur_section,
+                    "install_aur",
+                    side_effect=lambda *a, **k: seen.append("aur") or True,
                 )
             )
             ok = cli._run_root_sections({}, "/tmp", {}, set(privilege.ROOT_SECTIONS))
@@ -714,6 +722,10 @@ class RootOrderTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(systemd_section, "has_work", return_value=True))
             stack.enter_context(
                 mock.patch.object(systemd_section, "diff_systemd", return_value=["  ~ systemd"])
+            )
+            stack.enter_context(mock.patch.object(diff.aur_section, "has_work", return_value=True))
+            stack.enter_context(
+                mock.patch.object(diff.aur_section, "diff_aur", return_value=["  ~ aur"])
             )
             stack.enter_context(
                 mock.patch.object(secrets_flow, "has_system_work", return_value=True)

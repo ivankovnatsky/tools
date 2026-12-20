@@ -7,6 +7,7 @@ from tools import selection
 from tools.fsutil import is_within
 from tools.mgmt import plan as mgmt_plan
 from tools.user import (
+    aur,
     curl_shell,
     dock,
     env,
@@ -102,6 +103,7 @@ def _checks(platform: str) -> Dict[str, Callable]:
         "brew": sel["brew"].errors,
         "flatpak": _flatpak,
         "pacman": first(pacman.parse),
+        "aur": lambda raw, ctx: aur.parse(raw, ctx.config_dir)[1],
         "settingsctl": first(settingsctl.parse),
         "users": lambda raw, ctx: users.parse(raw, linux=platform == "linux")[1],
         "plist": first(plist.parse),

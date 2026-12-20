@@ -13,6 +13,7 @@ from tools.mgmt import diff_mgmt
 from tools.mgmt import has_records as mgmt_has_records
 from tools.mgmt import has_work as mgmt_has_work
 from tools.state import ROOT_KEY
+from tools.user import aur as aur_section
 from tools.user import bun as bun_section
 from tools.user import cargo as cargo_section
 from tools.user import git_repos as git_repos_section
@@ -921,9 +922,27 @@ def show_diff(
             sections.append(("users", changes))
 
     if "pacman" in active and pacman_has_work(config.get("pacman"), root_state):
-        changes = diff_pacman(config.get("pacman"), root_state, update, root=False)
+        changes = diff_pacman(
+            config.get("pacman"),
+            root_state,
+            update,
+            root=False,
+            aur=aur_section.names(config),
+        )
         if changes:
             sections.append(("pacman", changes))
+
+    if "aur" in active and aur_section.has_work(config.get("aur"), root_state):
+        changes = aur_section.diff_aur(
+            config.get("aur"),
+            root_state,
+            update,
+            root=False,
+            config_dir=config_dir,
+            marks=not ("pacman" in active and pacman_has_work(config.get("pacman"), root_state)),
+        )
+        if changes:
+            sections.append(("aur", changes))
 
     if "plist" in active and plist_has_work(config.get("plist"), state):
         changes = diff_plist(config.get("plist"), state)
@@ -1050,7 +1069,17 @@ def _root_sections(
     steps = {
         "pacman": (
             lambda: pacman_has_work(config.get("pacman"), state),
-            lambda: diff_pacman(config.get("pacman"), state, update),
+            lambda: diff_pacman(config.get("pacman"), state, update, aur=aur_section.names(config)),
+        ),
+        "aur": (
+            lambda: aur_section.has_work(config.get("aur"), state),
+            lambda: aur_section.diff_aur(
+                config.get("aur"),
+                state,
+                update,
+                config_dir=config_dir,
+                marks=not ("pacman" in active and pacman_has_work(config.get("pacman"), state)),
+            ),
         ),
         "files": (
             lambda: files_has_system_work(config.get("files"), state),

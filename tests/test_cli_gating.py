@@ -1136,7 +1136,7 @@ class SudoDeployTest(RootInvocation, unittest.TestCase):
     def test_pacman_installs_before_user_sections_and_removes_after(self):
         self.config["pacman"] = {"packages": ["vim"]}
 
-        def pacman(raw, state, update, root=None, phase=None):
+        def pacman(raw, state, update, root=None, phase=None, aur=()):
             self.events.append(("install_pacman", os.geteuid(), root, phase, update))
             return True
 
@@ -1168,12 +1168,28 @@ class SudoDeployTest(RootInvocation, unittest.TestCase):
             ],
         )
 
+    def test_aur_builds_before_user_sections_once(self):
+        self.config["aur"] = {"packages": ["zsa-zapp"]}
+
+        def aur(raw, state, update, root=None, config_dir=None, guard=()):
+            self.events.append(("install_aur", os.geteuid(), root))
+            return True
+
+        with mock.patch.object(cli.aur_section, "install_aur", side_effect=aur):
+            result = self.run_cli(["deploy", "--approve"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        order = [
+            e for e in self.steps() if e[0] == "install_aur" or e == ("install_brew_packages", 501)
+        ]
+        self.assertEqual(order[0], ("install_aur", 0, None))
+        self.assertEqual([e for e in order if e[0] == "install_aur" and e[1] == 0], [order[0]])
+
     def test_failed_package_installs_still_run_the_rest_and_exit_nonzero(self):
         self.config["pacman"] = {"packages": ["vim"]}
 
         phases = []
 
-        def pacman(raw, state, update, root=None, phase=None):
+        def pacman(raw, state, update, root=None, phase=None, aur=()):
             phases.append(phase)
             return phase != "install"
 

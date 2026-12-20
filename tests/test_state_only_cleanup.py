@@ -45,6 +45,9 @@ USER_CLEANUP = {
     "ini": ({"ini": {"/i": {"G": {"k": {}}}}}, "install_ini"),
 }
 
+# Sections that keep no records: aur's builds are pacman's records.
+NO_RECORDS = {"aur"}
+
 ROOT_CLEANUP = {
     "pacman": ({"pacman": {"installed": ["p"]}}, "install_pacman"),
     "files": ({"files": {"/etc/f": {}}}, "install_files"),
@@ -83,11 +86,11 @@ class StateOnlyCleanupTest(unittest.TestCase):
         return fn
 
     def test_registry_is_covered(self):
-        self.assertEqual(set(USER_CLEANUP), set(SECTIONS))
-        self.assertEqual(set(ROOT_CLEANUP), set(privilege.ROOT_SECTIONS))
+        self.assertEqual(set(USER_CLEANUP) | NO_RECORDS, set(SECTIONS))
+        self.assertEqual(set(ROOT_CLEANUP) | NO_RECORDS, set(privilege.ROOT_SECTIONS))
 
     def test_dropped_section_with_records_runs_its_cleanup(self):
-        cases = [(s, False, *USER_CLEANUP[s]) for s in SECTIONS]
+        cases = [(s, False, *USER_CLEANUP[s]) for s in SECTIONS if s not in NO_RECORDS]
         cases += [(s, True, *ROOT_CLEANUP[s]) for s in privilege.ROOT_SECTIONS if s in ROOT_CLEANUP]
         for section, root, records, cleanup in cases:
             for scope in ((), (section,)):

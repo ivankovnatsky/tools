@@ -1,8 +1,8 @@
 """Who tools acts for: the login user, or root via `sudo tools deploy` on that user's behalf.
 
 Under sudo, root does only system work (`files` system entries, launchd daemons,
-`defaults` system scope, `settingsctl` host settings, `users` accounts, `pacman`
-packages), keeps its
+`defaults` system scope, `settingsctl` host settings, `users` accounts, `pacman` and
+`aur` packages), keeps its
 records under `system` in the user's state file (written by a child dropped to the user)
 and never writes in the user's home; everything else runs in a forked
 child that has permanently dropped to the user (`run_as_user`). tools itself never calls
@@ -28,8 +28,10 @@ from tools.state import StateFileError
 # - sops and templates after users, who may own them, and before services.
 # - pacman before files: pacman refuses to install over a file it does not own, and
 #   files' onChange hooks run packaged binaries such as mkinitcpio or udevadm.
+# - aur after pacman, which installs the repo packages its builds need.
 ROOT_SECTIONS = (
     "pacman",
+    "aur",
     "files",
     "users",
     "sops",
