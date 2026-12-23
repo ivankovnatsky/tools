@@ -1,4 +1,5 @@
 import copy
+import io
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ from tools import diff as diff_mod
 from tools.state import load_json, save_json
 from tools.user import brew as brew_mod
 from tools.user import defaults
+from tools.user import fetch as fetch_mod
 from tools.user import files as files_mod
 from tools.user.defaults import parse_defaults
 
@@ -70,6 +72,7 @@ class ParseTest(unittest.TestCase):
             },
             "defaults": {"user": {"-g": {"k": 1}}, "system": {"/Library/Preferences/p": {}}},
             "files": [{"target": "/tmp/selection-dir", "directory": True}],
+            "fetch": {"~/selection-f": "https://example.com/f"},
         }
         found = {
             "brew": {"jq", "c", "u/t", "u/homebrew-t", "A"},
@@ -79,6 +82,7 @@ class ParseTest(unittest.TestCase):
             "launchd": {"web", "org.x.db"},
             "defaults": {"NSGlobalDomain", "-g", "/Library/Preferences/p"},
             "files": {"/tmp/selection-dir", "/tmp/selection-dir/"},
+            "fetch": {"~/selection-f", os.path.expanduser("~/selection-f")},
         }
         only = {s: frozenset(names | {"missing"}) for s, names in found.items()}
         errors = selection.unmatched(only, config, "/tmp")
@@ -140,6 +144,10 @@ class FullSectionErrorsTest(unittest.TestCase):
             },
         }
         self.assert_refused("launchd", raw, "a", "is shared")
+
+    def test_fetch_bad_unselected_entry(self):
+        raw = {"/tmp/selection-a": "https://example.com/a", "/tmp/selection-b": "ftp://x/b"}
+        self.assert_refused("fetch", raw, "/tmp/selection-a", "/tmp/selection-b")
 
     def test_files_dir_that_does_not_resolve(self):
         self.assert_refused("files", [{"dir": "missing"}], "missing", "not found: missing")
@@ -459,6 +467,68 @@ class DeployTest(unittest.TestCase):
         self.assertFalse(os.path.exists(marker))
         self.assertEqual(self.state()["onChange"], {"files": {hook: [o2]}})
 
+    def test_fetch_never_removes_or_downloads_unselected(self):
+        out = os.path.join(self.tmp, "f")
+        urls = []
+
+        def opener(url, timeout):
+            urls.append(url)
+            return io.BytesIO(url.encode())
+
+        def entries(*names, version="1"):
+            return {"fetch": {f"~/f/{n}": f"https://example.com/{n}-{version}" for n in names}}
+
+        with (
+            mock.patch.dict(os.environ, {"HOME": self.tmp}),
+            mock.patch.object(fetch_mod, "_open", opener),
+        ):
+            self.assertTrue(self.deploy(entries("a", "b", "gone"), scope=("fetch",)))
+            before = self.state()["fetch"]
+            config = entries("a", "b", "new", version="2")
+            for name in ("~/f/new", f"{out}/b"):
+                with self.subTest(name=name):
+                    only = {"fetch": frozenset({name})}
+                    self.assertEqual(selection.unmatched(only, config, self.tmp), [])
+                    with mock.patch("tools.diff.log") as dlog:
+                        self.assertFalse(self.diff(config, only))
+                    rows = " ".join(str(c.args[0]) for c in dlog.call_args_list)
+                    self.assertIn(f"fetch {out}/{os.path.basename(name)} <-", rows)
+                    self.assertNotIn(f"{out}/a", rows)
+                    self.assertNotIn("gone", rows)
+                    urls.clear()
+                    self.assertTrue(self.deploy(config, only, update=True))
+                    self.assertEqual(urls, [f"https://example.com/{os.path.basename(name)}-2"])
+        with open(f"{out}/a") as f:
+            self.assertEqual(f.read(), "https://example.com/a-1")
+        self.assertTrue(os.path.exists(f"{out}/gone"))
+        after = self.state()["fetch"]
+        self.assertEqual(set(after), {f"{out}/{n}" for n in ("a", "b", "gone", "new")})
+        for name in ("a", "gone"):
+            self.assertEqual(after[f"{out}/{name}"], before[f"{out}/{name}"])
+
+    def test_fetch_failure_keeps_unselected_and_finished_records(self):
+        out = os.path.join(self.tmp, "f")
+        bad = []
+
+        def opener(url, timeout):
+            if url in bad:
+                raise OSError("down")
+            return io.BytesIO(url.encode())
+
+        def entries(*names):
+            return {"fetch": {f"{out}/{n}": f"https://example.com/{n}" for n in names}}
+
+        with mock.patch.object(fetch_mod, "_open", opener):
+            self.assertTrue(self.deploy(entries("a", "gone"), scope=("fetch",)))
+            before = self.state()["fetch"]
+            bad.append("https://example.com/bad")
+            only = {"fetch": frozenset({f"{out}/bad", f"{out}/good"})}
+            self.assertFalse(self.deploy(entries("a", "bad", "good"), only))
+        after = self.state()["fetch"]
+        self.assertEqual(set(after), {f"{out}/{n}" for n in ("a", "gone", "good")})
+        self.assertEqual({k: after[k] for k in before}, before)
+        self.assertTrue(os.path.exists(f"{out}/gone"))
+
     def test_templates_never_removes_unselected(self):
         out = os.path.join(self.tmp, "t")
         os.makedirs(out)
@@ -514,6 +584,14 @@ class DeployTest(unittest.TestCase):
             self.assertFalse(self.deploy({"files": []}, {"files": frozenset({"/x"})}))
         inst.assert_not_called()
         self.assertEqual(self.state()["files"], ["not", "a", "mapping"])
+
+    def test_malformed_fetch_state_refuses_without_changes(self):
+        save_json(self.state_file, {"version": 2, "fetch": ["x"]})
+        config = {"fetch": {f"{self.tmp}/f": "https://example.com/f"}}
+        with mock.patch.object(fetch_mod, "_open") as opened:
+            self.assertFalse(self.deploy(config, {"fetch": frozenset({f"{self.tmp}/f"})}))
+        opened.assert_not_called()
+        self.assertEqual(self.state()["fetch"], ["x"])
 
 
 class SystemFilesTest(SystemFilesBase):

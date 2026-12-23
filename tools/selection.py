@@ -16,6 +16,7 @@ from tools.mgmt import ONLY_SELECTED
 from tools.mgmt import plan as mgmt_plan
 from tools.mgmt import service_of as mgmt_service_of
 from tools.user import defaults as defaults_section
+from tools.user import fetch as fetch_section
 from tools.user import launchd as launchd_section
 from tools.user import sops as sops_section
 from tools.user import templates as templates_section
@@ -23,7 +24,7 @@ from tools.user.brew import _moves, _normalize_tap, _resolve_renames, entry_name
 from tools.user.files import _resolve_entries, declared_hooks
 from tools.user.secrets_flow import template_hooks
 
-SUPPORTED = ("brew", "defaults", "files", "launchd", "mgmt", "npm", "templates", "uv")
+SUPPORTED = ("brew", "defaults", "fetch", "files", "launchd", "mgmt", "npm", "templates", "uv")
 
 Only = Dict[str, FrozenSet[str]]
 
@@ -391,6 +392,37 @@ class _Files:
         _restore_hooks(state, "files", stash["hooks"])
 
 
+class _Fetch:
+    """Entries by target path; records of unselected targets are set aside."""
+
+    def errors(self, raw, ctx):
+        return fetch_section.parse(raw)[1]
+
+    def unmatched(self, raw, names, ctx):
+        known = {canonical_path(t) for t in fetch_section.targets(raw)}
+        return {n for n in names if canonical_path(n) not in known}
+
+    def config(self, raw, names, ctx):
+        want = {canonical_path(n) for n in names}
+        return {k: v for k, v in _dict(raw).items() if canonical_path(str(k)) in want}
+
+    def split(self, state, view, ctx):
+        records = state.get("fetch")
+        if records is None:
+            return {}
+        if not isinstance(records, dict):
+            raise _bad_state("fetch")
+        return _split_paths(records, fetch_section.targets(view))
+
+    def hide(self, state, stash):
+        if stash:
+            state["fetch"] = {k: v for k, v in state["fetch"].items() if k not in stash}
+
+    def restore(self, state, stash):
+        if stash:
+            state["fetch"] = {**(state.get("fetch") or {}), **stash}
+
+
 class _Templates:
     def errors(self, raw, ctx):
         return templates_section.parse_templates(raw, *ctx.secrets_dir())[1]
@@ -603,6 +635,7 @@ class _Mgmt:
 _SECTIONS = {
     "brew": _Brew(),
     "defaults": _Defaults(),
+    "fetch": _Fetch(),
     "files": _Files(),
     "launchd": _Launchd(),
     "mgmt": _Mgmt(),

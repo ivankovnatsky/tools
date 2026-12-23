@@ -108,6 +108,7 @@ directory.
 | `brew` | a formula, cask, tap or `masApps` name |
 | `uv`, `npm` | a package name |
 | `files` | a target path (`~` allowed), or the `dir:` of a tree entry for the whole tree |
+| `fetch` | a target path (`~` allowed) |
 | `templates` | a template name |
 | `launchd` | an agent or daemon name, or its label |
 | `defaults` | a domain, in every scope that declares it |
