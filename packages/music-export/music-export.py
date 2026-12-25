@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 
-import os
 import subprocess
 import sys
 from datetime import datetime
@@ -8,10 +7,6 @@ from pathlib import Path
 
 import click
 
-
-DEFAULT_EXPORT_BASE = os.path.expanduser(
-    "~/Library/Mobile Documents/com~apple~CloudDocs/Data/Music"
-)
 
 APPLESCRIPT_TEMPLATE = """
 on run argv
@@ -63,8 +58,9 @@ def run_osascript(export_dir: str) -> int:
 @click.command()
 @click.option(
     "--output-dir",
-    default=os.environ.get("MUSIC_EXPORT_PATH", DEFAULT_EXPORT_BASE),
-    help="Base output directory (default: iCloud/Data/Music)",
+    envvar="MUSIC_EXPORT_PATH",
+    required=True,
+    help="Base output directory (default: $MUSIC_EXPORT_PATH)",
 )
 @click.option(
     "--date-dir",
@@ -73,7 +69,7 @@ def run_osascript(export_dir: str) -> int:
 )
 def main(output_dir, date_dir):
     """Export Apple Music library to XML."""
-    export_dir = Path(output_dir) / date_dir
+    export_dir = Path(output_dir).expanduser() / date_dir
     export_file = export_dir / "Library.xml"
 
     if export_file.exists():
