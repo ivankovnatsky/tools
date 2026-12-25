@@ -6,8 +6,6 @@ import sys
 
 import click
 
-DEFAULT_KEY = "75213+ivankovnatsky@users.noreply.github.com"
-
 
 def run(command: list[str]) -> None:
     result = subprocess.run(command)
@@ -15,13 +13,23 @@ def run(command: list[str]) -> None:
         sys.exit(result.returncode)
 
 
+def signing_key() -> str | None:
+    """git's user.signingKey, or None to let gpg pick its default key."""
+    result = subprocess.run(
+        ["git", "config", "--get", "user.signingKey"], stdout=subprocess.PIPE, text=True
+    )
+    if result.returncode > 1:
+        sys.exit(result.returncode)
+    return result.stdout.strip() or None
+
+
 def cache_passphrase() -> None:
+    key = signing_key()
     run(
         [
             "gpg",
             "--sign",
-            "--default-key",
-            DEFAULT_KEY,
+            *(["--default-key", key] if key else []),
             "-o",
             "/dev/null",
             "/dev/null",
