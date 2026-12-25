@@ -2,6 +2,7 @@
 
 import json
 import re
+from datetime import time
 from typing import Any, List, Mapping
 
 from tools.util import sh_quote
@@ -42,6 +43,28 @@ def serialize(fmt: str, data: Any, *, quote: bool = True) -> str:
     if fmt == "env":
         return to_env(data, quote=quote)
     raise SerializeError(f"unknown format {fmt!r} (expected one of {', '.join(FORMATS)})")
+
+
+def serialize_dump(data: Any) -> str:
+    """YAML for comparing two dumps: mapping order kept (deploy follows it), no line
+    wrapping, no anchors, TOML times tagged `!time`."""
+    import yaml
+
+    class Dumper(yaml.SafeDumper):
+        def ignore_aliases(self, _data):
+            return True
+
+    Dumper.add_representer(
+        time, lambda dumper, value: dumper.represent_scalar("!time", value.isoformat())
+    )
+    return yaml.dump(
+        data,
+        Dumper=Dumper,
+        sort_keys=False,
+        default_flow_style=False,
+        allow_unicode=True,
+        width=float("inf"),
+    )
 
 
 def _require_mapping(fmt: str, data: Any) -> Mapping:

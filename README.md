@@ -12,6 +12,7 @@ tools diff   [--config PATH]... [--scope SECTION]... [--only SECTION:NAME]...   
 tools deploy [--config PATH]... [--scope SECTION]... [--only SECTION:NAME]... [--approve] [--update]
 tools watch  --config PATH... [--scope SECTION]... [--only SECTION:NAME]... [--approve]   # see Watch
 tools validate CONFIG... [--platform darwin|linux] [--config-dir DIR]          # see Validate
+tools dump   [--config PATH]... [--machine NAME]                               # see Dump
 ```
 
 - `tools diff` shows what deploy would change and **exits 1 when changes are
@@ -96,6 +97,23 @@ the machine running it. It prints `ok` or `FAIL` with the
 errors per argument and exits 1 when any fails. Relative sources resolve
 against `--config-dir`, else the directory argument itself or the file's
 directory.
+
+### Dump
+
+`tools dump` prints a machine's merged config as YAML, with every `include:` and
+`--config` applied. Keys and lists keep their merge order, since deploy follows
+it. Placeholders (`${var}`, `${env:NAME}`, `${sops:NAME}`, `${sopsPath:NAME}`)
+stay as written, so no environment or sops value is printed; a value written in
+plain text in the config is. Files the config points at (`files` sources,
+template `file`) show as paths as written, not contents. Deploy resolves
+relative ones against the first `--config`, so moving that directory doesn't
+show in a dump. Compare a refactor before and after:
+
+```console
+tools dump --config . --machine my-mac > /tmp/before.yaml
+# refactor
+tools dump --config . --machine my-mac | diff /tmp/before.yaml -
+```
 
 ### Single items (`--only`)
 
@@ -234,7 +252,7 @@ A config _directory_ needs a `machines/` subdirectory with one
 the entry point inside the host's directory (both at once is an error). Only that
 file and its `include:` files are read; nothing else in the directory is.
 
-`--machine NAME` (on `deploy`, `diff`, `status`, `validate` and `watch`) loads
+`--machine NAME` (on `deploy`, `diff`, `dump`, `status`, `validate` and `watch`) loads
 `machines/NAME.yaml` (or `machines/NAME/default.yaml`) instead of the hostname's
 file, with sources still resolved against the config directory. Use it on a fresh machine whose hostname is not
 set yet: `sudo "$(command -v tools)" deploy --config . --machine my-mac`. A

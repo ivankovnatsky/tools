@@ -24,6 +24,7 @@ from tools.log import Color, log, set_verbose
 from tools.mgmt import config_path as mgmt_config_path
 from tools.mgmt import has_work as mgmt_has_work
 from tools.mgmt import install_mgmt, release_mgmt
+from tools.serialize import serialize_dump
 from tools.state import (
     ROOT_KEY,
     StateFileError,
@@ -113,11 +114,8 @@ def _resolve_config_dir(config_paths: list[str]) -> str:
     return os.path.abspath(os.path.dirname(first))
 
 
-def _load_merged_config(config_paths: list[str], sources: list | None = None) -> dict:
-    """Load and merge config from one or more paths.
-
-    Every config file and template file read is appended to `sources`.
-    """
+def _merge_config_files(config_paths: list[str], sources: list | None = None) -> dict:
+    """Merge the config paths, placeholders left as written; ConfigError names the bad path."""
     config: dict = {}
     for config_path in config_paths:
         try:
@@ -125,16 +123,22 @@ def _load_merged_config(config_paths: list[str], sources: list | None = None) ->
                 loaded = load_config_dir(config_path, sources)
             else:
                 loaded = load_config(config_path, loaded=sources)
-        except (
-            ConfigError,
-            FileNotFoundError,
-            NotADirectoryError,
-            TypeError,
-            ValueError,
-        ) as exc:
-            log(f"Config error in {config_path}: {exc}", Color.RED)
-            sys.exit(1)
+        except (ConfigError, OSError, TypeError, ValueError) as exc:
+            raise ConfigError(f"Config error in {config_path}: {exc}") from None
         config = deep_merge(config, loaded)
+    return config
+
+
+def _load_merged_config(config_paths: list[str], sources: list | None = None) -> dict:
+    """Load, merge and resolve config from one or more paths.
+
+    Every config file and template file read is appended to `sources`.
+    """
+    try:
+        config = _merge_config_files(config_paths, sources)
+    except ConfigError as exc:
+        log(str(exc), Color.RED)
+        sys.exit(1)
     for warning in rm_hook_warnings(config):
         log(f"Config warning: {warning}", Color.YELLOW)
     try:
@@ -1427,6 +1431,19 @@ def diff(config, scope, only):
 def plan(config, scope, only):
     """Alias for diff."""
     diff.callback(config, scope, only)
+
+
+@main.command()
+@click.option("--config", multiple=True, default=["."])
+@machine_option
+def dump(config):
+    """Print the merged config as YAML, placeholders unresolved (read-only)."""
+    try:
+        merged = _merge_config_files(list(config))
+    except ConfigError as exc:
+        # stderr: stdout is usually redirected to a file.
+        raise click.ClickException(str(exc)) from None
+    click.echo(serialize_dump(merged), nl=False)
 
 
 @main.command()
