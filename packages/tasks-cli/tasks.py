@@ -3,7 +3,7 @@
 
 Recursively scans `--root` for `*.md` files and parses multiple task
 formats simultaneously. By default it scans `root`, plus `archiveRoot` for
-archived tasks, from ~/.config/tasks-cli/config.json. With neither that nor
+archived tasks, from ~/.config/tools/tasks-cli.json. With neither that nor
 `--root`/`$TASKS_ROOT` the command errors out (it never scans cwd). Passing
 `--root` restricts scanning to that single directory (add `--archive-root`
 to also scan an archive).
@@ -33,7 +33,7 @@ from pathlib import Path
 
 import click
 
-CONFIG_PATH = Path.home() / ".config/tasks-cli/config.json"
+CONFIG_PATH = Path.home() / ".config/tools/tasks-cli.json"
 
 
 def load_config() -> dict:
@@ -532,7 +532,7 @@ def shared_options(f):
         default=None,
         help=(
             "Active-tasks root to scan recursively. Defaults to "
-            "root in ~/.config/tasks-cli/config.json."
+            "root in ~/.config/tools/tasks-cli.json."
         ),
     )(f)
     f = click.option(

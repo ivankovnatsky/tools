@@ -409,7 +409,7 @@ def info(name, daemon):
         raise SystemExit(1)
 
 
-CONFIG_PATH = Path.home() / ".config/launchd-mgmt/config.json"
+CONFIG_PATH = Path.home() / ".config/tools/launchd-mgmt.json"
 
 
 def default_label_prefix() -> Optional[str]:
@@ -481,7 +481,7 @@ def find_orphaned_plists(
 @click.option(
     "--label-prefix",
     help="Only touch labels under this prefix (default: labelPrefix in "
-    "~/.config/launchd-mgmt/config.json)",
+    "~/.config/tools/launchd-mgmt.json)",
 )
 @click.pass_context
 def clean(ctx, dry_run, label_prefix):

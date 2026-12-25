@@ -127,7 +127,7 @@ def resolve_tar(backend: str) -> str:
     sys.exit(1)
 
 
-CONFIG_PATH = Path.home() / ".config/backup-home/config.json"
+CONFIG_PATH = Path.home() / ".config/tools/backup-home.json"
 
 
 def load_config() -> dict:
@@ -457,7 +457,7 @@ def upload_miniserve(
     default=None,
     metavar="URL",
     help="miniserve URL (default: $MINISERVE_URL, else miniserveUrl in "
-    "~/.config/backup-home/config.json)",
+    "~/.config/tools/backup-home.json)",
 )
 def main(
     tar_backend,

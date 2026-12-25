@@ -2,7 +2,7 @@
 
 Used by the CLI to resolve a config path when the user invokes `rebuild`
 without an explicit argument, regardless of the current working directory.
-Set by $REBUILD_CONFIG_PATH, else "configPath" in ~/.config/rebuild/config.json;
+Set by $REBUILD_CONFIG_PATH, else "configPath" in ~/.config/tools/rebuild.json;
 `~` is expanded.
 """
 
@@ -11,7 +11,7 @@ import os
 import socket
 from pathlib import Path
 
-CONFIG_PATH = Path.home() / ".config/rebuild/config.json"
+CONFIG_PATH = Path.home() / ".config/tools/rebuild.json"
 
 
 def current_hostname():

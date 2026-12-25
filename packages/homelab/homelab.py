@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Manage homelab machines (power on/off, Wake-on-LAN, FileVault unlock).
 
-Machines come from ~/.config/homelab/config.json ($HOMELAB_CONFIG overrides):
+Machines come from ~/.config/tools/homelab.json ($HOMELAB_CONFIG overrides):
 
     {
       "server": "nas",
@@ -44,7 +44,7 @@ SKIP_AUTO_SHUTDOWN_FILE = "/tmp/skip-auto-shutdown"
 def load_config() -> dict:
     """Read the machines config, or exit with a usable message."""
     path = Path(
-        os.environ.get("HOMELAB_CONFIG") or Path.home() / ".config/homelab/config.json"
+        os.environ.get("HOMELAB_CONFIG") or Path.home() / ".config/tools/homelab.json"
     )
     try:
         cfg = json.loads(path.read_text())
