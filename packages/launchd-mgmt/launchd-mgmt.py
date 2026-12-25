@@ -6,6 +6,8 @@ Provides unified interface for managing launchd agents (user-level) and
 daemons (system-level) with filtering, health checking, and bulk operations.
 """
 
+import json
+import glob
 import os
 import plistlib
 import subprocess
@@ -407,10 +409,24 @@ def info(name, daemon):
         raise SystemExit(1)
 
 
+CONFIG_PATH = Path.home() / ".config/launchd-mgmt/config.json"
+
+
+def default_label_prefix() -> Optional[str]:
+    """ "labelPrefix" from the config file."""
+    try:
+        return json.loads(CONFIG_PATH.read_text()).get("labelPrefix")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, AttributeError) as exc:
+        raise click.ClickException(f"cannot read {CONFIG_PATH}: {exc}")
+
+
 def find_orphaned_plists(
+    label_prefix: str,
     pattern: Optional[str] = None,
 ) -> list[tuple[str, str, ServiceType]]:
-    """Find plist files whose nix store paths no longer exist.
+    """Find label_prefix.* plist files whose nix store paths no longer exist.
 
     Returns list of (label, plist_path, service_type) tuples.
     """
@@ -424,7 +440,9 @@ def find_orphaned_plists(
     for directory, svc_type in scan_dirs:
         if not directory.exists():
             continue
-        for plist_file in sorted(directory.glob("com.ivankovnatsky.*.plist")):
+        for plist_file in sorted(
+            directory.glob(f"{glob.escape(label_prefix)}.*.plist")
+        ):
             label = plist_file.stem
             if pattern and pattern not in label:
                 continue
@@ -460,11 +478,21 @@ def find_orphaned_plists(
 
 @cli.command()
 @click.option("--dry-run", is_flag=True, help="Show orphans without removing them")
+@click.option(
+    "--label-prefix",
+    help="Only touch labels under this prefix (default: labelPrefix in "
+    "~/.config/launchd-mgmt/config.json)",
+)
 @click.pass_context
-def clean(ctx, dry_run):
+def clean(ctx, dry_run, label_prefix):
     """Remove orphaned plists with broken nix store paths."""
     pattern = ctx.obj["pattern"]
-    orphans = find_orphaned_plists(pattern)
+    label_prefix = label_prefix or default_label_prefix()
+    if not label_prefix:
+        raise click.ClickException(
+            f"no label prefix: pass --label-prefix or set labelPrefix in {CONFIG_PATH}"
+        )
+    orphans = find_orphaned_plists(label_prefix, pattern)
 
     if not orphans:
         click.echo("No orphaned plists found.")
