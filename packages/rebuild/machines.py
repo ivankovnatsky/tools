@@ -1,19 +1,17 @@
-"""Hostname → nix-config path mapping.
+"""Default nix-config path.
 
 Used by the CLI to resolve a config path when the user invokes `rebuild`
 without an explicit argument, regardless of the current working directory.
-Paths may contain `~` which is expanded at lookup time.
+Set by $REBUILD_CONFIG_PATH, else "configPath" in ~/.config/rebuild/config.json;
+`~` is expanded.
 """
 
+import json
 import os
 import socket
+from pathlib import Path
 
-
-# Default for every host except those listed in OVERRIDES below.
-DEFAULT_PATH = "~/Sources/github.com/ivankovnatsky/nix-config"
-
-# Hosts whose nix-config does not live under $HOME/Sources.
-OVERRIDES = {}
+CONFIG_PATH = Path.home() / ".config/rebuild/config.json"
 
 
 def current_hostname():
@@ -21,6 +19,17 @@ def current_hostname():
 
 
 def resolve_config_path():
-    """Return nix-config path for the current host."""
-    path = OVERRIDES.get(current_hostname(), DEFAULT_PATH)
+    """Return nix-config path for the current host, or exit."""
+    path = os.environ.get("REBUILD_CONFIG_PATH")
+    if not path:
+        try:
+            path = json.loads(CONFIG_PATH.read_text()).get("configPath")
+        except FileNotFoundError:
+            path = None
+        except (OSError, ValueError, AttributeError) as exc:
+            raise SystemExit(f"cannot read {CONFIG_PATH}: {exc}")
+    if not path:
+        raise SystemExit(
+            f"no config path: pass it, set $REBUILD_CONFIG_PATH or {CONFIG_PATH}"
+        )
     return os.path.expanduser(path)
