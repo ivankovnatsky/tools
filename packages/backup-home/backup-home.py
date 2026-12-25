@@ -7,7 +7,7 @@ Primary backup script for Unix systems. Evolution journey:
    - Go: Native but couldn't match scp speeds (5-38MB/s vs 109MB/s native)
    - Rust: librclone bindings lacked Windows support
    - Python: Too slow for large backups
-3. Simplified to tar + ssh/scp with server machine as single upload source
+3. Simplified to tar + ssh/scp with one machine as single upload source
 
 This bash version remains the best solution for Unix due to native scp speeds.
 The Go version (github.com/ivankovnatsky/backup-home-go) exists for exploration
@@ -35,6 +35,7 @@ detection. Keep stderr going to the terminal for real-time visibility.
 """
 
 import click
+import json
 import os
 import platform
 import socket
@@ -104,7 +105,7 @@ def _tar_flavor(binary: str) -> str | None:
 def resolve_tar(backend: str) -> str:
     """Find a tar binary matching the requested backend, or exit.
 
-    2026-10-10, Example-MacBook: bsdtar 3.5.3 (libarchive 3.7.4) abandons the
+    2026-10-10: bsdtar 3.5.3 (libarchive 3.7.4) abandons the
     traversal at the first unreadable file — one SIP-protected CoreSpeech plist
     was enough — and exits 1 reporting only "non-fatal errors". That produced
     514,839 entries / 19.5 GiB against GNU tar 1.35's 702,355 / 66 GiB on the
@@ -126,11 +127,21 @@ def resolve_tar(backend: str) -> str:
     sys.exit(1)
 
 
-# Defaults
-DEFAULT_STORAGE_PATH = "/Volumes/External/Data"
-DEFAULT_MINISERVE_URL = "http://192.0.2.4:8080"
-# Must match miniserve's --upload-files on server (case-sensitive).
-UPLOAD_ROOT = "/Backup/Machines"
+CONFIG_PATH = Path.home() / ".config/backup-home/config.json"
+
+
+def load_config() -> dict:
+    """The optional config file: miniserveUrl, uploadRoot, storagePath."""
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(f"cannot read {CONFIG_PATH}: {exc}")
+    if not isinstance(cfg, dict):
+        raise click.ClickException(f"{CONFIG_PATH} is not a JSON object")
+    return cfg
+
 
 # These globs are bsdtar-flavoured but behave identically under GNU tar, whose
 # exclude defaults (--wildcards-match-slash, unanchored) make `**` and `*`
@@ -321,6 +332,7 @@ def _curl_auth_config(user: str, password: str) -> str:
 def upload_miniserve(
     archive_path: Path,
     url: str,
+    upload_root: str,
     hostname: str,
     home_parent_dir: str,
     user: str,
@@ -328,16 +340,16 @@ def upload_miniserve(
 ) -> bool:
     """Upload backup using curl to miniserve."""
     date_dir = datetime.now().strftime("%Y-%m-%d")
-    upload_path = f"{UPLOAD_ROOT}/{hostname}/{home_parent_dir}/{date_dir}"
+    upload_path = f"{upload_root}/{hostname}/{home_parent_dir}/{date_dir}"
 
     click.echo(f"Creating directory: {upload_path}")
 
     # Create directories
     auth = _curl_auth_config(user, password)
     for mkdir_path, mkdir_name in [
-        (UPLOAD_ROOT, hostname),
-        (f"{UPLOAD_ROOT}/{hostname}", home_parent_dir),
-        (f"{UPLOAD_ROOT}/{hostname}/{home_parent_dir}", date_dir),
+        (upload_root, hostname),
+        (f"{upload_root}/{hostname}", home_parent_dir),
+        (f"{upload_root}/{hostname}/{home_parent_dir}", date_dir),
     ]:
         subprocess.run(
             [
@@ -444,7 +456,8 @@ def upload_miniserve(
     type=str,
     default=None,
     metavar="URL",
-    help=f"Custom miniserve URL (default: {DEFAULT_MINISERVE_URL})",
+    help="miniserve URL (default: $MINISERVE_URL, else miniserveUrl in "
+    "~/.config/backup-home/config.json)",
 )
 def main(
     tar_backend,
@@ -456,18 +469,36 @@ def main(
     backup_path,
     miniserve,
 ):
+    cfg = load_config()
+    miniserve_url = (
+        miniserve or os.environ.get("MINISERVE_URL") or cfg.get("miniserveUrl")
+    )
+    # Must match miniserve's --upload-files (case-sensitive).
+    upload_root = str(cfg.get("uploadRoot") or "").rstrip("/")
+    if not skip_upload:
+        if not miniserve_url:
+            raise click.ClickException(
+                f"no miniserve URL: pass --miniserve, set $MINISERVE_URL or {CONFIG_PATH}"
+            )
+        if not upload_root:
+            raise click.ClickException(f"no uploadRoot in {CONFIG_PATH}")
+
     tar_binary = resolve_tar(tar_backend)
 
     # Get environment info
     user = os.environ.get("USER", os.getlogin())
     hostname = socket.gethostname()
     home_parent_dir = Path.home().parent.name
-    storage_path = os.environ.get("STORAGE_DATA_PATH", DEFAULT_STORAGE_PATH)
+    storage_path = os.environ.get("STORAGE_DATA_PATH") or cfg.get("storagePath")
 
     # Determine archive path
     if backup_path:
         archive_path = Path(backup_path)
-    elif Path(storage_path).is_dir() and os.access(storage_path, os.W_OK):
+    elif (
+        storage_path
+        and Path(storage_path).is_dir()
+        and os.access(storage_path, os.W_OK)
+    ):
         temp_dir = Path(storage_path) / "Tmp"
         temp_dir.mkdir(parents=True, exist_ok=True)
         archive_path = temp_dir / f"{user}.tar.gz"
@@ -505,7 +536,6 @@ def main(
         click.echo(f"Skipping upload, backup saved at: {archive_path}")
         sys.exit(0)
 
-    miniserve_url = miniserve if miniserve else DEFAULT_MINISERVE_URL
     miniserve_user = _read_secret("MINISERVE_USER")
     miniserve_pass = _read_secret("MINISERVE_PASS")
     if not miniserve_user or not miniserve_pass:
@@ -518,6 +548,7 @@ def main(
     success = upload_miniserve(
         archive_path,
         miniserve_url,
+        upload_root,
         hostname,
         home_parent_dir,
         miniserve_user,
