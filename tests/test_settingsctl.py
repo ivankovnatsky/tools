@@ -1119,6 +1119,99 @@ class HostKeysTest(HostCase):
                 self.assertEqual(len(errors), 1, errors)
 
 
+PADDED = b"Europe/Helsinki" + b" " * 241 + b"rest"
+
+
+class ZoneFileTest(HostCase):
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = os.path.join(tmp.name, "zone")
+        self.raw = {"timeZoneFile": self.path}
+        self.fake.zone, self.fake.matches = "Europe/Berlin", False
+
+    def write(self, data):
+        with open(self.path, "wb") as f:
+            f.write(data)
+
+    def test_sets_and_records_the_zone_in_the_file(self):
+        self.write(b"Europe/Helsinki\n")
+        state = {}
+        self.assertEqual(
+            self.diff(self.raw),
+            ["  ~ settings timezone set Europe/Helsinki (now 'Europe/Berlin')"],
+        )
+        self.assertTrue(self.install(self.raw, state=state))
+        self.assertEqual(self.fake.sets(), [["timezone", "set", "Europe/Helsinki"]])
+        self.assertEqual(
+            state["settingsctl"]["previous"],
+            {"timeZone": {"prior": "Europe/Berlin", "written": "Europe/Helsinki"}},
+        )
+
+    def test_unusable_file_fails_and_keeps_the_record(self):
+        record = {"timeZone": {"prior": "Etc/UTC", "written": "Europe/Berlin"}}
+        for data in (None, b"", b"not a zone\n", b"-x", b"../etc", b"\xff", b"A" * 300, PADDED):
+            with self.subTest(data=data):
+                if data is not None:
+                    self.write(data)
+                state = {"settingsctl": {"previous": {"timeZone": dict(record["timeZone"])}}}
+                rows = self.diff(self.raw, state=state)
+                self.assertEqual(len(rows), 1, rows)
+                self.assertTrue(rows[0].startswith("  ? timeZone: timeZoneFile "), rows)
+                self.assertNotIn("not a zone", rows[0])
+                self.assertFalse(self.install(self.raw, state=state))
+                self.assertEqual(self.fake.sets(), [])
+                self.assertEqual(state["settingsctl"]["previous"], record)
+
+    def test_unknown_zone_is_not_quoted(self):
+        self.write(b"Hunter2")
+
+        def run(cmd, env=None, cwd=None):
+            if cmd[2:4] == ["timezone", "get"]:
+                return 1, "", f"Error: unknown time zone '{cmd[4]}'"
+            return self.fake.run(cmd, env, cwd)
+
+        rows = self.diff(self.raw, run=run)
+        self.assertEqual(
+            rows,
+            [
+                "  ? timeZone: settings timezone get <zone>: "
+                f"Error: unknown time zone '<zone>' (from timeZoneFile {self.path})"
+            ],
+        )
+        with mock.patch.object(settingsctl, "log") as log:
+            self.assertFalse(self.install(self.raw, run=run))
+            self.install(self.raw, root=False, run=run)
+        self.assertNotIn("Hunter2", str(log.call_args_list))
+        self.assertEqual(self.fake.sets(), [])
+
+    def test_unusable_file_leaves_other_keys_working(self):
+        self.fake.names["hostName"] = "old"
+        self.assertFalse(self.install({**self.raw, "hostName": "new"}))
+        self.assertEqual(self.fake.sets(), [["hostname", "set", "--host-name", "new"]])
+
+    def test_moving_from_a_literal_zone_keeps_the_record(self):
+        self.write(b"Europe/Helsinki")
+        self.fake.matches = True
+        record = {"timeZone": {"prior": "Etc/UTC", "written": "Europe/Helsinki"}}
+        state = {"settingsctl": {"previous": {"timeZone": dict(record["timeZone"])}}}
+        self.assertTrue(self.install(self.raw, state=state))
+        self.assertEqual(self.fake.sets(), [])
+        self.assertEqual(state["settingsctl"]["previous"], record)
+
+    def test_config_errors(self):
+        self.assertEqual(settingsctl.parse(self.raw), (self.raw, []))
+        for raw in ({"timeZoneFile": "zone"}, {**self.raw, "timeZone": "Etc/UTC"}):
+            spec, errors = settingsctl.parse(raw)
+            self.assertEqual((spec, len(errors)), ({}, 1))
+
+    def test_user_run_only_reports(self):
+        self.write(b"Europe/Helsinki")
+        self.assertTrue(self.install(self.raw, root=False))
+        self.assertEqual(self.fake.sets(), [])
+
+
 class RestoreTest(HostCase):
     def prior(self, state):
         return state["settingsctl"]["previous"]

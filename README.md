@@ -1293,13 +1293,18 @@ settingsctl:
   localHostName: my-mac   # ... --local-host-name (Bonjour)
   computerName: My Mac    # ... --computer-name
   timeZone: Europe/Helsinki   # settings timezone set
+  # timeZoneFile: ${sopsPath:time-zone} # or: read the zone from a file
   sleep: { computer: never, display: 10, disk: never } # settings sleep set (pmset -a)
   remoteLogin: true       # settings remotelogin set on|off
 ```
 
 - Reads use `settings <cmd> get --json`. A time zone linked to the declared
   one in tzdata is not drift, since automatic
-  time zone may pick either. Remote Login is on when `com.openssh.sshd` is
+  time zone may pick either. `timeZoneFile` reads the zone name from a file,
+  such as a sops secret, instead of `timeZone` (setting both is an error). A
+  missing file or one without a zone name leaves the time zone alone and fails
+  that deploy. The zone itself still shows in diff and deploy output and in
+  tools' records. Remote Login is on when `com.openssh.sshd` is
   enabled and loaded, off when it is neither.
 - Host settings run in the sudo phase; root never runs the other keys. Without
   sudo, `deploy` and `diff` read them and print a note pointing at

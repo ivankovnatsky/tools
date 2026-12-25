@@ -17,6 +17,7 @@ Config shape::
       localHostName: my-mac                      # ... --local-host-name
       computerName: My Mac                       # ... --computer-name
       timeZone: Europe/Helsinki                  # settings timezone set
+      timeZoneFile: ~/.config/time-zone          # ... read from a file, instead of timeZone
       sleep: {computer: never, display: 10, disk: never}  # settings sleep set
       remoteLogin: true                          # settings remotelogin set on|off
 
@@ -64,6 +65,7 @@ fails when none has it.
 import json
 import os
 import pwd
+import re
 import shutil
 import sys
 from dataclasses import dataclass
@@ -81,10 +83,14 @@ NAME_KEYS = {
     "localHostName": "--local-host-name",
     "computerName": "--computer-name",
 }
-ROOT_KEYS = (*NAME_KEYS, "timeZone", "sleep", "remoteLogin")
+ZONE_FILE = "timeZoneFile"
+ZONE_ERROR = "timeZoneError"
+ROOT_KEYS = (*NAME_KEYS, "timeZone", ZONE_FILE, "sleep", "remoteLogin")
 USER_KEYS = LIST_KEYS + BOOL_KEYS + ("defaultBrowser",)
 KEYS = ("path",) + USER_KEYS + ROOT_KEYS
 SLEEP_KEYS = ("computer", "display", "disk")
+ZONE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*")
+ZONE_FILE_MAX = 255
 ROOT_HINT = "run sudo tools deploy --scope settingsctl"
 PREVIOUS = "previous"
 ROOT_IDS = (*NAME_KEYS, "timeZone", *(f"sleep.{n}" for n in SLEEP_KEYS), "remoteLogin")
@@ -129,6 +135,10 @@ def _value_error(key: str, value) -> Optional[str]:
     if key == "path":
         if not isinstance(value, str) or not os.path.isabs(os.path.expanduser(value)):
             return "must be an absolute path to the settings binary"
+        return None
+    if key == ZONE_FILE:
+        if not isinstance(value, str) or not os.path.isabs(os.path.expanduser(value)):
+            return "must be an absolute path to a file holding the time zone"
         return None
     if key == "sleep":
         if not isinstance(value, dict) or not value:
@@ -178,7 +188,39 @@ def parse(raw) -> Tuple[Dict, List[str]]:
             errors.append(f"{key}: {why}")
             continue
         spec[key] = raw[key]
+    if raw.get("timeZone") is not None and raw.get(ZONE_FILE) is not None:
+        errors.append(f"timeZone and {ZONE_FILE} are both set; use one")
     return ({} if errors else spec), errors
+
+
+def _read_zone(path: str) -> str:
+    """The zone name in path. Errors never quote the content."""
+    path = os.path.expanduser(path)
+    try:
+        if not os.path.isfile(path):
+            raise RuntimeError(f"{ZONE_FILE} {path} is missing or not a file")
+        with open(path, encoding="utf-8") as f:
+            text = f.read(ZONE_FILE_MAX + 1)
+    except OSError as e:
+        raise RuntimeError(f"cannot read {ZONE_FILE} {path}: {e.strerror or e}") from e
+    except UnicodeDecodeError as e:
+        raise RuntimeError(f"{ZONE_FILE} {path} does not hold a time zone name") from e
+    value = text.strip()
+    if len(text) > ZONE_FILE_MAX or not ZONE_NAME.fullmatch(value):
+        raise RuntimeError(f"{ZONE_FILE} {path} does not hold a time zone name")
+    return value
+
+
+def _load_zone(spec: Dict) -> Dict:
+    """spec with `timeZone` read from `timeZoneFile`: None when it cannot be read, so the
+    key still counts as declared and its records are kept."""
+    if ZONE_FILE not in spec:
+        return spec
+    try:
+        zone = _read_zone(spec[ZONE_FILE])
+    except RuntimeError as e:
+        return {**spec, "timeZone": None, ZONE_ERROR: str(e)}
+    return {**spec, "timeZone": zone}
 
 
 # --------------------------------------------------------------------------
@@ -308,7 +350,16 @@ def plan_root(
 
     def zone():
         want = spec["timeZone"]
-        current = runner.get("timezone", "get", want)
+        if want is None:
+            raise RuntimeError(spec[ZONE_ERROR])
+        try:
+            current = runner.get("timezone", "get", want)
+        except RuntimeError as e:
+            if ZONE_FILE not in spec:
+                raise
+            # The file may hold something other than a zone, so never quote it.
+            why = str(e).replace(want, "<zone>")
+            raise RuntimeError(f"{why} (from {ZONE_FILE} {spec[ZONE_FILE]})") from None
         if not current.get("matches"):
             cmd = ["timezone", "set", want]
             priors["timeZone"] = current.get("timeZone")
@@ -1044,6 +1095,7 @@ def diff_settingsctl(
     spec, errors = parse(raw)
     if errors:
         return [f"  ! {err}" for err in errors]
+    spec = _load_zone(spec)
     cli, looked = find_cli(spec, paths, root, which, executable)
     runner = Runner(cli, run or run_command, _env(root)) if cli else None
     has_root = any(k in spec for k in ROOT_KEYS)
@@ -1185,6 +1237,7 @@ def install_settingsctl(
         log(f"settingsctl: {err}", Color.RED)
     if errors:
         return False
+    spec = _load_zone(spec)
     has_root = any(k in spec for k in ROOT_KEYS)
     prev = previous(state)
     if root and not has_root and not prev:
