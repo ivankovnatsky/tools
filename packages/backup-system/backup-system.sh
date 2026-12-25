@@ -7,12 +7,15 @@
 
 set -euo pipefail
 
-# Storage path - can be overridden via environment variable
-STORAGE_DATA_PATH="${STORAGE_DATA_PATH:-/Volumes/External/Data}"
+# Directory with room for the archive; /tmp when unset.
+STORAGE_DATA_PATH="${STORAGE_DATA_PATH:-}"
+# Where the archive is copied: user@host:/directory
+BACKUP_SYSTEM_TARGET="${BACKUP_SYSTEM_TARGET:-}"
 
 # Check if running as root, if not re-exec with sudo
 if [[ $EUID -ne 0 ]]; then
-  exec sudo bash "$0" "$@"
+  exec sudo STORAGE_DATA_PATH="$STORAGE_DATA_PATH" \
+    BACKUP_SYSTEM_TARGET="$BACKUP_SYSTEM_TARGET" bash "$0" "$@"
 fi
 
 # Parse command line arguments
@@ -29,20 +32,29 @@ while [[ $# -gt 0 ]]; do
     CUSTOM_ARCHIVE_PATH="$2"
     shift 2
     ;;
+  --target)
+    BACKUP_SYSTEM_TARGET="$2"
+    shift 2
+    ;;
   *)
     echo "Unknown option: $1"
-    echo "Usage: backup-system [--skip-backup] [--backup-path <path>]"
+    echo "Usage: backup-system --target <user@host:/dir> [--skip-backup] [--backup-path <path>]"
     exit 1
     ;;
   esac
 done
+
+if [[ "$BACKUP_SYSTEM_TARGET" != ?*:/* ]]; then
+  echo "Error: pass --target user@host:/directory or set BACKUP_SYSTEM_TARGET" >&2
+  exit 1
+fi
 
 # Set archive path
 HOSTNAME=$(hostname)
 
 if [[ -n "$CUSTOM_ARCHIVE_PATH" ]]; then
   ARCHIVE_PATH="$CUSTOM_ARCHIVE_PATH"
-elif [[ -d "$STORAGE_DATA_PATH" ]] && [[ -w "$STORAGE_DATA_PATH" ]]; then
+elif [[ -n "$STORAGE_DATA_PATH" ]] && [[ -d "$STORAGE_DATA_PATH" ]] && [[ -w "$STORAGE_DATA_PATH" ]]; then
   TEMP_DIR="$STORAGE_DATA_PATH/Tmp"
   mkdir -p "$TEMP_DIR"
   ARCHIVE_PATH="$TEMP_DIR/system.tar.gz"
@@ -82,13 +94,11 @@ else
     pigz >"$ARCHIVE_PATH"
 fi
 
-export TARGET_MACHINE=192.0.2.6
 DATE_DIR=$(date +%Y-%m-%d)
-export DATE_DIR
+TARGET_HOST=${BACKUP_SYSTEM_TARGET%%:*}
+TARGET_DIR=${BACKUP_SYSTEM_TARGET#*:}/$HOSTNAME/system/$DATE_DIR
 
-# Always copy to desktop regardless of machine
-BACKUP_PATH=$STORAGE_DATA_PATH/Backup/Machines/
 # shellcheck disable=SC2029
-ssh "jane@$TARGET_MACHINE" "mkdir -p $BACKUP_PATH/$HOSTNAME/system/$DATE_DIR"
-scp "$ARCHIVE_PATH" jane@"$TARGET_MACHINE:$BACKUP_PATH/$HOSTNAME/system/$DATE_DIR/system.tar.gz"
+ssh "$TARGET_HOST" "mkdir -p $(printf %q "$TARGET_DIR")"
+scp "$ARCHIVE_PATH" "$TARGET_HOST:$TARGET_DIR/system.tar.gz"
 rm "$ARCHIVE_PATH"
