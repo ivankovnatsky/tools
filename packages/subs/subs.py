@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate SRT subtitle sidecars from media with Whisper on the local GPU.
 
-One CLI over both backends: openai-whisper (CUDA, desktop) and mlx-whisper (Apple
-GPU, server). It normalises audio with ffmpeg, runs the chosen engine with the
+One CLI over both backends: openai-whisper (CUDA, Linux) and mlx-whisper (Apple
+GPU, macOS). It normalises audio with ffmpeg, runs the chosen engine with the
 loop-resistant greedy decoding we settled on (beam_size 1, temperature 0,
 condition_on_previous_text off), strips the stray cold-open "The" cue, checks
 for a hallucination loop, and drops the result next to the media as a
@@ -34,7 +34,7 @@ MODELS = {
 
 
 def default_engine() -> str:
-    """server (Apple Silicon) -> mlx; everything else (desktop/Linux) -> openai."""
+    """macOS (Apple Silicon) -> mlx; everything else (Linux) -> openai."""
     return "mlx" if platform.system() == "Darwin" else "openai"
 
 
@@ -73,7 +73,7 @@ def extract_audio(src: Path, wav: Path, *, dry: bool) -> None:
 def openai_cmd(
     wav: Path, model: str, language: str, cond: bool, task: str, out: Path
 ) -> list[str]:
-    # desktop `whisper` wrapper forces `--device cuda --model large-v3`; the trailing
+    # The Linux `whisper` wrapper forces `--device cuda --model large-v3`; the trailing
     # flags override (argparse keeps the last value). Greedy = beam_size 1 + temp 0,
     # which reads far cleaner than the openai-whisper default (beam 5 + temperature
     # fallback ladder, whose high-temp retries produce lowercase run-ons).

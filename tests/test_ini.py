@@ -394,7 +394,7 @@ class KdeTest(Base):
         self.assertEqual(state, {})
 
     def test_kdeglobals_value_set_by_system_kdeglobals_needs_no_write(self):
-        # desktop, 2026-12-06: kwriteconfig6 on an absolute kdeglobals leaves a missing key
+        # 2026-12-06: kwriteconfig6 on an absolute kdeglobals leaves a missing key
         # out when the system kdeglobals already has that value.
         path = os.path.join(self.dir, "kdeglobals")
         self.kde.system["kdeglobals"] = {(("General",), "ColorScheme"): "BreezeDark"}

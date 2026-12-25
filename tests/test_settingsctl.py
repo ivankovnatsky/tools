@@ -8,7 +8,7 @@ from tools import cli, privilege
 from tools.config import TOP_LEVEL_KEYS
 from tools.user import settingsctl
 
-SERVER = {
+SPEC = {
     "fullDiskAccess": ["kitty", "Terminal"],
     "accessibility": ["Hammerspoon"],
     "loginItems": ["Hammerspoon", "LosslessSwitcher"],
@@ -154,8 +154,8 @@ class SettingsctlTest(SettingsctlCase):
             ["login", "add", "Hammerspoon"],
             ["login", "add", "LosslessSwitcher"],
         ]
-        self.assert_preview_matches(SERVER, {}, expected)
-        ok, commands = self._install(SERVER)
+        self.assert_preview_matches(SPEC, {}, expected)
+        ok, commands = self._install(SPEC)
         self.assertTrue(ok)
         self.assertEqual(commands, expected)
 
@@ -170,7 +170,7 @@ class SettingsctlTest(SettingsctlCase):
         self.grant("fullDiskAccess", "kitty", on=False)
         self.fake.login = ["Hammerspoon", "HandAdded"]
         self.assertEqual(
-            self.diff(SERVER),
+            self.diff(SPEC),
             [
                 "  + settings fulldiskaccess --enable kitty",
                 "  + settings accessibility enable Hammerspoon",
@@ -187,8 +187,8 @@ class SettingsctlTest(SettingsctlCase):
             }
         }
         self.fake.login = ["LosslessSwitcher", "Hammerspoon"]
-        self.assertEqual(self.diff(SERVER, state=state), [])
-        ok, commands = self._install(SERVER, state=state)
+        self.assertEqual(self.diff(SPEC, state=state), [])
+        ok, commands = self._install(SPEC, state=state)
         self.assertTrue(ok)
         self.assertEqual(commands, [])
         self.assertEqual(self.fake.calls, [["login", "list", "--json"]])
@@ -337,14 +337,14 @@ class SettingsctlTest(SettingsctlCase):
     def test_empty_list_is_rejected(self):
         for key in set(settingsctl.KEYS) - set(settingsctl.LIST_KEYS):
             with self.subTest(key=key):
-                raw = {**SERVER, key: []}
+                raw = {**SPEC, key: []}
                 self.assertEqual(len(settingsctl.diff_settingsctl(raw)), 1)
                 ok, commands = self._install(raw)
                 self.assertFalse(ok)
                 self.assertEqual(commands, [])
 
     def test_missing_binary(self):
-        self.assertFalse(settingsctl.install_settingsctl(SERVER, which=lambda _: None))
+        self.assertFalse(settingsctl.install_settingsctl(SPEC, which=lambda _: None))
 
     def test_user_runs_get_home_from_passwd_without_sudo_vars(self):
         entry = mock.Mock(pw_dir="/Users/me")
@@ -385,7 +385,7 @@ class ListRecordTest(SettingsctlCase):
 
     def test_records_granted_names(self):
         state = {}
-        ok, _ = self._install(SERVER, state=state)
+        ok, _ = self._install(SPEC, state=state)
         self.assertTrue(ok)
         self.assertEqual(
             state["settingsctl"],
@@ -401,7 +401,7 @@ class ListRecordTest(SettingsctlCase):
         self.grant("accessibility", "Hammerspoon", "Other")
         self.fake.login = ["LosslessSwitcher", "Hammerspoon"]
         state = {}
-        ok, commands = self._install(SERVER, state=state)
+        ok, commands = self._install(SPEC, state=state)
         self.assertTrue(ok)
         self.assertEqual(commands, [])
         self.assertEqual(state["settingsctl"]["accessibility"], ["Hammerspoon"])
@@ -1462,9 +1462,9 @@ class WiringTest(unittest.TestCase):
         self._deploy({}).assert_not_called()
 
     def test_deploy_runs_declared_section(self):
-        inst = self._deploy({"settingsctl": SERVER})
+        inst = self._deploy({"settingsctl": SPEC})
         inst.assert_called_once()
-        self.assertEqual(inst.call_args.args, (SERVER, None))
+        self.assertEqual(inst.call_args.args, (SPEC, None))
         self.assertIn("state", inst.call_args.kwargs)
 
     def test_deploy_runs_removed_section_with_records(self):
@@ -1487,9 +1487,9 @@ class WiringTest(unittest.TestCase):
             mock.patch.object(cli, "state_lock"),
             mock.patch.object(cli, "install_settingsctl", return_value=True) as inst,
         ):
-            self.assertTrue(cli._deploy({"settingsctl": SERVER}, "/tmp", root=True))
+            self.assertTrue(cli._deploy({"settingsctl": SPEC}, "/tmp", root=True))
             inst.assert_not_called()
-            raw = {**SERVER, "timeZone": "Etc/Linked"}
+            raw = {**SPEC, "timeZone": "Etc/Linked"}
             paths = {"uvBin": "/x"}
             self.assertTrue(cli._deploy({"settingsctl": raw, "paths": paths}, "/tmp", root=True))
             inst.assert_called_once_with(raw, paths, state={})

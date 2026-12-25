@@ -17,7 +17,7 @@ setUpModule = trash_fake.start
 tearDownModule = trash_fake.stop
 
 FISH = "/opt/homebrew/bin/fish"
-SERVER = {"jane": {"uid": 502, "shell": FISH}}
+SPEC = {"jane": {"uid": 502, "shell": FISH}}
 REAL_LEXISTS = os.path.lexists
 NOW = time.strptime("20261122-213000", "%Y%m%d-%H%M%S")
 
@@ -37,7 +37,7 @@ def getpwnam_of(*accounts):
 
 class ParseTest(unittest.TestCase):
     def test_valid(self):
-        self.assertEqual(users.parse(SERVER), (SERVER, []))
+        self.assertEqual(users.parse(SPEC), (SPEC, []))
         self.assertEqual(
             users.parse({"a": {"uid": 0, "shell": "/bin/sh"}}),
             ({"a": {"uid": 0, "shell": "/bin/sh"}}, []),
@@ -73,36 +73,36 @@ class PlanTest(unittest.TestCase):
         )
 
     def test_shell_differs(self):
-        todo, warnings, errors = self._plan(SERVER, account())
+        todo, warnings, errors = self._plan(SPEC, account())
         self.assertEqual(todo, [(f"  ~ jane: login shell /bin/zsh -> {FISH}", "jane", FISH)])
         self.assertEqual((warnings, errors), ([], []))
 
     def test_in_sync(self):
-        self.assertEqual(self._plan(SERVER, account(shell=FISH)), ([], [], []))
+        self.assertEqual(self._plan(SPEC, account(shell=FISH)), ([], [], []))
 
     def test_uid_mismatch_reports_and_skips_shell(self):
-        todo, warnings, errors = self._plan(SERVER, account(uid=501))
+        todo, warnings, errors = self._plan(SPEC, account(uid=501))
         self.assertEqual(todo, [])
         self.assertEqual(errors, [])
         self.assertIn("uid is 501, config says 502", warnings[0])
 
     def test_missing_user(self):
-        todo, _, errors = self._plan(SERVER)
+        todo, _, errors = self._plan(SPEC)
         self.assertEqual(todo, [])
         self.assertIn("no such user", errors[0])
 
     def test_shell_not_in_etc_shells(self):
-        todo, _, errors = self._plan(SERVER, account(), shells=("/bin/zsh",))
+        todo, _, errors = self._plan(SPEC, account(), shells=("/bin/zsh",))
         self.assertEqual(todo, [])
         self.assertIn("not listed in /etc/shells", errors[0])
 
     def test_shell_not_executable(self):
-        todo, _, errors = self._plan(SERVER, account(), shell_error="is not executable by jane")
+        todo, _, errors = self._plan(SPEC, account(), shell_error="is not executable by jane")
         self.assertEqual(todo, [])
         self.assertIn("is not executable by jane", errors[0])
 
     def test_shell_not_installed_warns_only(self):
-        todo, warnings, errors = self._plan(SERVER, account(), shell_error="missing")
+        todo, warnings, errors = self._plan(SPEC, account(), shell_error="missing")
         self.assertEqual((todo, errors), ([], []))
         self.assertIn("not installed yet", warnings[0])
 
@@ -132,12 +132,12 @@ class PlanTest(unittest.TestCase):
             self.assertIn(f"({hidden})", users._shell_error(link, other))
 
     def test_non_local_with_missing_shell_fails(self):
-        todo, warnings, errors = self._plan(SERVER, account(), shell_error="missing", local=None)
+        todo, warnings, errors = self._plan(SPEC, account(), shell_error="missing", local=None)
         self.assertEqual((todo, warnings), ([], []))
         self.assertIn("not a local account", errors[0])
 
     def test_not_local_account(self):
-        todo, _, errors = self._plan(SERVER, account(), local=None)
+        todo, _, errors = self._plan(SPEC, account(), local=None)
         self.assertEqual(todo, [])
         self.assertIn("not a local account", errors[0])
 
@@ -182,29 +182,29 @@ class InstallTest(unittest.TestCase):
         return ok, commands
 
     def test_root_sets_shell_with_dscl(self):
-        ok, commands = self._install(SERVER, account())
+        ok, commands = self._install(SPEC, account())
         self.assertTrue(ok)
         self.assertEqual(
             commands, [["/usr/bin/dscl", ".", "-create", "/Users/jane", "UserShell", FISH]]
         )
 
     def test_dscl_failure_fails(self):
-        ok, commands = self._install(SERVER, account(), rc=1)
+        ok, commands = self._install(SPEC, account(), rc=1)
         self.assertFalse(ok)
         self.assertEqual(len(commands), 1)
 
     def test_uid_mismatch_changes_nothing_and_passes(self):
-        self.assertEqual(self._install(SERVER, account(uid=501)), (True, []))
+        self.assertEqual(self._install(SPEC, account(uid=501)), (True, []))
 
     def test_missing_user_fails(self):
-        self.assertEqual(self._install(SERVER), (False, []))
+        self.assertEqual(self._install(SPEC), (False, []))
 
     def test_invalid_config_fails(self):
         self.assertEqual(self._install({"jane": {"uid": "x"}}, account()), (False, []))
 
     def test_user_only_notes(self):
         with mock.patch.object(users, "log") as log:
-            self.assertEqual(self._install(SERVER, account(), root=False), (True, []))
+            self.assertEqual(self._install(SPEC, account(), root=False), (True, []))
         self.assertIn("sudo tools deploy --scope users", log.call_args_list[0].args[0])
 
     def test_user_under_sudo_is_silent(self):
@@ -212,24 +212,24 @@ class InstallTest(unittest.TestCase):
             mock.patch.object(privilege, "UNDER_SUDO", True),
             mock.patch.object(users, "log") as log,
         ):
-            self.assertEqual(self._install(SERVER, account(), root=False), (True, []))
+            self.assertEqual(self._install(SPEC, account(), root=False), (True, []))
         log.assert_not_called()
 
     def test_other_platform_skips(self):
         with mock.patch.object(users.sys, "platform", "freebsd14"):
-            self.assertEqual(self._install(SERVER, account()), (True, []))
+            self.assertEqual(self._install(SPEC, account()), (True, []))
 
     def test_linux_dispatches(self):
         with (
             mock.patch.object(users.sys, "platform", "linux"),
             mock.patch("tools.user.users_linux.install_users", return_value=True) as inst,
         ):
-            self.assertEqual(self._install(SERVER, account()), (True, []))
-        inst.assert_called_once_with(SERVER, None, True, run=mock.ANY)
+            self.assertEqual(self._install(SPEC, account()), (True, []))
+        inst.assert_called_once_with(SPEC, None, True, run=mock.ANY)
 
     def test_diff(self):
         getpwnam = getpwnam_of(account(), account("bob", 600))
-        raw = {**SERVER, "bob": {"uid": 601, "shell": FISH}, "eve": {"uid": 1, "shell": FISH}}
+        raw = {**SPEC, "bob": {"uid": 601, "shell": FISH}, "eve": {"uid": 1, "shell": FISH}}
         rows = users.diff_users(raw, root=True, getpwnam=getpwnam)
         self.assertEqual(
             rows,
@@ -748,8 +748,8 @@ class WiringTest(unittest.TestCase):
         self._deploy({}, root=False).assert_not_called()
 
     def test_deploy_runs_declared_section(self):
-        self._deploy({"users": SERVER}, root=True).assert_called_once_with(SERVER, mock.ANY)
-        self._deploy({"users": SERVER}, root=False).assert_called_once_with(SERVER, None)
+        self._deploy({"users": SPEC}, root=True).assert_called_once_with(SPEC, mock.ANY)
+        self._deploy({"users": SPEC}, root=False).assert_called_once_with(SPEC, None)
 
     def test_root_deploy_runs_with_records_only(self):
         state = created_state(guest=GUEST_REC)
@@ -804,8 +804,8 @@ class WiringTest(unittest.TestCase):
 
     def test_root_diff_lists_section(self):
         with mock.patch.object(diff, "diff_users", return_value=["  ~ row"]) as d:
-            sections = diff._root_sections({"users": SERVER}, "/tmp", (), {})
-        d.assert_called_once_with(SERVER, mock.ANY)
+            sections = diff._root_sections({"users": SPEC}, "/tmp", (), {})
+        d.assert_called_once_with(SPEC, mock.ANY)
         self.assertIn(("users", ["  ~ row"]), sections)
 
 

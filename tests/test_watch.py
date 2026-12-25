@@ -413,7 +413,7 @@ class IsWatchedTest(unittest.TestCase):
 
 class TmuxTargetTest(unittest.TestCase):
     def test_window_is_matched_exactly(self):
-        self.assertEqual(watch.tmux_target("server"), "=server:=tools-watch")
+        self.assertEqual(watch.tmux_target("main"), "=main:=tools-watch")
 
 
 class WatchCommandTest(unittest.TestCase):

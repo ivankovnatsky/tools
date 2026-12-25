@@ -380,21 +380,21 @@ Notable keys:
   ```yaml
   files:
     - { source: etc/locale.gen, target: /etc/locale.gen, onChange: locale-gen }
-    - source: etc/sysctl.d/90-desktop.conf
-      target: /etc/sysctl.d/90-desktop.conf
+    - source: etc/sysctl.d/90-local.conf
+      target: /etc/sysctl.d/90-local.conf
       onChange: sysctl --system
-    - source: etc/udev/rules.d/90-desktop.rules
-      target: /etc/udev/rules.d/90-desktop.rules
+    - source: etc/udev/rules.d/90-local.rules
+      target: /etc/udev/rules.d/90-local.rules
       check: udevadm verify %s
       onChange: udevadm control --reload && udevadm trigger
-    - source: etc/sysusers.d/desktop.conf
-      target: /etc/sysusers.d/desktop.conf
+    - source: etc/sysusers.d/local.conf
+      target: /etc/sysusers.d/local.conf
       onChange: systemd-sysusers
-    - source: etc/tmpfiles.d/desktop.conf
-      target: /etc/tmpfiles.d/desktop.conf
-      onChange: systemd-tmpfiles --create /etc/tmpfiles.d/desktop.conf
-    - source: etc/ssh/sshd_config.d/desktop.conf
-      target: /etc/ssh/sshd_config.d/desktop.conf
+    - source: etc/tmpfiles.d/local.conf
+      target: /etc/tmpfiles.d/local.conf
+      onChange: systemd-tmpfiles --create /etc/tmpfiles.d/local.conf
+    - source: etc/ssh/sshd_config.d/local.conf
+      target: /etc/ssh/sshd_config.d/local.conf
       check: sshd -t -f %s
       onChange: systemctl try-reload-or-restart sshd
   ```
@@ -1699,7 +1699,7 @@ ini:
   plasma-manager.
 - A key missing from `$XDG_CONFIG_HOME/kdeglobals` whose system `kdeglobals`
   value already matches is left as is and not tracked: `kwriteconfig6` would
-  not write it anyway (checked on desktop).
+  not write it anyway (checked on Plasma 6).
 - Deleting a `$XDG_CONFIG_HOME/kdeglobals` key that the system `kdeglobals`
   also sets leaves `key[$d]` in your file (KConfig's way to delete over a
   default), which hides the system value too.
@@ -1785,7 +1785,7 @@ module builds it, and deploy runs:
   config is still checked in every run.
 
 State keeps one record per service and per NextDNS profile (`mgmt`: label
--> fingerprint of the package input, e.g. `"nextdns server": "sha256:..."`; arr:
+-> fingerprint of the package input, e.g. `"nextdns home": "sha256:..."`; arr:
 the salted hash above), written when its sync succeeds. A record
 whose service or profile is no longer in config shows as `~ forget` in
 `tools diff` and is dropped on deploy; nothing is removed from the service

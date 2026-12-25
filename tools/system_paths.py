@@ -54,7 +54,7 @@ _LINUX = {
 }
 
 # NixOS variant of Linux: stable system-profile paths, no per-build
-# hash baked in. Only what desktop uses today; dropped when it leaves NixOS.
+# hash baked in. Only the paths in use.
 _NIXOS = {
     "git": "/run/current-system/sw/bin/git",
     "curl": "/run/current-system/sw/bin/curl",

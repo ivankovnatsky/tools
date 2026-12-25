@@ -47,7 +47,7 @@ SERVICES = ("arr", "beszel", "forgejo", "jellyfin", "nextdns", "syncthing")
 
 
 def server_config():
-    """The shape tools-config's server machine uses (values made up)."""
+    """The shape a server's machine file uses (values made up)."""
     return {
         "arr": {
             "radarr": {
@@ -119,10 +119,13 @@ def server_config():
                     "profileFile": "templates/nextdns-profile.json",
                     "apiKeyFile": "/s/nextdns",
                     "profileIdFile": "/s/pro-id",
-                    "vars": {"miniIp": "192.0.2.4"},
+                    "vars": {"serverIp": "192.0.2.10"},
                     "varsFiles": {"externalDomain": "/s/domain"},
                 },
-                "desktop": {"profileFile": "templates/nextdns-profile.json", "apiKeyFile": "/s/nextdns"},
+                "laptop": {
+                    "profileFile": "templates/nextdns-profile.json",
+                    "apiKeyFile": "/s/nextdns",
+                },
             }
         },
         "syncthing": {
@@ -130,8 +133,8 @@ def server_config():
             "configDir": "~/Library/Application Support/Syncthing",
             "localDeviceName": "server",
             "deviceDefinitionsFile": "/s/devices",
-            "devices": ["server", "desktop"],
-            "folders": {"Notes": {"path": "~/Notes", "devices": ["server", "desktop"]}},
+            "devices": ["server", "laptop"],
+            "folders": {"Notes": {"path": "~/Notes", "devices": ["server", "laptop"]}},
             "restart": False,
         },
     }
@@ -154,7 +157,7 @@ class PlanTest(unittest.TestCase):
         jobs = self.jobs(server_config())
         self.assertEqual(
             sorted(jobs),
-            ["arr", "beszel", "forgejo", "jellyfin", "nextdns desktop", "nextdns pro", "syncthing"],
+            ["arr", "beszel", "forgejo", "jellyfin", "nextdns laptop", "nextdns pro", "syncthing"],
         )
 
         arr = jobs["arr"].payload
@@ -200,9 +203,9 @@ class PlanTest(unittest.TestCase):
             pro.argv,
             ["update", "--name", "pro", "--profile-file", "/cfg/templates/nextdns-profile.json"]
             + ["--api-key-file", "/s/nextdns", "--profile-id-file", "/s/pro-id"]
-            + ["--var", "miniIp=192.0.2.4", "--var-file", "externalDomain=/s/domain"],
+            + ["--var", "serverIp=192.0.2.10", "--var-file", "externalDomain=/s/domain"],
         )
-        self.assertNotIn("--profile-id-file", jobs["nextdns desktop"].argv)
+        self.assertNotIn("--profile-id-file", jobs["nextdns laptop"].argv)
 
         st = jobs["syncthing"]
         self.assertEqual(
@@ -211,7 +214,7 @@ class PlanTest(unittest.TestCase):
             + [f"{self.home}/Library/Application Support/Syncthing/config.xml"],
         )
         self.assertEqual(st.payload["deviceDefinitionsFile"], "/s/devices")
-        self.assertEqual(st.payload["devices"], ["server", "desktop"])
+        self.assertEqual(st.payload["devices"], ["server", "laptop"])
         self.assertEqual(st.payload["folders"]["Notes"]["path"], "~/Notes")
 
     def test_syncthing_restart_flag(self):
@@ -396,7 +399,7 @@ class RunTest(unittest.TestCase):
         self.assertTrue(mgmt.install_mgmt(server_config(), "/cfg", state))
         self.assertEqual(
             list(state["mgmt"]),
-            ["arr", "beszel", "forgejo", "jellyfin", "nextdns pro", "nextdns desktop", "syncthing"],
+            ["arr", "beszel", "forgejo", "jellyfin", "nextdns pro", "nextdns laptop", "syncthing"],
         )
         arr = self.calls("arr")
         self.assertEqual(len(arr), 1)
@@ -537,11 +540,11 @@ class StateTest(unittest.TestCase):
         applied = state["mgmt"]
         self.assertEqual(len({*applied.values()}), 7)
         config = server_config()
-        config["nextdns"]["profiles"]["desktop"]["vars"] = {"x": "changed"}
+        config["nextdns"]["profiles"]["laptop"]["vars"] = {"x": "changed"}
         before = dict(applied)
         self.install(config, state)
         changed = {k for k, v in state["mgmt"].items() if before[k] != v}
-        self.assertEqual(changed, {"nextdns desktop"})
+        self.assertEqual(changed, {"nextdns laptop"})
 
     def runs(self, service):
         """(dry runs, real runs) of a service's package."""
@@ -740,35 +743,35 @@ class StateTest(unittest.TestCase):
         self.install(server_config(), state)
         config = server_config()
         del config["forgejo"]
-        del config["nextdns"]["profiles"]["desktop"]
+        del config["nextdns"]["profiles"]["laptop"]
         with mock.patch.dict(os.environ, {"FAKE_EXIT_JELLYFIN": "10"}):
             rows = dict(mgmt.diff_mgmt(config, "/cfg", state))
         forget = [f"    ~ forget ({mgmt.FORGET})"]
         self.assertEqual(rows["forgejo"], forget)
-        self.assertEqual(rows["nextdns desktop"], forget)
+        self.assertEqual(rows["nextdns laptop"], forget)
         self.assertEqual(rows["arr"], ["    ~ run (a *File it names cannot be read)"])
         self.assertEqual(len(rows), 4)
         forgejo_calls = len(self.calls("forgejo"))
         ok, logged = self.install(config, state)
         self.assertTrue(ok)
         self.assertIn("mgmt: forget forgejo", logged)
-        self.assertIn("mgmt: forget nextdns desktop", logged)
+        self.assertIn("mgmt: forget nextdns laptop", logged)
         self.assertNotIn("forgejo", state["mgmt"])
-        self.assertNotIn("nextdns desktop", state["mgmt"])
+        self.assertNotIn("nextdns laptop", state["mgmt"])
         self.assertIn("nextdns pro", state["mgmt"])
         self.assertEqual(len(self.calls("forgejo")), forgejo_calls)
 
     def test_service_with_config_errors_keeps_its_records(self):
-        state = {"mgmt": {"jellyfin": "j", "nextdns desktop": "n"}}
-        config = {"jellyfin": {"apiKey": "x"}, "nextdns": {"profiles": {"desktop": {}}}}
+        state = {"mgmt": {"jellyfin": "j", "nextdns laptop": "n"}}
+        config = {"jellyfin": {"apiKey": "x"}, "nextdns": {"profiles": {"laptop": {}}}}
         self.assertEqual(
             {k for k, rows in mgmt.diff_mgmt(config, "/cfg", state) if "forget" in rows[0]},
             set(),
         )
         self.install(config, state)
-        self.assertEqual(state["mgmt"], {"jellyfin": "j", "nextdns desktop": "n"})
+        self.assertEqual(state["mgmt"], {"jellyfin": "j", "nextdns laptop": "n"})
         self.install(["x"], state)
-        self.assertEqual(state["mgmt"], {"jellyfin": "j", "nextdns desktop": "n"})
+        self.assertEqual(state["mgmt"], {"jellyfin": "j", "nextdns laptop": "n"})
 
     def test_only_selected_service_keeps_its_records_unrun(self):
         state = {"mgmt": {"jellyfin": "j"}}
@@ -781,7 +784,7 @@ class StateTest(unittest.TestCase):
         self.assertIn("mgmt.nextdns.profiles must be a mapping", errors["mgmt"][0])
 
     def test_malformed_section_or_profiles_keep_records(self):
-        recorded = {"jellyfin": "j", "nextdns desktop": "n"}
+        recorded = {"jellyfin": "j", "nextdns laptop": "n"}
         for config in ([], False, {"nextdns": {"profiles": []}, "jellyfin": {"apiKey": "x"}}):
             with self.subTest(config=config):
                 state = {"mgmt": dict(recorded)}
