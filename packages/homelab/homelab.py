@@ -1,5 +1,27 @@
 #!/usr/bin/env python3
-"""Manage homelab machines (power on/off, Wake-on-LAN, FileVault unlock)."""
+"""Manage homelab machines (power on/off, Wake-on-LAN, FileVault unlock).
+
+Machines come from ~/.config/homelab/config.json ($HOMELAB_CONFIG overrides):
+
+    {
+      "server": "nas",
+      "wake": "desktop",
+      "broadcast": ["192.0.2.255"],
+      "gatusPort": 8080,
+      "machines": {
+        "nas": {"ip": "192.0.2.10", "user": "jane"},
+        "desktop": {
+          "ip": "192.0.2.11",
+          "user": "jane",
+          "mac": "00:00:5e:00:53:01",
+          "powerOff": "sudo poweroff"
+        }
+      }
+    }
+
+"server" is the FileVault Mac that serves DNS and Gatus: `on` unlocks it, and it
+is the default for `off`. "wake" is the default for `wol`.
+"""
 
 import json
 import os
@@ -8,33 +30,53 @@ import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
 
 import click
-
-MACHINES = {
-    "desktop": {
-        "ip": "192.0.2.6",
-        "mac": "00:00:5e:00:53:01",
-        "user": "jane",
-    },
-    "server": {
-        "ip": "192.0.2.4",
-        "mac": None,
-        "user": "jane",
-    },
-}
-
-SERVER_IP = MACHINES["server"]["ip"]
-SERVER_USER = MACHINES["server"]["user"]
-DESKTOP_IP = MACHINES["desktop"]["ip"]
-GATUS_PORT = 8086
-DESKTOP_MAC = MACHINES["desktop"]["mac"]
 
 RETRY_INTERVAL = 2  # seconds between retries
 SERVICE_CHECK_TIMEOUT = 60  # max seconds to wait for services
 SSH_TIMEOUT = 10  # seconds for SSH connection timeout
 MAX_UNLOCK_ATTEMPTS = 3  # max FileVault unlock attempts
 SKIP_AUTO_SHUTDOWN_FILE = "/tmp/skip-auto-shutdown"
+
+
+def load_config() -> dict:
+    """Read the machines config, or exit with a usable message."""
+    path = Path(
+        os.environ.get("HOMELAB_CONFIG") or Path.home() / ".config/homelab/config.json"
+    )
+    try:
+        cfg = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(f"cannot read homelab config {path}: {exc}")
+    machines = cfg.get("machines") if isinstance(cfg, dict) else None
+    if not isinstance(machines, dict) or not machines:
+        raise click.ClickException(f"no machines in homelab config {path}")
+    for name, info in machines.items():
+        if not isinstance(info, dict) or not info.get("ip") or not info.get("user"):
+            raise click.ClickException(f"{path}: machine '{name}' needs ip and user")
+    return cfg
+
+
+def find_machine(cfg: dict, name: str | None, default_key: str) -> tuple[str, dict]:
+    """The named machine, or the one the config's ``default_key`` points at."""
+    wanted = name or cfg.get(default_key)
+    if not wanted:
+        raise click.ClickException(
+            f"name a machine, or set '{default_key}' in the homelab config"
+        )
+    for known, info in cfg["machines"].items():
+        if known.lower() == wanted.lower():
+            return known, info
+    raise click.ClickException(
+        f"unknown machine '{wanted}', known: {', '.join(cfg['machines'])}"
+    )
+
+
+def server(cfg: dict) -> dict:
+    """The machine the config's "server" key names."""
+    return find_machine(cfg, None, "server")[1]
 
 
 def send_wol_packet(
@@ -46,7 +88,7 @@ def send_wol_packet(
         raise ValueError(f"Invalid MAC address: {mac}")
     packet = bytes.fromhex("F" * 12 + clean_mac * 16)
 
-    targets = broadcast_ips or ["192.0.2.255", "255.255.255.255"]
+    targets = broadcast_ips or ["255.255.255.255"]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         for target in targets:
@@ -86,8 +128,8 @@ def is_ssh_accessible(user: str, ip: str, timeout: int = 3) -> bool:
 
 def ssh_run(
     command: str,
-    ip: str = SERVER_IP,
-    user: str = SERVER_USER,
+    ip: str,
+    user: str,
     timeout: int = SSH_TIMEOUT,
     batch_mode: bool = False,
     capture_output: bool = False,
@@ -107,13 +149,19 @@ def ssh_run(
     )
 
 
-SERVICES_TO_CHECK = [
-    ("DNS", f"dig @{SERVER_IP} google.com +short +timeout=2"),
-    (
-        "Gatus",
-        f"curl -s -o /dev/null -w '%{{http_code}}' --connect-timeout 2 http://{SERVER_IP}:{GATUS_PORT}",
-    ),
-]
+def services_to_check(cfg: dict) -> list[tuple[str, str]]:
+    """The (name, command) checks for the server's DNS and, when set, Gatus."""
+    ip = server(cfg)["ip"]
+    checks = [("DNS", f"dig @{ip} example.com +short +timeout=2")]
+    if cfg.get("gatusPort"):
+        checks.append(
+            (
+                "Gatus",
+                "curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 "
+                f"http://{ip}:{cfg['gatusPort']}",
+            )
+        )
+    return checks
 
 
 def read_tty(prompt: str) -> str:
@@ -127,9 +175,9 @@ def read_tty(prompt: str) -> str:
         return input(prompt).strip()
 
 
-def print_gatus_status() -> None:
-    """Print the latest result of every Gatus endpoint on server."""
-    url = f"http://{SERVER_IP}:{GATUS_PORT}/api/v1/endpoints/statuses"
+def print_gatus_status(ip: str, port: int) -> None:
+    """Print the latest result of every Gatus endpoint on the server."""
+    url = f"http://{ip}:{port}/api/v1/endpoints/statuses"
     try:
         with urllib.request.urlopen(url, timeout=5) as resp:
             endpoints = json.load(resp)
@@ -157,15 +205,16 @@ def check_service(name: str, command: str) -> bool:
     return result.returncode == 0
 
 
-def wait_for_services() -> bool:
-    """Wait for all Server services to be ready."""
+def wait_for_services(cfg: dict) -> bool:
+    """Wait for all server services to be ready."""
     click.echo("Waiting for services to come up...")
     start_time = time.time()
     ready_services: set[str] = set()
+    services = services_to_check(cfg)
 
     while time.time() - start_time < SERVICE_CHECK_TIMEOUT:
         pending = []
-        for name, command in SERVICES_TO_CHECK:
+        for name, command in services:
             if name in ready_services:
                 continue
             if check_service(name, command):
@@ -198,19 +247,23 @@ def wait_for_host(ip: str, timeout: int = 60, interval: int = 2) -> bool:
     return False
 
 
-def is_filevault_locked() -> bool:
-    """Check if Server is still in FileVault lock state."""
-    result = ssh_run("echo ok", timeout=5, batch_mode=True, capture_output=True)
+def is_filevault_locked(ip: str, user: str) -> bool:
+    """Check if the server is still in FileVault lock state."""
+    result = ssh_run(
+        "echo ok", ip, user, timeout=5, batch_mode=True, capture_output=True
+    )
     if result.returncode == 0:
         return False
     combined = result.stdout + result.stderr
     return "locked" in combined.lower()
 
 
-def power_on_server() -> int:
-    """Unlock and connect to Server."""
-    if not wait_for_host(SERVER_IP, timeout=30):
-        click.echo(f"Error: Server ({SERVER_IP}) is unreachable on network.")
+def power_on_server(cfg: dict) -> int:
+    """Unlock and connect to the server."""
+    name, info = find_machine(cfg, None, "server")
+    ip, user = info["ip"], info["user"]
+    if not wait_for_host(ip, timeout=30):
+        click.echo(f"Error: {name} ({ip}) is unreachable on network.")
         return 1
 
     for attempt in range(1, MAX_UNLOCK_ATTEMPTS + 1):
@@ -219,12 +272,12 @@ def power_on_server() -> int:
                 f"\nRetrying unlock... (attempt {attempt}/{MAX_UNLOCK_ATTEMPTS})"
             )
         else:
-            click.echo(f"Attempting to unlock Server at {SERVER_IP}...")
+            click.echo(f"Attempting to unlock {name} at {ip}...")
 
-        ssh_run("echo 'Connected'")
+        ssh_run("echo 'Connected'", ip, user)
         time.sleep(2)
 
-        if not is_filevault_locked():
+        if not is_filevault_locked(ip, user):
             break
 
         click.echo("Unlock failed (wrong password?).")
@@ -232,19 +285,21 @@ def power_on_server() -> int:
         click.echo(f"Failed to unlock after {MAX_UNLOCK_ATTEMPTS} attempts.")
         return 1
 
-    click.echo("Waiting for Server to boot...")
+    click.echo(f"Waiting for {name} to boot...")
     time.sleep(RETRY_INTERVAL)
 
     attempt = 1
     while True:
-        result = ssh_run("echo 'Connected'", batch_mode=True, capture_output=True)
+        result = ssh_run(
+            "echo 'Connected'", ip, user, batch_mode=True, capture_output=True
+        )
         if result.returncode == 0:
             break
         click.echo(f"Waiting for SSH... (attempt {attempt})")
         time.sleep(RETRY_INTERVAL)
         attempt += 1
 
-    click.echo("Server is now unlocked and accessible.")
+    click.echo(f"{name} is now unlocked and accessible.")
 
     response = read_tty("Open Screen Sharing? [Y/n] ")
     if response.lower() not in ("n", "no"):
@@ -255,7 +310,7 @@ def power_on_server() -> int:
                 f"""
                 tell application "Screen Sharing"
                     activate
-                    open location "vnc://{SERVER_USER}@{SERVER_IP}"
+                    open location "vnc://{user}@{ip}"
                 end tell
 
                 delay 2
@@ -273,39 +328,29 @@ def power_on_server() -> int:
     else:
         click.echo("Skipping Screen Sharing.")
 
-    read_tty("Press Enter after unlocking Server via Screen Sharing... ")
-    subprocess.run(["dns", SERVER_IP], check=False)
+    read_tty(f"Press Enter after unlocking {name} via Screen Sharing... ")
+    subprocess.run(["dns", ip], check=False)
 
-    wait_for_services()
+    wait_for_services(cfg)
 
-    click.echo("\nMonitor status:")
-    print_gatus_status()
+    if cfg.get("gatusPort"):
+        click.echo("\nMonitor status:")
+        print_gatus_status(ip, cfg["gatusPort"])
     return 0
 
 
-def power_off_machine(target: str) -> int:
-    """Power off a homelab machine (server or desktop)."""
-    machine_info = MACHINES.get(target.lower())
-    if not machine_info:
-        click.echo(
-            f"Unknown machine '{target}'. Available: {', '.join(MACHINES.keys())}"
-        )
-        return 1
+def power_off_machine(cfg: dict, target: str | None) -> int:
+    """Power off a homelab machine."""
+    name, info = find_machine(cfg, target, "server")
+    ip = info["ip"]
 
-    ip = machine_info["ip"]
-    user = machine_info["user"]
-
-    if target.lower() == "server":
-        click.echo("Clearing local DNS settings before shutting down Server...")
+    if name.lower() == str(cfg.get("server", "")).lower():
+        click.echo(f"Clearing local DNS settings before shutting down {name}...")
         subprocess.run(["dns", "clear"], check=False)
 
-    click.echo(f"Shutting down {target} at {ip}...")
-    ssh_run(
-        "sudo poweroff" if target.lower() == "desktop" else "sudo shutdown -h now",
-        ip=ip,
-        user=user,
-    )
-    click.echo(f"{target} shutdown initiated.")
+    click.echo(f"Shutting down {name} at {ip}...")
+    ssh_run(info.get("powerOff", "sudo shutdown -h now"), ip, info["user"])
+    click.echo(f"{name} shutdown initiated.")
     return 0
 
 
@@ -318,11 +363,7 @@ def main(ctx: click.Context) -> None:
 
 
 @main.command()
-@click.argument(
-    "machine",
-    default="desktop",
-    type=click.Choice(list(MACHINES.keys()), case_sensitive=False),
-)
+@click.argument("machine", required=False)
 @click.option("--mac", default=None, help="Custom MAC address to send packet to.")
 @click.option(
     "--broadcast", "-b", multiple=True, help="Broadcast IP addresses to send packet to."
@@ -338,10 +379,15 @@ def main(ctx: click.Context) -> None:
     help="Timeout in seconds when waiting for host.",
 )
 def wol(
-    machine: str, mac: str | None, broadcast: tuple[str, ...], wait: bool, timeout: int
+    machine: str | None,
+    mac: str | None,
+    broadcast: tuple[str, ...],
+    wait: bool,
+    timeout: int,
 ) -> None:
-    """Send Wake-on-LAN magic packet to wake a machine."""
-    m_info = MACHINES.get(machine.lower(), {})
+    """Send Wake-on-LAN magic packet to wake a machine (default: "wake")."""
+    cfg = load_config()
+    machine, m_info = find_machine(cfg, machine, "wake")
     target_mac = mac or m_info.get("mac")
     target_ip = m_info.get("ip")
 
@@ -350,7 +396,7 @@ def wol(
         sys.exit(1)
 
     click.echo(f"Sending WoL magic packet to {machine} ({target_mac})...")
-    send_wol_packet(target_mac, list(broadcast) if broadcast else None)
+    send_wol_packet(target_mac, list(broadcast) or cfg.get("broadcast"))
     click.echo("✓ Magic packet broadcasted.")
 
     if wait and target_ip:
@@ -367,8 +413,9 @@ def wol(
 @main.command()
 def status() -> None:
     """Show live status of all homelab machines."""
+    machines = load_config()["machines"]
     click.echo("Homelab Machines Status:")
-    for name, info in MACHINES.items():
+    for name, info in machines.items():
         ip = info["ip"]
         user = info["user"]
         mac_str = f" ({info['mac']})" if info.get("mac") else ""
@@ -383,19 +430,15 @@ def status() -> None:
 
 @main.command()
 def on() -> None:
-    """Power on and unlock Server."""
-    sys.exit(power_on_server())
+    """Power on and unlock the server."""
+    sys.exit(power_on_server(load_config()))
 
 
 @main.command()
-@click.argument(
-    "machine",
-    default="server",
-    type=click.Choice(list(MACHINES.keys()), case_sensitive=False),
-)
-def off(machine: str) -> None:
-    """Power off a machine (default: server)."""
-    sys.exit(power_off_machine(machine))
+@click.argument("machine", required=False)
+def off(machine: str | None) -> None:
+    """Power off a machine (default: "server")."""
+    sys.exit(power_off_machine(load_config(), machine))
 
 
 @main.command()
