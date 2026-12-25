@@ -2,12 +2,9 @@
 """Table view of markdown task files.
 
 Recursively scans `--root` for `*.md` files and parses multiple task
-formats simultaneously. By default it scans the `Planning/Tasks`
-subdirectory of the Obsidian notes vault (the iCloud container on macOS,
-else `~/Notes`) — plus the vault's `Archive/Tasks` directory for
-archived tasks. If no vault is found and no `--root`/`$TASKS_ROOT` is
-given, the command errors out (it never scans cwd); if the vault exists
-but `Planning/Tasks` is missing, the whole vault is scanned. Passing
+formats simultaneously. By default it scans `root`, plus `archiveRoot` for
+archived tasks, from ~/.config/tasks-cli/config.json. With neither that nor
+`--root`/`$TASKS_ROOT` the command errors out (it never scans cwd). Passing
 `--root` restricts scanning to that single directory (add `--archive-root`
 to also scan an archive).
 
@@ -36,10 +33,20 @@ from pathlib import Path
 
 import click
 
-NOTES_CANDIDATES = (
-    "Library/Mobile Documents/iCloud~md~obsidian/Documents/Notes",
-    "Notes",
-)
+CONFIG_PATH = Path.home() / ".config/tasks-cli/config.json"
+
+
+def load_config() -> dict:
+    """The optional config file: root, archiveRoot."""
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise click.UsageError(f"cannot read {CONFIG_PATH}: {exc}")
+    if not isinstance(cfg, dict):
+        raise click.UsageError(f"{CONFIG_PATH} is not a JSON object")
+    return cfg
 
 
 def resolve_roots(
@@ -49,40 +56,27 @@ def resolve_roots(
 ) -> list[Path]:
     """Resolve the list of scan roots.
 
-    Defaults: `<notes-vault>/Planning/Tasks` (active) plus
-    `<notes-vault>/Archive/Tasks` (archived) when they exist. Both roots
-    point at a `Tasks` directory so project names come out consistently
-    relative to it (e.g. `Finance`, `Configs/NixConfig`). If the vault
-    exists but `Planning/Tasks` doesn't (layout changed again), falls back
-    to scanning the whole vault; errors out only when no vault directory
-    exists at all. Vault detection mirrors the `notes` skill: the Obsidian
-    iCloud container first, then `~/Notes`. An explicit `root`
-    restricts scanning to that directory alone (no implicit archive); pass
-    `archive_root` to also scan an archive.
+    Defaults: `root` (active) plus `archiveRoot` (archived), when it exists,
+    from the config file. Both should point at a `Tasks` directory so project
+    names come out consistently relative to it (e.g. `Finance`,
+    `Configs/Laptop`). An explicit `root` restricts scanning to that directory
+    alone (no implicit archive); pass `archive_root` to also scan an archive.
     With `include_default_archive=False` the archive default is
     skipped (used by `pending` mode — archived tasks are finished by
     definition); an explicit `archive_root` is still honored.
     """
     if root is None:
-        home = Path.home()
-        vault: Path | None = None
-        for rel in NOTES_CANDIDATES:
-            if (home / rel).is_dir():
-                vault = home / rel
-                break
-        if vault is None:
+        cfg = load_config()
+        if not cfg.get("root"):
             raise click.UsageError(
-                "No notes vault found (checked "
-                + ", ".join(f"~/{c}" for c in NOTES_CANDIDATES)
-                + ") and no --root/$TASKS_ROOT given. Refusing to scan cwd."
+                f"No --root/$TASKS_ROOT given and no root in {CONFIG_PATH}. "
+                "Refusing to scan cwd."
             )
-        if (vault / "Planning" / "Tasks").is_dir():
-            root = vault / "Planning" / "Tasks"
-        else:
-            # Layout changed again? Scan the whole vault rather than miss tasks.
-            root = vault
-        if archive_root is None and include_default_archive:
-            candidate = vault / "Archive" / "Tasks"
+        root = Path(cfg["root"]).expanduser()
+        if not root.is_dir():
+            raise click.UsageError(f"{root} (root in {CONFIG_PATH}) is not a directory")
+        if archive_root is None and include_default_archive and cfg.get("archiveRoot"):
+            candidate = Path(cfg["archiveRoot"]).expanduser()
             if candidate.is_dir():
                 archive_root = candidate
 
@@ -538,9 +532,7 @@ def shared_options(f):
         default=None,
         help=(
             "Active-tasks root to scan recursively. Defaults to "
-            "Planning/Tasks in the iCloud vault, else ~/Notes; errors out "
-            "if no vault "
-            "exists."
+            "root in ~/.config/tasks-cli/config.json."
         ),
     )(f)
     f = click.option(
@@ -550,7 +542,7 @@ def shared_options(f):
         default=None,
         help=(
             "Archived-tasks root scanned in addition to --root. Defaults to the "
-            "vault's Archive/Tasks directory when it exists; not added when "
+            "config's archiveRoot when it exists; not added when "
             "--root is passed explicitly."
         ),
     )(f)
