@@ -7,7 +7,9 @@ from typing import Any, Dict, List, Optional
 
 from tools.fsutil import resolve_path
 
-SUPPORTED_SUFFIXES = (".json", ".yaml", ".yml", ".toml")
+SUPPORTED_SUFFIXES = (".json", ".yaml", ".yml", ".toml", ".py")
+# Folder of the config dir holding the modules Python config files import as `lib.<name>`.
+PYTHON_LIB = "lib"
 
 SECTIONS = (
     "bun",
@@ -340,7 +342,7 @@ def rm_hook_warnings(config: Any, path: str = "") -> List[str]:
     return found
 
 
-def _load_raw(path: str) -> Dict[str, Any]:
+def _load_raw(path: str, config_dir: str = "") -> Dict[str, Any]:
     """Load a single config file without processing includes."""
     suffix = os.path.splitext(path)[1].lower()
 
@@ -367,11 +369,19 @@ def _load_raw(path: str) -> Dict[str, Any]:
         with open(path, "rb") as f:
             return tomllib.load(f)
 
+    if suffix == ".py":
+        from tools import python_config
+
+        return python_config.load(path, config_dir or os.path.dirname(path))
+
     raise ValueError(f"Unsupported config file suffix {suffix!r}: {path}")
 
 
 def load_config(
-    path: str, _seen: Optional[Dict[str, None]] = None, loaded: Optional[List[str]] = None
+    path: str,
+    _seen: Optional[Dict[str, None]] = None,
+    loaded: Optional[List[str]] = None,
+    config_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Load a config file and resolve include directives.
 
@@ -382,12 +392,17 @@ def load_config(
     (see ``deep_merge``).
 
     Paths in ``include:`` are resolved relative to the directory
-    containing the file that declares them. Every file read is appended to
-    ``loaded``.
+    containing the file that declares them. Python files import shared
+    modules from ``config_dir``'s ``lib/`` (default: the directory of
+    ``path``). Every file read, and that ``lib/`` for a Python file, is
+    appended to ``loaded``.
     """
     abs_path = os.path.abspath(path)
+    config_dir = config_dir or os.path.dirname(abs_path)
     if loaded is not None:
         loaded.append(abs_path)
+        if abs_path.lower().endswith(".py"):
+            loaded.append(os.path.join(os.path.abspath(config_dir), PYTHON_LIB))
 
     # Insertion-ordered dict-as-set: the error message renders the actual
     # include chain, not an arbitrary set ordering.
@@ -400,7 +415,7 @@ def load_config(
         )
     _seen = {**_seen, abs_path: None}  # copy to avoid cross-branch pollution
 
-    data = _load_raw(path)
+    data = _load_raw(path, config_dir)
     if not isinstance(data, dict):
         # deep_merge on a list/str would die with a raw AttributeError.
         raise ConfigError(f"{path}: top level must be a mapping, got {type(data).__name__}")
@@ -424,7 +439,7 @@ def load_config(
                 f"include: {inc_path!r} resolved to {resolved} but file does not exist "
                 f"(included from {path})"
             )
-        included = load_config(resolved, _seen, loaded)
+        included = load_config(resolved, _seen, loaded, config_dir)
         merged = deep_merge(merged, included, append_lists=True)
 
     return deep_merge(merged, data, append_lists=True)
@@ -467,7 +482,7 @@ def load_config_dir(path: str, loaded: Optional[List[str]] = None) -> Dict[str, 
 
     The directory must contain ``machines/``. The loader detects the
     current hostname, loads ``machines/<hostname>.yaml`` (or
-    .yml/.json/.toml), else ``machines/<hostname>/default.yaml``, and the
+    .yml/.json/.toml/.py), else ``machines/<hostname>/default.yaml``, and the
     files it names in ``include:``. Nothing else
     in the directory is read.
     """
@@ -516,7 +531,7 @@ def _load_host_config(
         what = "machine" if _MACHINE is not None else "hostname"
         raise ConfigError(f"No machine config found for {what} {hostname!r} in {machines_dir}")
 
-    return load_config(host_file, loaded=loaded)
+    return load_config(host_file, loaded=loaded, config_dir=config_dir)
 
 
 # --------------------------------------------------------------------------

@@ -1467,7 +1467,7 @@ def validate(configs, platform, config_dir):
             if os.path.isdir(path):
                 loaded = load_config_dir(path)
             else:
-                loaded = load_config(path)
+                loaded = load_config(path, config_dir=config_dir)
             check_platform_sections(loaded, platform)
             base = os.path.abspath(config_dir) if config_dir else _resolve_config_dir([path])
             resolved = resolve_config(loaded, base)

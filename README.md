@@ -75,7 +75,7 @@ Only those parts run as root, everything else still runs as you. Without sudo,
 
 ## Config
 
-`--config` takes a file or a folder. Files can be YAML, TOML or JSON.
+`--config` takes a file or a folder. Files can be YAML, TOML, JSON or Python.
 
 For several machines, use a folder with one file per machine, named after its
 hostname, and `include` the common parts:
@@ -98,6 +98,10 @@ brew:
   and files, are added together.
 - An included item can't be removed again, so share only what every machine wants.
 - On a new machine whose hostname isn't set yet, add `--machine laptop`.
+- A `.py` file sets `config` to a dict, or to a function that returns one, and can
+  import shared code from the config folder's `lib/` (`from lib.ports import WEB`).
+  **Its code runs on every load, also for `diff` and `validate`, and as root under
+  sudo.** `tools watch` misses changes in folders symlinked into `lib/`.
 - An empty key like `brew:` is an error, in case you commented out its entries by
   mistake. To remove everything `tools` installed there, delete the key too.
 
