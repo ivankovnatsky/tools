@@ -1,16 +1,14 @@
 # Sample tools config (YAML).
 #
-# `tools --config path/to/file.yaml` loads a single file.
-# `tools --config path/to/dir/`       loads every supported file in the
-#                                     directory (lexicographic order,
-#                                     deep-merged: scalars replace,
-#                                     dicts recurse, lists replace).
+# `--config path/to/file.yaml` loads a single file.
+# `--config path/to/dir/`      loads machines/<hostname>.yaml in that directory
+#                              and the files it includes.
 #
-# Supported formats in a config directory: .json, .yaml, .yml, .toml.
+# Formats: .yaml, .yml, .json, .toml.
 
 stateFile: ~/.local/state/tools/state.json
 
-# Placeholders: see README "Vars and placeholders".
+# Values to reuse as ${name}. See README.md.
 vars:
   dataDir: ~/.local/share
   appDir: ${dataDir}/example-app
@@ -54,6 +52,29 @@ npm:
 uv:
   packages: {}
 
+# Homebrew, macOS only.
+brew:
+  taps: []
+  brews: []
+  # - jq
+  # - { name: forgejo, restartUnits: [launchd:com.example.forgejo] }
+  # - { name: python, link: true } # keep it linked; `overwrite` replaces files
+  casks: []
+  masApps: {} # Pages: 409201541, needs the mas formula
+  # caskArgs: { no_quarantine: true }
+  # environment: { HOMEBREW_NO_ENV_HINTS: "1" }
+  # onActivation:
+  #   autoUpdate: false
+  #   cleanup: uninstall # also removes what you installed by hand; zap deletes app data
+
+# Variables and PATH, written to ~/.local/state/tools/env/ for sh, fish and nu.
+# Every user can read those files: no secrets here.
+env:
+  vars: {}
+  path: [] # added to the front of PATH
+  # shells: [fish]
+  # launchd: true # also set the variables for GUI apps on macOS
+
 # Go packages are installed with `go install <module>@<version>`.
 # `paths.goBin`/`paths.goPath` above are propagated to `go install`
 # as $GOBIN / $GOPATH so binaries land where we tell them. If both
@@ -85,7 +106,7 @@ mcp:
   #       headers: ["Authorization: Bearer ${API_KEY}"] # expanded by claude, not tools
 
 curlShell: {}
-  # example (uninstall runs when the entry is dropped; see README "curlShell"):
+  # example (uninstall runs when the entry is dropped):
   #   https://example.test/install.sh: bash
   #   https://example.test/other.sh:
   #     shell: bash
@@ -94,7 +115,7 @@ curlShell: {}
 gitRepos: {}
 
 # Agent Skills (dirs with SKILL.md) from git repos or local dirs, copied to
-# each target as <target>/<name>/. See README "Skills" for the full shape.
+# each target as <target>/<name>/.
 skills:
   sources:
     anthropic:
@@ -104,7 +125,7 @@ skills:
     - ~/.agents/skills
   enable: []
 
-# sops-nix style secrets. See README "Sops".
+# sops-nix style secrets.
 sops:
   age:
     keyFile: ~/.config/sops/age/keys.txt
@@ -116,7 +137,7 @@ sops:
     example-jwt:
       generate: { length: 64, charset: alnum }
 
-# sops-nix style templates. See README "Templates".
+# sops-nix style templates.
 templates:
   example-app-settings:
     path: ${appDir}/settings.json # default <secretsDir>/rendered/<name>
@@ -134,14 +155,15 @@ templates:
       LOG_LEVEL: info
 
 # Symlinks: target is the link, source is what it points at; `~` and $VARS
-# expand. See README "Links".
+# expand.
 links: []
 # - source: $HOME/.agents/skills/jira
 #   target: ~/.claude/skills/jira
 
-# Copies relative to the first --config path. onChange runs when the entry
-# changed; onUpdate only on `deploy --update`. A differing file tools did not
-# write (or that changed since) is renamed to <target>.tools first. See README.
+# Copies relative to the first --config path. An existing file is overwritten;
+# `backup: true` moves one tools did not write, or that you edited since, to
+# <target>.tools first. onChange runs when the entry changed; onUpdate only on
+# `deploy --update`.
 files: []
 # - dir: dotfiles
 # - source: dotfiles/.config/nvim/lua/config/pack.lua
@@ -152,8 +174,9 @@ files: []
 #   target: /etc/shells
 #   mode: "0644"
 
-# Downloads from https URLs (README "fetch"). `install` builds the target from
-# the verified download: $src (file), $tmp (empty cwd), $out (create it).
+# Downloads from https URLs. `install` builds the target from the download,
+# checked against `sha256` when given: $src (file), $tmp (empty cwd), $out
+# (create it).
 fetch: {}
 #   ~/.config/nvim/spell/uk.utf-8.spl: https://ftp.nluug.nl/vim/runtime/spell/uk.utf-8.spl
 #   ~/.local/bin/tool:
@@ -170,7 +193,7 @@ flatpak:
   remotes: {}
   packages: []
 
-# macOS launchd jobs, like nix-config's local.launchd. See README "launchd".
+# macOS launchd jobs, like nix-config's local.launchd.
 # `tools deploy` manages agents; daemons need `sudo "$(command -v tools)" deploy`.
 launchd:
   labelPrefix: com.example
@@ -185,10 +208,11 @@ launchd:
     cleanup:
       command: /usr/bin/find /tmp/web -mtime +7 -delete
       startCalendarInterval: { hour: 4, minute: 30 }
-      keepAlive: false # default true, as in nix-config
+      keepAlive: false # default true
+      runAtLoad: false # default true: also runs right away
   daemons: {}
 
-# macOS preferences. See README "Defaults".
+# macOS preferences.
 defaults:
   user:
     NSGlobalDomain:
@@ -206,8 +230,8 @@ defaults:
       Weather: 2
   system: {} # applied only by `sudo tools deploy --scope defaults`
 
-# Permissions, login items and host settings via settingsctl. See README
-# "settingsctl". Host settings apply only under `sudo tools deploy`.
+# Permissions, login items and host settings via settingsctl.
+# Host settings apply only under `sudo tools deploy`.
 settingsctl:
   loginItems: [Hammerspoon]
   defaultBrowser: safari
@@ -217,12 +241,12 @@ settingsctl:
   sleep: { computer: never, display: 10, disk: never }
   remoteLogin: true
 
-# Keys inside app-owned plists. See README "plist".
+# Keys inside app-owned plists.
 plist:
   ~/Library/Application Support/com.nuebling.mac-mouse-fix/config.plist:
     General:showMenuBarItem: false
 
-# Dock layout. See README "Dock". Undeclared sections are left alone.
+# Dock layout. Undeclared sections are left alone.
 dock:
   apps:
     - /System/Applications/Mail.app
@@ -235,8 +259,8 @@ dock:
       display: stack
       sort: dateadded
 
-# Service settings, applied by running packages/<service>-mgmt. See README
-# "mgmt". Every *File is a path (e.g. a sops-decrypted secret) the package
+# Service settings, applied by running packages/<service>-mgmt.
+# Every *File is a path (e.g. a sops-decrypted secret) the package
 # reads; inline secrets are rejected.
 mgmt:
   arr:

@@ -1,0 +1,58 @@
+# Linux-only sections. config.yaml has the shared ones; its brew, launchd, defaults,
+# dock and settingsctl are errors on Linux.
+
+# Arch Linux packages, needs sudo.
+pacman:
+  packages: [base-devel, git, neovim]
+  protected: [linux, openssh, sudo, "nvidia-*"] # never removed
+
+# Packages built from the AUR, or from your own PKGBUILD. Needs sudo.
+aur:
+  packages:
+    - zsa-zapp
+    - { name: immich-server, pkgbase: immich } # when the AUR repo has another name
+    - { name: foo, pin: 4b667f1 } # stay on this commit
+
+# Accounts and login shells, needs sudo. A person's shell must be in
+# /etc/shells.
+users:
+  jane:
+    uid: 1000
+    shell: /usr/bin/fish
+    groups: [wheel, video]
+    linger: true # keep user services running without a login
+  immich:
+    uid: 950
+    shell: /usr/bin/nologin
+    create: true # deleted when dropped from the config; the home stays
+    system: true
+    home: /var/lib/immich
+
+systemd:
+  system: # needs sudo
+    backup.service:
+      unit: { Service: { Type: oneshot, ExecStart: /usr/local/bin/backup } }
+    backup.timer:
+      unit: { Timer: { OnCalendar: daily }, Install: { WantedBy: timers.target } }
+      enable: true
+    caddy.service: # installed by a package
+      dropIn: { Service: { Restart: on-failure } }
+      enable: true
+      restartOn: [/etc/caddy/Caddyfile]
+      reload: true # reload instead of restart
+    sleep.target: { mask: true }
+  user:
+    sync.service:
+      unit: |
+        [Service]
+        ExecStart=%h/.local/bin/sync --watch
+
+        [Install]
+        WantedBy=default.target
+      enable: true
+
+# KDE Plasma 6 settings. A relative name is under ~/.config.
+ini:
+  kwinrc:
+    Windows: # the [Windows] group
+      FocusPolicy: FocusFollowsMouse
