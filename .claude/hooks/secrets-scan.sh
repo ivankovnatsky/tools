@@ -1,26 +1,65 @@
 #!/usr/bin/env bash
-FILE_PATH=$(jq -r '.tool_input.file_path // empty')
+set -o pipefail
 
-case "$FILE_PATH" in
-"$CLAUDE_PROJECT_DIR"/*) ;;
-*) exit 0 ;;
-esac
+# Exit 1 is shown to the user and doesn't block; exit 2 sends stderr to Claude.
+fail() {
+  echo "Secrets scan did not run${FILE_PATH:+ on $FILE_PATH}: $1" >&2
+  exit 1
+}
+
+for cmd in jq git; do
+  command -v "$cmd" >/dev/null || fail "install $cmd"
+done
+
+FILE_PATH=$(jq -r '.tool_input.file_path // empty') || fail "unreadable hook input"
 [ -f "$FILE_PATH" ] || exit 0
+# git shows a symlink's target path instead of the file's content.
+FILE_PATH=$(realpath "$FILE_PATH") || fail "unreadable path"
 
-SCANNER=$(command -v betterleaks || command -v gitleaks) || exit 0
-cd "$CLAUDE_PROJECT_DIR" || exit 0
+DIR=$(dirname "$FILE_PATH")
+NAME=$(basename "$FILE_PATH")
 
-# Only uncommitted lines: committed false positives would fire on every edit.
-if git ls-files --error-unmatch -- "$FILE_PATH" >/dev/null 2>&1; then
-  TEXT=$(git diff HEAD --unified=0 --no-color --no-ext-diff -- "$FILE_PATH" | sed -n '/^+++ /d; s/^+//p')
+# This repo only, its other worktrees included.
+common_dir() { git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null; }
+REPO=$(common_dir "$DIR") || exit 0
+[ "$REPO" = "$(common_dir "$CLAUDE_PROJECT_DIR")" ] || exit 0
+
+# Some betterleaks rules match on the file name.
+REL_PATH=$(git -C "$DIR" rev-parse --show-prefix)$NAME
+if command -v betterleaks >/dev/null; then
+  scan() { betterleaks stdin --no-banner --silent --exit-code 0 --set-attr path="$REL_PATH" -o - 2>/dev/null; }
+elif command -v gitleaks >/dev/null; then
+  scan() { gitleaks stdin --no-banner --log-level error --exit-code 0 -f json -r - 2>/dev/null; }
 else
-  TEXT=$(cat "$FILE_PATH")
+  fail "install betterleaks or gitleaks"
 fi
 
-# Claude reads only stderr when a hook exits 2.
-if ! RESULT=$("$SCANNER" stdin --redact --no-banner --no-color --exit-code 1 <<<"$TEXT" 2>&1); then
-  echo "Potential secrets in $FILE_PATH, remove them:" >&2
-  echo "$RESULT" >&2
-  echo "False positive: add a 'gitleaks:allow' comment on the line." >&2
-  exit 2
+# Both report formats as [{values, rule, line}]. A credential pair is one finding
+# with the second value in its components.
+findings() {
+  scan | jq -ce '(if type == "object" then .findings else . end)
+    | map({values: [.match.value?, .component_sets[]?.components[]?.match.value?, .Secret | strings], rule: (.rule_id // .RuleID),
+           line: (.location.start_line? // .StartLine)})'
+}
+
+NEW=$(findings <"$FILE_PATH") || fail "scanner error"
+[ "$NEW" = "[]" ] && exit 0
+
+# Findings already committed in this file would fire on every edit.
+OLD="[]"
+if git -C "$DIR" cat-file -e "HEAD:./$NAME" 2>/dev/null; then
+  OLD=$(git -C "$DIR" show --no-textconv "HEAD:./$NAME" | findings) || fail "scanner error"
 fi
+
+# Values go through stdin, never argv, and are never printed.
+RESULT=$(printf '%s\n%s\n' "$NEW" "$OLD" |
+  jq -rs '(.[1] | map(.values[])) as $old | .[0][] | select(.values - $old != [])
+    | "  line \(.line // "?"): \(.rule)"') || fail "report error"
+[ -z "$RESULT" ] && exit 0
+
+{
+  echo "Potential secrets in $FILE_PATH, remove them:"
+  echo "$RESULT"
+  echo "False positive: add a 'gitleaks:allow' comment on the line."
+} >&2
+exit 2
