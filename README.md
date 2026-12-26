@@ -345,6 +345,23 @@ the `tools` command.
 Keep this file short: what a section does, one example, and what can go wrong.
 Options belong in the [examples](examples), and how it works belongs in the code.
 
+## Repo setup
+
+For creating the repo again from scratch:
+
+```console
+gh repo create ivankovnatsky/tools --public --disable-wiki \
+  --description "Declarative configuration manager"
+git push -u origin main
+```
+
+To make an existing private repo public:
+
+```console
+gh repo edit ivankovnatsky/tools --visibility public \
+  --accept-visibility-change-consequences
+```
+
 ## License
 
 [MIT](LICENSE)
