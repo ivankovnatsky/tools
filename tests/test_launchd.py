@@ -978,6 +978,73 @@ class RestartUnitsTest(LaunchdTestBase):
         self.assertTrue(launchd.restart_daemons(raw, ["org.example.dns"], {}, self.env))
         self.assertEqual(self.fake.calls, [])
 
+    def test_restart_left_out_only_kickstarts_the_owed_agent(self):
+        self.deploy(self.cfg({"web": {"command": "srv"}, "db": {"command": "db"}}))
+        self.fake.calls.clear()
+        with open(self.agent_path("web"), "rb") as f:
+            before = f.read()
+        # Pending config changes stay pending: the plist is not rewritten, `new` not created.
+        raw = self.cfg({"web": {"command": "srv --v2"}, "db": {"command": "db"},
+                        "new": {"command": "n"}})  # fmt: skip
+        done = set()
+        units = {"org.example.web": ["templates/web"], "org.example.gone": ["templates/g"]}
+        with mock.patch.object(launchd, "log"):
+            self.assertTrue(launchd.restart_left_out(raw, units, self.state, self.env, done=done))
+        self.assertEqual(done, set(units))
+        self.assertEqual(
+            self.fake.verbs("kickstart"),
+            [["/bin/launchctl", "kickstart", "-k", f"gui/{UID}/org.example.web"]],
+        )
+        with open(self.agent_path("web"), "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertFalse(os.path.exists(self.agent_path("new")))
+
+    def test_restart_left_out_failure_and_untracked_stay_owed(self):
+        raw = self.cfg({"web": {"command": "srv"}, "db": {"command": "db"}})
+        self.deploy(raw)
+        del self.state["launchd"]["org.example.db"]
+        self.fake.script[("kickstart", "org.example.web")] = [1]
+        done = set()
+        units = {"org.example.web": ["a"], "org.example.db": ["a"]}
+        with mock.patch.object(launchd, "log"):
+            self.assertFalse(launchd.restart_left_out(raw, units, self.state, self.env, done=done))
+        self.assertEqual(done, set())
+        self.assertEqual(len(self.fake.verbs("kickstart")), 1)
+
+    def test_restart_left_out_leaves_daemons_to_sudo(self):
+        raw = self.cfg({"web": {"command": "srv"}}, {"dns": {"command": "dnsmasq -k"}})
+        self.deploy(raw)
+        self.fake.calls.clear()
+        units = {"org.example.dns": ["templates/dns"], "org.example.web": ["templates/web"]}
+        done = set()
+        self.assertTrue(launchd.restart_left_out(raw, units, self.state, self.env, done=done))
+        self.assertEqual(done, {"org.example.dns"})  # root leaves the agent owed
+        self.assertEqual(len(self.fake.verbs("kickstart")), 1)
+        self.as_user()
+        done = set()
+        with mock.patch.object(launchd, "log") as log:
+            launchd.restart_left_out(
+                raw, {"org.example.dns": ["templates/dns"]}, {}, self.env, done=done
+            )
+        self.assertEqual(done, set())
+        self.assertIn("waits for sudo tools deploy", log.call_args.args[0])
+        self.assertEqual(len(self.fake.verbs("kickstart")), 1)
+
+    def test_restart_left_out_skips_a_foreign_job(self):
+        raw = self.cfg({"web": {"command": "srv"}})
+        self.deploy(raw)
+        done = set()
+        live = launchd.Status(loaded=True, path="/elsewhere/web.plist")
+        with (
+            mock.patch.object(launchd, "status", return_value=live),
+            mock.patch.object(launchd, "log"),
+        ):
+            launchd.restart_left_out(
+                raw, {"org.example.web": ["a"]}, self.state, self.env, done=done
+            )
+        self.assertEqual(done, set())
+        self.assertEqual(self.fake.verbs("kickstart"), [])
+
     def test_stale_units(self):
         raw = self.cfg({"web": {"command": "srv"}})
         units = {"org.example.web": ["a"], "org.example.gone": ["b"]}

@@ -1330,6 +1330,12 @@ def pending_seqs(state: Dict, prefix: str = LAUNCHD_UNIT) -> Dict[str, int]:
     return {label: entry["seq"] for label, entry in _pending_entries(state, prefix).items()}
 
 
+def owed_seqs(state) -> Dict[str, int]:
+    """Every owed restart of one state (the user's or root's records): target -> seq."""
+    state = state if isinstance(state, dict) else {}
+    return {p + n: seq for p in HANDLED_UNITS for n, seq in pending_seqs(state, p).items()}
+
+
 def settle_restarts(state: Dict, done, prefix: str = LAUNCHD_UNIT) -> None:
     """Drop restarts carried out (or with nothing to restart). `done` is a set of labels,
     or a mapping label -> seq that drops a label only while its seq is unchanged."""

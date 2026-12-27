@@ -648,6 +648,13 @@ _SECTIONS = {
 assert set(_SECTIONS) == set(SUPPORTED)
 
 
+def launchd_labels(only: Only, config: dict) -> set:
+    """Labels of the launchd jobs --only selects."""
+    names = only.get("launchd", frozenset())
+    jobs = _SECTIONS["launchd"]._jobs(config.get("launchd"))
+    return {label for _g, name, label in jobs if name in names or label in names}
+
+
 def unmatched(only: Only, config: dict, config_dir: str) -> List[str]:
     """Config errors of a narrowed section (judged on the whole section, as a full run
     does), and one error per selected name that names nothing in config."""

@@ -72,6 +72,7 @@ from tools.user.launchd import has_work as launchd_has_work
 from tools.user.launchd import (
     install_launchd,
     restart_daemons,
+    restart_left_out,
     stale_units,
     status_rows,
     valid_label,
@@ -352,6 +353,11 @@ def _sudo_deploy(
             snapshot_state(state_file, inv.uid)
     restarts: list = []
     daemons: list = []
+    before = (
+        _owed_before(load_json(state_file_path(_load_merged_config(config_paths))))
+        if scope
+        else None
+    )
     failed = packages_failed = False
     try:
         # Packages first: user sections may run what pacman and aur install (npm, uv, go).
@@ -437,7 +443,10 @@ def _sudo_deploy(
             sys.exit(1)
     finally:
         run_restarts(list(dict.fromkeys(restarts)))
-        if daemons and not _restart_daemons(inv, config_paths, daemons):
+        ok = not daemons or _restart_daemons(inv, config_paths, daemons)
+        if before is not None:
+            ok &= _sudo_restart_left_out(inv, config_paths, scope, only, before)
+        if not ok:
             sys.exit(1)
 
 
@@ -566,7 +575,10 @@ def _deploy(
     # Overlapping runs (watch, scheduled and manual deploys) would otherwise
     # each save their own copy and drop the other's records.
     with state_lock(state_file):
-        return _deploy_locked(
+        # Under sudo (root, or a user phase with `daemons`) the parent does this, once.
+        last = bool(scope) and not root and daemons is None
+        before = _owed_before(load_json(state_file)) if last else None
+        ok = _deploy_locked(
             config,
             config_dir,
             state_file,
@@ -579,6 +591,88 @@ def _deploy(
             inv,
             pacman_phase,
         )
+        if last:
+            ok &= _restart_left_out(config, state_file, scope, only, before, save_state)
+        return ok
+
+
+def _owed_before(state: dict) -> tuple[dict, dict]:
+    """Restarts owed before a deploy, in the user's and in root's records."""
+    state = migrate_state_schema(state)
+    return secrets_flow.owed_seqs(state), secrets_flow.owed_seqs(state.get(ROOT_KEY))
+
+
+def _restart_left_out(
+    config: dict, state_file: str, scope: tuple, only, before: tuple, save, root: bool = False
+) -> bool:
+    """The last step of a deploy narrowed by --scope or --only: restart the services whose
+    restartUnits sources it changed (owed seq moved since ``before``) but whose section
+    did not run them. Restart only; other pending changes to them stay pending."""
+    state = migrate_state_schema(load_json(state_file))
+    if _owed_before(state) == before:
+        return True
+    if not root:
+        # Under sudo this runs in a child of its own; systemd's user dir may come from env.
+        env_export_process(config.get("env"))
+    records = [state, root_records(state)]
+    null = null_section_errors(config)
+    kinds = (
+        ("launchd", secrets_flow.LAUNCHD_UNIT, selection.launchd_labels(only or {}, config)),
+        ("systemd", secrets_flow.SYSTEMD_UNIT if root else secrets_flow.SYSTEMD_USER_UNIT, set()),
+    )
+    ok = True
+    tracked = records[1] if root else state
+    for section, prefix, selected in kinds:
+        whole = section in scope and section not in (only or {})
+        if whole or section in null:
+            continue
+        units: dict = {}
+        for recs, old in zip(records, before):
+            seqs = secrets_flow.pending_seqs(recs, prefix)
+            for name, sources in secrets_flow.pending_restarts(recs, prefix).items():
+                if seqs[name] != old.get(prefix + name) and name not in selected:
+                    units.setdefault(name, []).extend(sources)
+        if not units:
+            continue
+        done: set = set()
+        if section == "launchd":
+            ok &= restart_left_out(
+                config.get("launchd"),
+                units,
+                tracked,
+                **sops_section.secrets_dir_kwargs(config.get("sops")),
+                done=done,
+            )
+        else:
+            ok &= systemd_section.restart_units(config.get("systemd"), units, tracked, done=done)
+        for recs in records:
+            secrets_flow.settle_restarts(recs, done, prefix)
+    if not root and "systemd" not in scope and "systemd" not in null:
+        # Logs the system units that wait for sudo.
+        owed = secrets_flow.pending_restarts(state, secrets_flow.SYSTEMD_UNIT)
+        stale = systemd_section.drop_stale_system_units(config.get("systemd"), owed)
+        secrets_flow.settle_restarts(state, stale, secrets_flow.SYSTEMD_UNIT)
+    save(state_file, state)
+    return ok
+
+
+def _sudo_restart_left_out(
+    inv: privilege.Invoker, config_paths: list[str], scope: tuple, only, before: tuple
+) -> bool:
+    """`_restart_left_out` for every phase of a `sudo tools deploy`: daemons and system
+    units as root, then agents and user units in a child dropped to the user."""
+    state_file = state_file_path(_load_merged_config(config_paths))
+    if _owed_before(load_json(state_file)) == before:
+        return True
+    _ensure_user_owned(inv, lock_path(state_file))
+
+    def run(save, root: bool) -> bool:
+        merged = _load_merged_config(config_paths)
+        with state_lock(state_file):
+            return _restart_left_out(merged, state_file, scope, only, before, save, root)
+
+    ok = run(lambda path, state: _save_as_user(inv, path, state), True)
+    return privilege.run_as_user(inv, lambda: 0 if run(save_state, False) else 1) == 0 and ok
 
 
 def _deploy_locked(

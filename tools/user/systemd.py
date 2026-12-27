@@ -1401,6 +1401,88 @@ def install_systemd(
     return ok
 
 
+def restart_units(
+    raw,
+    owed: Dict[str, List[str]],
+    state: Dict,
+    env: Optional[Env] = None,
+    done: Optional[set] = None,
+) -> bool:
+    """For units --scope or --only left out: restart this scope's running units whose
+    restartUnits sources changed (`owed`: unit -> sources) and apply nothing else. Units
+    restarted, or with nothing to restart, are added to `done`. What only a run of the
+    section can restart right stays owed, with a note."""
+    env = env or Env()
+    done = set() if done is None else done
+    if unavailable(env):
+        done |= set(owed)
+        return True
+    units, errors = parse_systemd(raw, env.home)
+    if errors:
+        for name in owed:
+            log(f"systemd: restartUnits: {name} held: systemd config has errors", Color.YELLOW)
+        return True
+    mine = {u.name: u for u in units if u.scope == env.scope}
+    for name in sorted(set(owed) - set(mine)):
+        log(f"systemd: restartUnits: no unit {name} configured; dropped", Color.YELLOW)
+        done.add(name)
+    wanted = [mine[n] for n in owed if n in mine]
+    problem = state_error(state, env) or (user_manager_error(env) if wanted else None)
+    if problem:
+        log(f"systemd: {problem}; nothing restarted", Color.RED)
+        return False
+    tracked = _tracked(state)
+    ok = True
+    for u in wanted:
+        why = ", ".join(owed[u.name])
+        if u.mask or _template(u.name) or not _restartable(u.name):
+            done.add(u.name)
+            continue
+        now, error = live(u.name, env)
+        if now is None:
+            log(f"systemd: {u.name}: systemctl show failed: {error}", Color.RED)
+            ok = False
+            continue
+        rec = tracked.get(u.name)
+        held = _held(u, rec, now, env)
+        if held:
+            log(
+                f"systemd: restart {u.name} ({why} changed) waits for "
+                f"tools deploy --scope systemd: {held}",
+                Color.YELLOW,
+            )
+            continue
+        # Down since a restart by tools failed: bring it back up, as `plan` does.
+        recover = bool(rec.get("pending")) and now.active == "failed"
+        if not now.running and not recover:
+            done.add(u.name)
+            continue
+        verb = "restart" if recover else "try-reload-or-restart" if u.reload else "try-restart"
+        if _ok(env, f"restart {u.name}", verb, u.name):
+            rec.pop("pending", None)
+            done.add(u.name)
+            log(f"Restarted {u.name}: {why} changed", Color.GREEN)
+        else:
+            rec["pending"] = True
+            ok = False
+    return ok
+
+
+def _held(u: Unit, rec: Optional[Dict], now: Live, env: Env) -> Optional[str]:
+    """Why `restart_units` can't restart a unit on its own, or None."""
+    if u.name.endswith(".socket"):
+        return "its service has to stop first"
+    if rec is None:
+        return "not deployed by tools yet"
+    if now.need_reload:
+        return "its unit file changed"
+    where = paths(u.name, env)
+    scratch = Plan()
+    return _plan_file(scratch, u.name, "unit", where["unit"], u.unit, rec) or _plan_file(
+        scratch, u.name, "dropIn", where["dropIn"], u.drop_in, rec
+    )
+
+
 def drop_stale_system_units(raw, owed: Dict[str, List[str]], env: Optional[Env] = None) -> set:
     """As the user: owed `systemd:` restarts no configured system unit has, to drop; all
     of them off systemd hosts. Configured ones stay owed for `sudo tools deploy`."""

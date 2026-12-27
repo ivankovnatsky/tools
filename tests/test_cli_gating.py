@@ -12,6 +12,7 @@ from click.testing import CliRunner
 
 from tools import cli, privilege
 from tools.state import save_json
+from tools.user import secrets_flow
 
 
 class DeployGatingTest(unittest.TestCase):
@@ -869,6 +870,200 @@ class DropPrivilegesTest(unittest.TestCase):
         self.assertEqual(
             privilege.user_path(ME, None, lambda _d: False), "/usr/bin:/bin:/usr/sbin:/sbin"
         )
+
+
+def owe(state, *targets):
+    secrets_flow.add_pending_restarts(state, [(t, "templates/t") for t in targets])
+
+
+class RestartLeftOutTest(unittest.TestCase):
+    """The last step of a narrowed deploy, for whole plain and sudo runs: which services
+    restart, as whom, and after which phases."""
+
+    AGENT, DB, DAEMON = "launchd:x.agent", "launchd:x.db", "launchd:x.daemon"
+    UNIT, USER_UNIT = "systemd:a.service", "systemd-user:b.service"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state_file = os.path.join(tmp.name, "state.json")
+        self.config = {
+            "stateFile": self.state_file,
+            "launchd": {
+                "labelPrefix": "x",
+                "agents": {"agent": {"command": "a"}, "db": {"command": "b"}},
+                "daemons": {"daemon": {"command": "d"}},
+            },
+            "systemd": {"system": {"a.service": {}}, "user": {"b.service": {}}},
+        }
+        # An older restart that some earlier deploy left owed.
+        save_json(self.state_file, {"version": 2, "restartUnits": {
+            self.DB: {"sources": ["old"], "seq": 4}}})  # fmt: skip
+        self.root = False
+        self.events = []
+        self.fail = set()
+
+    def restart(self, prefix, domain):
+        def run(raw, units, *_a, done, **_k):
+            ok = True
+            for name in sorted(units):
+                if domain(name) != self.root:
+                    continue
+                self.events.append(("restart", "root" if self.root else "user", prefix + name))
+                if prefix + name in self.fail:
+                    ok = False
+                else:
+                    done.add(name)
+            return ok
+
+        return run
+
+    def patches(self):
+        launchd = self.restart("launchd:", lambda n: n == "x.daemon")
+        systemd = self.restart("systemd:", lambda _n: self.root)
+        return (
+            mock.patch.object(cli, "restart_left_out", side_effect=launchd),
+            mock.patch.object(cli.systemd_section, "restart_units", side_effect=systemd),
+            mock.patch.object(cli.systemd_section, "drop_stale_system_units", return_value=set()),
+            mock.patch.object(cli, "_load_merged_config", return_value=self.config),
+            mock.patch.object(cli, "_check_only"),
+            mock.patch.object(cli, "run_restarts"),
+        )
+
+    def owed(self):
+        return set(cli.load_json(self.state_file).get("restartUnits", {}))
+
+    def plain(self, scope, only=None, owes=()):
+        def sections(config, config_dir, state, *_a, **_k):
+            owe(state, *owes)
+            return True
+
+        with contextlib.ExitStack() as stack:
+            for p in self.patches():
+                stack.enter_context(p)
+            stack.enter_context(mock.patch.object(cli, "_run_sections", side_effect=sections))
+            return cli._deploy(self.config, "/tmp", scope, only=only)
+
+    def sudo(self, scope, only=None, user=(), root=(), again=()):
+        """`user`, `root`, `again`: targets the first user pass, root's pass and the late
+        secrets pass owe. Root owes in the user's records, as deploy_system does."""
+        passes = [user, again] if again else [user]
+
+        def user_sections(config, config_dir, state, paths, active, *_a, **_k):
+            self.events.append(("pass", "user", tuple(sorted(active))))
+            if not active <= {"launchd", "systemd"} and passes:
+                owe(state, *passes.pop(0))
+            return True
+
+        def root_sections(config, config_dir, state, active, _p, _r, owed, **_k):
+            self.events.append(("pass", "root", tuple(sorted(active))))
+            owe(owed, *root)
+            return True
+
+        def as_user(_inv, fn):
+            was, self.root = self.root, False
+            try:
+                return fn()
+            finally:
+                self.root = was
+
+        self.root = True
+        inv = SimpleNamespace(root=True, uid=os.getuid(), login="me")
+        with contextlib.ExitStack() as stack:
+            for p in self.patches():
+                stack.enter_context(p)
+            for p in (
+                mock.patch.object(cli, "_run_sections", side_effect=user_sections),
+                mock.patch.object(cli, "_run_root_sections", side_effect=root_sections),
+                mock.patch.object(cli.privilege, "run_as_user", side_effect=as_user),
+                mock.patch.object(
+                    cli, "_late_secrets", return_value=("templates",) if again else ()
+                ),
+                mock.patch.object(cli, "_mark_after_late_pass", return_value=True),
+            ):
+                stack.enter_context(p)
+            cli._sudo_deploy(inv, ["."], scope, True, False, only)
+
+    def restarts(self):
+        got = [e for e in self.events if e[0] == "restart"]
+        self.assertEqual(self.events[len(self.events) - len(got) :], got, "restarts come last")
+        return [e[1:] for e in got]
+
+    def test_plain_scope_and_only(self):
+        only = {"templates": frozenset({"t"})}
+        for narrowed in (None, only):
+            with self.subTest(only=narrowed):
+                self.setUp()
+                self.assertTrue(self.plain(("templates",), narrowed, (self.AGENT,)))
+                self.assertEqual(self.restarts(), [("user", self.AGENT)])
+                self.assertEqual(self.owed(), {self.DB})
+
+    def test_plain_leaves_system_services_owed(self):
+        self.assertTrue(self.plain(("templates",), None, (self.DAEMON, self.UNIT)))
+        self.assertEqual(self.restarts(), [])
+        self.assertEqual(self.owed(), {self.DB, self.DAEMON, self.UNIT})
+
+    def test_sections_that_ran_whole_and_full_deploys_do_their_own_restarts(self):
+        for scope in (("templates", "launchd"), ()):
+            with self.subTest(scope=scope):
+                self.plain(scope, None, (self.AGENT,))
+                self.assertEqual(self.restarts(), [])
+
+    def test_a_selected_job_is_not_restarted_again(self):
+        only = {"templates": frozenset({"t"}), "launchd": frozenset({"db"})}
+        self.assertTrue(self.plain(("templates", "launchd"), only, (self.AGENT, self.DB)))
+        self.assertEqual(self.restarts(), [("user", self.AGENT)])
+
+    def test_failed_restart_fails_the_deploy_and_stays_owed(self):
+        self.fail = {self.AGENT}
+        self.assertFalse(self.plain(("templates",), None, (self.AGENT,)))
+        self.assertIn(self.AGENT, self.owed())
+
+    def test_restarts_owed_in_an_old_state_file_stay_owed(self):
+        owed = {self.UNIT: {"sources": ["old"], "seq": 1}}
+        save_json(self.state_file, {"version": 2, "root": {"restartUnits": owed}})
+        self.sudo(("templates",), user=(self.AGENT,))
+        self.assertEqual(self.restarts(), [("user", self.AGENT)])
+
+    def test_nothing_owed_restarts_nothing(self):
+        self.assertTrue(self.plain(("templates",)))
+        self.assertEqual(self.events, [])
+
+    def test_sudo_only_with_another_launchd_job(self):
+        only = {"templates": frozenset({"t"}), "launchd": frozenset({"db"})}
+        self.sudo(("templates", "launchd"), only, user=(self.AGENT, self.DAEMON))
+        self.assertEqual(self.restarts(), [("root", self.DAEMON), ("user", self.AGENT)])
+        self.assertEqual(self.owed(), {self.DB})
+
+    def test_sudo_system_secrets_restart_every_kind(self):
+        self.sudo(("templates",), root=(self.AGENT, self.DAEMON, self.UNIT, self.USER_UNIT))
+        self.assertEqual(
+            self.restarts(),
+            [("root", self.DAEMON), ("root", self.UNIT), ("user", self.AGENT),
+             ("user", "systemd:b.service")],
+        )  # fmt: skip
+        self.assertEqual(self.owed(), {self.DB})
+
+    def test_sudo_scope_without_root_sections(self):
+        self.sudo(("uv",), user=(self.UNIT, self.DAEMON))
+        self.assertEqual(self.restarts(), [("root", self.DAEMON), ("root", self.UNIT)])
+
+    def test_sudo_late_secrets_restart_once_at_the_end(self):
+        self.sudo(("sops", "templates"), user=(self.AGENT,), again=(self.AGENT, self.UNIT))
+        self.assertEqual(self.restarts(), [("root", self.UNIT), ("user", self.AGENT)])
+
+    def test_sudo_user_step_has_the_configured_env(self):
+        self.config["env"] = {"XDG_CONFIG_HOME": "/x"}
+        with mock.patch.object(cli, "env_export_process") as export:
+            self.sudo(("templates",), user=(self.USER_UNIT, self.UNIT))
+        export.assert_called_once_with({"XDG_CONFIG_HOME": "/x"})
+
+    def test_sudo_failed_restart_exits_nonzero(self):
+        self.fail = {self.UNIT}
+        with self.assertRaises(SystemExit):
+            self.sudo(("templates",), root=(self.UNIT, self.AGENT))
+        self.assertEqual(self.restarts(), [("root", self.UNIT), ("user", self.AGENT)])
+        self.assertEqual(self.owed(), {self.DB, self.UNIT})
 
 
 class SudoDeployTest(RootInvocation, unittest.TestCase):

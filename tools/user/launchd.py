@@ -2325,6 +2325,74 @@ def restart_daemons(
     return ok
 
 
+def restart_left_out(
+    raw,
+    units: Dict[str, List[str]],
+    state: Dict,
+    env: Optional[Env] = None,
+    secrets_dir: Optional[str] = None,
+    secrets_dir_error: Optional[str] = None,
+    done: Optional[set] = None,
+) -> bool:
+    """For jobs --scope or --only left out: kickstart those of this run's domain (agents as
+    the user, daemons as root) whose restartUnits sources changed (`units`: label ->
+    sources), and apply nothing else. Labels restarted, or with nothing to restart, are
+    added to `done`; the other domain's are left alone."""
+    env = env or Env()
+    done = set() if done is None else done
+    if not env.is_darwin:
+        done |= set(units)
+        return True
+    refusal = mode_error(env) or state_error(state)
+    if refusal:
+        log(f"launchd: {refusal}; nothing restarted", Color.RED)
+        return False
+    _settings, services, errors = parse_launchd(
+        raw, env.home, env.login, secrets_dir, secrets_dir_error
+    )
+    if errors:
+        for label in units:
+            log(f"launchd: restartUnits: {label} held: launchd config has errors", Color.YELLOW)
+        return True
+    if not env.root:
+        done |= stale_units(raw, units, env, secrets_dir, secrets_dir_error)
+    tracked = _tracked(state)
+    ok = True
+    for svc in services:
+        label = svc.label
+        if label not in units:
+            continue
+        why = ", ".join(units[label])
+        if not can_change(svc.domain, env):
+            if not env.root and not privilege.UNDER_SUDO and not svc.disabled:
+                log(
+                    f"launchd: restart {svc.domain}/{label} ({why} changed) waits for "
+                    "sudo tools deploy --scope launchd",
+                    Color.YELLOW,
+                )
+            continue
+        entry = tracked.get(label) or {}
+        path = plist_path(svc, svc.domain, env)
+        live = status(label, svc.domain, env)
+        if svc.disabled:
+            done.add(label)
+        elif entry.get("hash") is None or entry.get("pending"):
+            log(f"launchd: restartUnits: {label} is not activated by tools; skipped", Color.YELLOW)
+        elif not live.loaded:
+            done.add(label)
+        elif _foreign(live, path):
+            log(
+                f"launchd: restartUnits: {label} is loaded from {live.path}, not {path}; skipped",
+                Color.YELLOW,
+            )
+        elif kickstart(label, svc.domain, env):
+            done.add(label)
+            log(f"Restarted {label}: {why} changed", Color.GREEN)
+        else:
+            ok = False
+    return ok
+
+
 def _plist_diff(item: Item) -> List[str]:
     if item.old_data is None:
         return []

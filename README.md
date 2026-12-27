@@ -278,7 +278,8 @@ systemd: # Linux
 - To restart a service when something it uses changes, put `restartUnits` on that
   file, secret or package: `restartUnits: [launchd:com.example.notes-sync]`. On
   Linux it is `systemd:<unit>` or `systemd-user:<unit>`. Files that need sudo don't
-  take it: use `restartOn` on the service.
+  take it: use `restartOn` on the service. The restart also happens when `--scope` or
+  `--only` leaves the service out.
 
 ### macOS
 

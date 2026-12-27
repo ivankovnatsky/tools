@@ -2156,6 +2156,56 @@ class RestartUnitsTest(Base):
         self.assertFalse(self.deploy(raw, owed={"a.service": ["sops/x"]}, done=done))
         self.assertEqual(done, set())
 
+    def restart_units(self, raw, *names):
+        done = set()
+        with mock.patch.object(systemd, "log"):
+            ok = systemd.restart_units(
+                raw, {n: ["sops/x"] for n in names}, self.state, self.env(), done
+            )
+        return ok, done
+
+    def test_restart_units_restarts_running_owed_units_only(self):
+        raw = {"system": {"a.service": {**SERVICE, "enable": True}, "b.service": SERVICE}}
+        self.deploy(raw)
+        self.fake.calls.clear()
+        names = {"a.service", "b.service", "gone.service"}
+        self.assertEqual(self.restart_units(raw, *names), (True, names))
+        self.assertEqual(self.fake.changing(), [["try-restart", "a.service"]])
+
+    def test_restart_units_brings_a_unit_back_after_a_failed_restart(self):
+        raw = {"system": {"a.service": {**SERVICE, "enable": True}}}
+        self.deploy(raw)
+        self.fake.fail.add(("try-restart", "a.service"))
+        self.assertEqual(self.restart_units(raw, "a.service"), (False, set()))
+        self.fake.fail.clear()
+        self.fake.active.discard("a.service")
+        self.fake.failed.add("a.service")
+        self.fake.calls.clear()
+        self.assertEqual(self.restart_units(raw, "a.service"), (True, {"a.service"}))
+        self.assertEqual(self.fake.changing(), [["restart", "a.service"]])
+        self.assertNotIn("pending", self.state["systemd"]["units"]["a.service"])
+
+    def test_restart_units_leaves_what_the_section_must_restart(self):
+        raw = {"system": {"a.service": {**SERVICE, "enable": True}}}
+        # A unit file tools did not write, for a running service.
+        os.makedirs(self.sysdir)
+        with open(self.path("a.service"), "w") as f:
+            f.write("[Service]\nExecStart=/other\n")
+        self.fake.active.add("a.service")
+        self.assertEqual(self.restart_units(raw, "a.service"), (True, set()))
+        self.state = {"systemd": {"dir": self.sysdir, "units": {"a.service": {}}}}
+        self.assertEqual(self.restart_units(raw, "a.service"), (True, set()))
+        os.unlink(self.path("a.service"))
+        self.state = {}
+        self.deploy(raw)
+        self.fake.calls.clear()
+        self.fake.need_reload.add("a.service")
+        self.assertEqual(self.restart_units(raw, "a.service"), (True, set()))
+        self.fake.need_reload.clear()
+        socket = {"system": {"a.socket": {"enable": True}}}
+        self.assertEqual(self.restart_units(socket, "a.socket"), (True, set()))
+        self.assertEqual(self.fake.changing(), [])
+
     def test_pending_prefixes(self):
         state = {}
         secrets_flow.add_pending_restarts(
