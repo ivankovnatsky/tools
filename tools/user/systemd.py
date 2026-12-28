@@ -28,8 +28,10 @@ every path and the command runner.
 Each run manages one scope: as the login user `systemctl --user` and the user's
 units only; as root (`sudo tools deploy`) the system units only. State records, per
 unit, the hash of each file tools wrote and whether tools enabled or masked it; a
-file tools did not write is never replaced (an identical one is adopted) and a
-removed one is trashed only while it still matches. Vendor units are never edited:
+file tools did not write is never replaced (an identical one is adopted). A file
+dropped from the config goes only while it still matches: to the Trash as the user,
+deleted as root, which has no Trash. One edited by hand is left, still tracked, and a
+dropped unit with such a file is not stopped or disabled. Vendor units are never edited:
 change them with `dropIn`.
 """
 
@@ -493,7 +495,7 @@ class FileChange:
     unit: str
     kind: str  # "unit" or "dropIn"
     path: str
-    data: Optional[bytes]  # None: trash it
+    data: Optional[bytes]  # None: remove it
     old: Optional[bytes] = None
     action: str = ""  # create, update, adopt, remove, forget
 
@@ -518,9 +520,10 @@ class Plan:
     restart_old: set = field(default_factory=set)  # old services that are enabled: start again
     marked: List[Tuple[str, str, str]] = field(default_factory=list)  # socket, mark, started
     unmark: List[Tuple[str, str, str]] = field(default_factory=list)  # socket, mark, settled
-    reset: List[str] = field(default_factory=list)  # unit file trashed: reset-failed
+    reset: List[str] = field(default_factory=list)  # unit file removed: reset-failed
     records: Dict[str, Dict] = field(default_factory=dict)  # state after a clean apply
     forget: List[Tuple[str, str]] = field(default_factory=list)  # name, why
+    kept: List[Tuple[str, str]] = field(default_factory=list)  # edited, still tracked: name, why
     later: List[Tuple[str, str]] = field(default_factory=list)  # restart skipped: name, why
     units_done: set = field(default_factory=set)
     need_reload: bool = False  # a unit's files changed since the manager last loaded them
@@ -663,8 +666,7 @@ def _plan_file(
         if not exists:
             p.files.append(FileChange(name, kind, path, None, action="forget"))
         elif problem or _sha(old) != tracked:
-            p.files.append(FileChange(name, kind, path, None, old, "forget"))
-            p.forget.append((f"{name} {kind}", f"{path} changed since tools wrote it; left"))
+            p.kept.append((f"{name} {kind}", f"{path} changed since tools wrote it"))
         else:
             p.files.append(FileChange(name, kind, path, None, old, "remove"))
         return None
@@ -737,9 +739,12 @@ def plan(units: List[Unit], errors: List[str], state: Dict, env: Env,
             elif c.data is None or c.action == "create":
                 adopted.discard(c.kind)
             new["adopted"] = sorted(adopted) or None
-        new["dropInDir"] = u.drop_in is not None and (
-            bool(rec.get("dropInDir")) or not os.path.isdir(os.path.dirname(where["dropIn"]))
-        )
+        if u.drop_in is not None:
+            new["dropInDir"] = bool(rec.get("dropInDir")) or not os.path.isdir(
+                os.path.dirname(where["dropIn"])
+            )
+        elif new["dropIn"]:
+            new["dropInDir"] = rec.get("dropInDir")
         if u.mask:
             if not now.masked:
                 p.mask.append(u.name)
@@ -1059,9 +1064,15 @@ def _settle(records: Dict[str, Dict], name: str, key: str, svc: str) -> None:
 
 def _plan_removal(p: Plan, name: str, rec: Dict, env: Env) -> None:
     where = paths(name, env)
-    before = len(p.files)
+    before, forgotten, kept = len(p.files), len(p.forget), len(p.kept)
     _plan_file(p, name, "unit", where["unit"], None, rec)
     _plan_file(p, name, "dropIn", where["dropIn"], None, rec)
+    # With no unit file left (its template goes), only the edited drop-in is kept.
+    if len(p.kept) > kept and (os.path.lexists(where["unit"]) or _left(name, p, env)):
+        why = "; ".join(w for _n, w in p.kept[kept:])
+        del p.files[before:], p.forget[forgotten:]
+        p.kept[kept:] = [(name, why)]
+        return
     removing_unit = any(c.kind == "unit" and c.action == "remove" for c in p.files[before:])
     if _template(name):
         p.need_reload |= bool(rec.get("pending"))
@@ -1130,10 +1141,19 @@ def _write(c: FileChange) -> bool:
 
 
 def _remove(c: FileChange, rec: Dict, env: Env) -> bool:
+    exists, now, problem = _read(c.path)
+    if c.kind == "dropIn" and os.path.islink(os.path.dirname(c.path)):
+        problem = f"{os.path.dirname(c.path)} is a symlink"
+    if exists and (problem or now != c.old):
+        log(f"systemd: not removing {c.path}: {problem or 'changed since planning'}", Color.RED)
+        return False
     try:
-        env.trash(c.path)
+        if not env.root:
+            env.trash(c.path)
+        elif exists:
+            os.unlink(c.path)
     except OSError as e:
-        log(f"systemd: cannot trash {c.path}: {e}", Color.RED)
+        log(f"systemd: cannot remove {c.path}: {e}", Color.RED)
         return False
     log(f"Removed {c.path}", Color.GREEN)
     if c.kind == "dropIn" and rec.get("dropInDir"):
@@ -1145,7 +1165,7 @@ def _remove(c: FileChange, rec: Dict, env: Env) -> bool:
 
 
 def apply(p: Plan, state: Dict, env: Env) -> bool:
-    """Run the plan in a fixed order: stop, disable, unmask, write and trash files, one
+    """Run the plan in a fixed order: stop, disable, unmask, write and remove files, one
     daemon-reload, mask, reenable, enable --now and restarts (sockets, then the rest),
     socket groups, reset-failed. State keeps a removed unit until its files are gone;
     a unit whose step failed is `pending`."""
@@ -1206,7 +1226,7 @@ def apply(p: Plan, state: Dict, env: Env) -> bool:
         step(name, "unmask", "unmask", name)
 
     def keep(c: FileChange) -> None:
-        """The file was not written or trashed: its record stays as it was."""
+        """The file was not written or removed: its record stays as it was."""
         failed.add(c.unit)
         old = tracked.get(c.unit) or {}
         rec = records.setdefault(c.unit, {})
@@ -1238,6 +1258,8 @@ def apply(p: Plan, state: Dict, env: Env) -> bool:
             records.get(c.unit, {}).pop(c.kind, None)
     for name, why in p.forget:
         log(f"systemd: forget {name}: {why}", Color.YELLOW)
+    for name, why in p.kept:
+        log(f"systemd: not removing {name}: {why}; still tracked", Color.YELLOW)
     for name, why in p.later:
         log(f"systemd: {name} not restarted ({why}); takes effect after reboot", Color.YELLOW)
     reloaded = not (reload or p.need_reload) or _ok(env, "daemon-reload", "daemon-reload")
@@ -1304,9 +1326,9 @@ def apply(p: Plan, state: Dict, env: Env) -> bool:
     for name in p.reset:
         if name not in failed:
             systemctl(env, "reset-failed", name)
-    blocked = {n for n, _why in p.blocked}
+    untouched = {n for n, _why in p.blocked + p.kept}
     for name in list(records):
-        if name in blocked:
+        if name in untouched:
             continue
         if name in failed:
             records[name]["pending"] = True
@@ -1547,6 +1569,7 @@ def diff_systemd(
         elif c.action == "remove":
             rows.append(f"  - remove {c.path}")
     rows += [f"  ~ forget {n} ({why})" for n, why in p.forget]
+    rows += [f"  ? not removing {n}: {why}; still tracked" for n, why in p.kept]
     rows += [f"  ~ unmask {scope}/{n}" for n in p.unmask]
     rows += [f"  ~ mask {scope}/{n}" for n in p.mask]
     rows += [f"  ~ disable --now {scope}/{n}" for n in p.disable]

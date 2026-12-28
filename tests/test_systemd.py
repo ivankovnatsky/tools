@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import io
 import os
 import shutil
@@ -8,7 +9,7 @@ from unittest import mock
 
 import trash_fake
 
-from tools import cli, privilege
+from tools import cli, fsutil, privilege
 from tools.state import save_json
 from tools.user import secrets_flow, systemd
 
@@ -16,6 +17,7 @@ setUpModule = trash_fake.start
 tearDownModule = trash_fake.stop
 
 SYSTEMCTL = "/usr/bin/systemctl"
+REAL_TRASH_ARGV = fsutil.trash_argv
 ANALYZE = "/usr/bin/systemd-analyze"
 
 
@@ -142,6 +144,15 @@ class FakeSystemctl:
         return 0, "", ""
 
 
+def trash_as_root(path):
+    """fsutil.trash as it behaves for root, without trash_fake's stand-in."""
+    with (
+        mock.patch.object(fsutil, "trash_argv", REAL_TRASH_ARGV),
+        mock.patch.object(fsutil.os, "geteuid", return_value=0),
+    ):
+        return fsutil.trash(path)
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="tools-test-systemd-")
@@ -157,6 +168,8 @@ class Base(unittest.TestCase):
         self.state = {}
 
     def env(self, root=True, **kw):
+        if root:
+            kw.setdefault("trash", trash_as_root)
         e = systemd.Env(
             system_dir=self.sysdir,
             booted_marker=self.tmp,
@@ -376,10 +389,144 @@ class SystemScopeTest(Base):
         with open(self.path("a.service"), "a") as f:
             f.write("# edited\n")
         self.fake.calls.clear()
-        self.assertTrue(self.deploy(None))
-        self.assertTrue(os.path.exists(self.path("a.service")))
-        self.assertNotIn("systemd", self.state)
+        before = copy.deepcopy(self.state)
+        path = self.path("a.service")
+        for _ in range(2):
+            self.assertEqual(
+                self.diff(None),
+                [f"  ? not removing a.service: {path} changed since tools wrote it; still tracked"],
+            )
+            self.assertTrue(self.deploy(None))
+            self.assertIn("# edited", self.read("a.service"))
+            self.assertEqual(self.state, before)
         self.assertEqual(self.fake.changing(), [])
+        os.unlink(path)
+        self.assertTrue(self.deploy(None))
+        self.assertNotIn("systemd", self.state)
+
+    def test_edited_enabled_unit_is_left_alone_whole(self):
+        for edited in (["a.service"], ["a.service.d", "tools.conf"]):
+            with self.subTest(edited=edited):
+                entry = {**SERVICE, "dropIn": {"Service": {"Nice": 1}}, "enable": True}
+                self.assertTrue(self.deploy({"system": {"a.service": entry}}))
+                with open(self.path(*edited), "a") as f:
+                    f.write("# edited\n")
+                before = copy.deepcopy(self.state)
+                self.fake.calls.clear()
+                self.assertTrue(self.deploy({"system": {}}))
+                self.assertEqual(self.fake.changing(), [])
+                self.assertEqual(self.state, before)
+                self.assertTrue(os.path.exists(self.path("a.service")))
+                self.assertTrue(os.path.exists(self.path("a.service.d", "tools.conf")))
+                self.assertTrue({"a.service"} <= self.fake.enabled & self.fake.active)
+                shutil.rmtree(self.sysdir)
+                self.state.clear()
+
+    def test_edited_drop_in_of_a_configured_unit_stays_tracked(self):
+        both = {**SERVICE, "dropIn": {"Service": {"Nice": 1}}}
+        self.deploy({"system": {"a.service": both}})
+        original = self.read("a.service.d", "tools.conf")
+        with open(self.path("a.service.d", "tools.conf"), "a") as f:
+            f.write("# edited\n")
+        before = copy.deepcopy(self.state)
+        self.assertTrue(self.deploy({"system": {"a.service": SERVICE}}))
+        self.assertIn("# edited", self.read("a.service.d", "tools.conf"))
+        self.assertEqual(self.state, before)
+        with open(self.path("a.service.d", "tools.conf"), "w") as f:
+            f.write(original)
+        self.assertTrue(self.deploy({"system": {"a.service": SERVICE}}))
+        self.assertFalse(os.path.exists(self.path("a.service.d")))
+
+    def test_root_deletes_without_the_trash(self):
+        units = {
+            "a.service": {**SERVICE, "dropIn": {"Service": {"Nice": 1}}, "enable": True},
+            "a.timer": TIMER,
+            "b.socket": {"unit": {"Socket": {"ListenStream": 1}}, "enable": True},
+        }
+        self.assertTrue(self.deploy({"system": units}))
+        self.fake.calls.clear()
+        with mock.patch.object(fsutil, "trash", side_effect=AssertionError):
+            self.assertTrue(self.deploy({"system": {}}))
+        self.assertEqual(os.listdir(self.sysdir), [])
+        self.assertEqual(self.fake.enabled | self.fake.active, set())
+        self.assertEqual(self.fake.changing().count(["daemon-reload"]), 1)
+        self.assertNotIn("systemd", self.state)
+
+    def test_file_edited_while_stopping_is_not_deleted(self):
+        self.deploy({"system": {"a.service": SERVICE}})
+        env = self.env()
+
+        def run(cmd, **kw):
+            if "stop" in cmd:
+                with open(self.path("a.service"), "a") as f:
+                    f.write("# edited\n")
+            return self.fake.run(cmd, **kw)
+
+        env.run = run
+        self.assertFalse(systemd.install_systemd({"system": {}}, self.state, env))
+        self.assertIn("# edited", self.read("a.service"))
+        self.assertIn("unit", self.state["systemd"]["units"]["a.service"])
+
+    def test_drop_in_dir_symlinked_while_stopping_is_not_followed(self):
+        self.deploy({"system": {"a.service": {**SERVICE, "dropIn": {"Service": {"Nice": 1}}}}})
+        env, moved = self.env(), os.path.join(self.tmp, "elsewhere")
+
+        def run(cmd, **kw):
+            if "stop" in cmd:
+                os.rename(self.path("a.service.d"), moved)
+                os.symlink(moved, self.path("a.service.d"))
+            return self.fake.run(cmd, **kw)
+
+        env.run = run
+        self.assertFalse(systemd.install_systemd({"system": {}}, self.state, env))
+        self.assertTrue(os.path.exists(os.path.join(moved, "tools.conf")))
+
+    def test_instance_with_edited_drop_in_stops_with_its_template(self):
+        instance = {"dropIn": {"Service": {"Nice": 1}}, "enable": True}
+        self.assertTrue(self.deploy({"system": {"t@.service": SERVICE, "t@a.service": instance}}))
+        with open(self.path("t@a.service.d", "tools.conf"), "a") as f:
+            f.write("# edited\n")
+        self.fake.fail.add(("disable", "t@a.service"))
+        self.assertFalse(self.deploy({"system": {}}))
+        self.fake.fail.clear()
+        self.fake.vendor.add("t@a.service")  # still loaded: no reload since
+        self.assertTrue(self.deploy({"system": {}}))
+        self.assertEqual(self.fake.enabled | self.fake.active, set())
+        self.assertFalse(os.path.exists(self.path("t@.service")))
+        self.assertIn("# edited", self.read("t@a.service.d", "tools.conf"))
+        self.fake.calls.clear()
+        self.assertTrue(self.deploy({"system": {}}))
+        self.assertEqual(self.fake.changing(), [])
+        rec = self.state["systemd"]["units"]["t@a.service"]
+        self.assertEqual(set(rec), {"dropIn", "dropInDir"})
+
+    def test_failed_delete_is_retried(self):
+        self.deploy({"system": {"a.timer": TIMER, "b.service": SERVICE}})
+        real = os.unlink
+
+        def unlink(path, *a, **kw):
+            if str(path).endswith("a.timer"):
+                raise OSError(30, "Read-only file system")
+            return real(path, *a, **kw)
+
+        with mock.patch.object(systemd.os, "unlink", unlink):
+            self.assertFalse(self.deploy({"system": {}}))
+        units = self.state["systemd"]["units"]
+        self.assertEqual(list(units), ["a.timer"])
+        self.assertTrue(units["a.timer"]["unit"] and units["a.timer"]["pending"])
+        self.assertFalse(os.path.exists(self.path("b.service")))
+        self.assertTrue(self.deploy({"system": {}}))
+        self.assertFalse(os.path.exists(self.path("a.timer")))
+        self.assertNotIn("systemd", self.state)
+
+    def test_dropped_unit_whose_file_is_gone(self):
+        self.deploy({"system": {"a.timer": TIMER}})
+        os.unlink(self.path("a.timer"))
+        self.fake.need_reload.add("a.timer")
+        self.fake.calls.clear()
+        self.assertTrue(self.deploy({"system": {}}))
+        self.assertEqual(self.fake.changing(), [["daemon-reload"]])
+        self.assertNotIn("systemd", self.state)
 
     def test_drop_in_on_vendor_unit(self):
         self.vendor("caddy.service")
@@ -524,17 +671,11 @@ class SystemScopeTest(Base):
         self.assertTrue(self.deploy(raw))
         self.assertEqual(self.fake.changing(), [["daemon-reload"]])
 
-    def test_failed_drop_in_trash_keeps_ownership(self):
+    def test_failed_drop_in_removal_keeps_ownership(self):
         self.fake.vendor.add("v.service")
         self.deploy({"system": {"v.service": {"dropIn": {"Service": {"Nice": 1}}, "enable": True}}})
-        with mock.patch.object(systemd.fsutil, "trash", side_effect=OSError("no trash")):
-            env = self.env()
-            env.trash = systemd.fsutil.trash
-            self.assertFalse(
-                systemd.install_systemd(
-                    {"system": {"v.service": {"enable": True}}}, self.state, env
-                )
-            )
+        with mock.patch.object(systemd.os, "unlink", side_effect=OSError("read-only")):
+            self.assertFalse(self.deploy({"system": {"v.service": {"enable": True}}}))
         self.assertIn("dropIn", self.state["systemd"]["units"]["v.service"])
         self.assertTrue(self.deploy({"system": {"v.service": {"enable": True}}}))
         self.assertFalse(os.path.exists(self.path("v.service.d", "tools.conf")))
@@ -2050,6 +2191,16 @@ class SystemScopeTest(Base):
 
 
 class UserScopeTest(Base):
+    def test_removed_unit_goes_to_the_trash(self):
+        self.deploy({"user": {"a.service": SERVICE}}, root=False)
+        trashed = []
+        env = self.env(root=False, trash=lambda p: trashed.append(p) or fsutil.trash(p))
+        path = os.path.join(env.user_dir, "a.service")
+        self.assertTrue(systemd.install_systemd({"user": {}}, self.state, env))
+        self.assertEqual(trashed, [path])
+        self.assertFalse(os.path.exists(path))
+        self.assertNotIn("systemd", self.state)
+
     def test_user_units(self):
         raw = {
             "user": {"sync.service": {**SERVICE, "enable": True}},
