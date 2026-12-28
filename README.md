@@ -131,7 +131,7 @@ Use only the ones you need. The [example config](examples/config.yaml) and its
 
 | For | Sections |
 | --- | --- |
-| [Packages](#packages) | `brew`, `uv`, `npm`, `bun`, `go`, `cargo`, `pi`, `flatpak`, `ollamaModels`, `pacman`, `aur` |
+| [Packages](#packages) | `brew`, `uv`, `npm`, `bun`, `go`, `cargo`, `pi`, `flatpak`, `ollamaModels`, `pacman`, `aur`, `nix` |
 | [Files](#files) | `files`, `links`, `fetch`, `gitRepos`, `curlShell`, `skills`, `env` |
 | [Secrets](#secrets) | `sops`, `templates` |
 | [Services](#services) | `launchd`, `systemd` |
@@ -172,6 +172,10 @@ upgrade those. Pinned packages stay where they are.
   upgrades are done.
 - **`aur`** (Arch Linux, sudo): builds run as you, with code written by strangers. Read each
   PKGBUILD first, and use `pin` to stay on a commit you have checked.
+- **`nix`** (sudo, experimental: not tested on a real machine yet): installs Nix when it is missing, from a release you pin by checksum,
+  and writes your settings to `/etc/nix/nix.custom.conf`. A changed setting restarts
+  the Nix daemon, which can stop running builds. Dropping the section removes the
+  settings, never Nix itself.
 
 ### Files
 

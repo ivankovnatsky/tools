@@ -566,6 +566,7 @@ class RootOrderTest(unittest.TestCase):
         names = {
             "pacman": "install_pacman",
             "files": "install_files",
+            "nix": "install_nix",
             "users": "install_users",
             "settingsctl": "install_settingsctl",
             "launchd": "install_launchd",
@@ -590,6 +591,7 @@ class RootOrderTest(unittest.TestCase):
             for has in (
                 "pacman_has_work",
                 "files_has_system_work",
+                "nix_has_work",
                 "users_has_work",
                 "settingsctl_has_root_work",
                 "launchd_has_work",
@@ -632,6 +634,7 @@ class RootOrderTest(unittest.TestCase):
 
         others = {
             "install_pacman": "pacman",
+            "install_nix": "nix",
             "install_users": "users",
             "install_settingsctl": "settingsctl",
             "install_launchd": "launchd",
@@ -641,6 +644,7 @@ class RootOrderTest(unittest.TestCase):
             for has in (
                 "pacman_has_work",
                 "files_has_system_work",
+                "nix_has_work",
                 "users_has_work",
                 "settingsctl_has_root_work",
                 "launchd_has_work",
@@ -670,6 +674,7 @@ class RootOrderTest(unittest.TestCase):
                 "pacman",
                 "files",
                 "users",
+                "nix",
                 "settingsctl",
                 "hooks",
                 "launchd",
@@ -702,6 +707,7 @@ class RootOrderTest(unittest.TestCase):
         names = {
             "pacman": "diff_pacman",
             "files": "_diff_files",
+            "nix": "diff_nix",
             "users": "diff_users",
             "settingsctl": "diff_settingsctl",
             "launchd": "diff_launchd",
@@ -711,6 +717,7 @@ class RootOrderTest(unittest.TestCase):
             for has in (
                 "pacman_has_work",
                 "files_has_system_work",
+                "nix_has_work",
                 "users_has_work",
                 "settingsctl_has_root_work",
                 "launchd_has_work",

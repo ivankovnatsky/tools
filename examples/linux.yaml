@@ -3,7 +3,7 @@
 
 # Arch Linux packages, needs sudo.
 pacman:
-  packages: [base-devel, git, neovim]
+  packages: [base-devel, git, neovim, nix]
   protected: [linux, openssh, sudo, "nvidia-*"] # never removed
 
 # Packages built from the AUR, or from your own PKGBUILD. Needs sudo.
@@ -12,6 +12,16 @@ aur:
     - zsa-zapp
     - { name: immich-server, pkgbase: immich } # when the AUR repo has another name
     - { name: foo, pin: 4b667f1 } # stay on this commit
+
+# Settings for the Nix that `nix` in pacman.packages above installs, needs sudo.
+# Experimental, not tested on a real machine yet.
+# Add this line to /etc/nix/nix.conf: !include nix.custom.conf
+# and enable nix-daemon.socket under systemd.
+nix:
+  settings:
+    experimental-features: [nix-command, flakes]
+  # Without pacman, the NixOS project's installer. The sha256 is on its release page.
+  # installer: { version: 2.35.4, sha256: ... }
 
 # Accounts and login shells, needs sudo. A person's shell must be in
 # /etc/shells.

@@ -44,6 +44,9 @@ from tools.user.launchd import diff_launchd
 from tools.user.launchd import has_work as launchd_has_work
 from tools.user.links import diff_links
 from tools.user.links import has_work as links_has_work
+from tools.user.nix import diff_nix
+from tools.user.nix import from_pacman as nix_from_pacman
+from tools.user.nix import has_work as nix_has_work
 from tools.user.npm import CONFIG_FILE_REMOVED
 from tools.user.ollama_models import diff_ollama_models
 from tools.user.pacman import diff_pacman
@@ -964,6 +967,16 @@ def show_diff(
         if changes:
             sections.append(("aur", changes))
 
+    if "nix" in active and nix_has_work(config.get("nix"), root_state):
+        changes = diff_nix(
+            config.get("nix"),
+            root_state,
+            root=False,
+            pacman="pacman" in active and nix_from_pacman(config),
+        )
+        if changes:
+            sections.append(("nix", changes))
+
     if "plist" in active and plist_has_work(config.get("plist"), state):
         changes = diff_plist(config.get("plist"), state)
         if changes:
@@ -1105,6 +1118,15 @@ def _root_sections(
             lambda: files_has_system_work(config.get("files"), state),
             lambda: _diff_files(
                 config.get("files") or [], config_dir, state, owners.for_files(), system=True
+            ),
+        ),
+        "nix": (
+            lambda: nix_has_work(config.get("nix"), state),
+            lambda: diff_nix(
+                config.get("nix"),
+                state,
+                pacman="pacman" in active and nix_from_pacman(config),
+                conflicts=owners.for_files(),
             ),
         ),
         "users": (
