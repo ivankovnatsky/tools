@@ -1457,10 +1457,13 @@ def apply(config, scope, only, approve, update):
     "--config-dir",
     type=click.Path(file_okay=False),
     help="Directory relative sources resolve against (default: a directory argument "
-    "itself, else the file's directory).",
+    "itself, else the file's directory). For a file argument, also the one whose lib/ "
+    "Python configs import from.",
 )
 def validate(configs, platform, config_dir):
-    """Check config files load and validate, without running commands or writing."""
+    """Check config files load and validate, without running commands or writing.
+
+    Python config files are the exception: loading one runs its code."""
     failed = 0
     for path in configs:
         try:
