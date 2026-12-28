@@ -51,6 +51,7 @@ npm:
 
 uv:
   packages: {}
+  # updates: follow # a plain deploy upgrades git+file:// packages behind their checkout
 
 # Homebrew, macOS only.
 brew:

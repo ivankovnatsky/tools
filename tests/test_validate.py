@@ -66,6 +66,19 @@ class ValidateTest(unittest.TestCase):
             "uv.packages.ruff: restartUnits must be a list of strings",
         )
 
+    def test_updates_mode(self):
+        for value in ("manual", "follow"):
+            path = self._write("h.yaml", f"uv:\n  updates: {value}\n  packages: {{}}\n")
+            self.assertEqual(self._validate(path).exit_code, 0)
+        self._fails(
+            "uv:\n  updates: always\n  packages: {}\n",
+            "uv.updates must be one of ['manual', 'follow'], got 'always'",
+        )
+        self._fails(
+            "npm:\n  updates: follow\n  packages: {}\n",
+            "npm: unknown keys ['updates'] (expected ['packages', 'configFile'])",
+        )
+
     def test_users_keys_follow_the_platform(self):
         path = self._write("h.yaml", "users:\n  bob:\n    shell: /bin/bash\n    linger: true\n")
         self.assertEqual(self._validate(path, "--platform", "linux").exit_code, 0)

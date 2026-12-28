@@ -50,6 +50,11 @@ def _git_output(args: List[str], env: Dict, cwd: Optional[str]) -> str:
     return out.strip() if code == 0 else ""
 
 
+def _local_git(args: List[str], repo: str) -> tuple[int, str]:
+    """(returncode, stdout) of a git command that must not reach the network."""
+    return _git_run(args, {**os.environ, "GIT_NO_LAZY_FETCH": "1"}, repo)
+
+
 def _git_run(args: List[str], env: Dict, cwd: Optional[str]) -> tuple[int, str]:
     try:
         result = subprocess.run(
@@ -61,14 +66,14 @@ def _git_run(args: List[str], env: Dict, cwd: Optional[str]) -> tuple[int, str]:
             cwd=cwd,
             timeout=60,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return 127, ""
     return result.returncode, result.stdout
 
 
 def _split_git_source(source: str):
     """``git+<url>[@ref][#subdirectory=dir]`` -> (url, ref, subdirectory), or None."""
-    if not source.startswith("git+"):
+    if not isinstance(source, str) or not source.startswith("git+"):
         return None
     base, _, fragment = source[4:].partition("#")
     subdirectory = ""
@@ -78,7 +83,7 @@ def _split_git_source(source: str):
             subdirectory = value.strip("/")
     ref = ""
     head, sep, tail = base.rpartition("@")
-    if sep and "/" not in tail and "://" in head and "/" in head.split("://", 1)[1]:
+    if sep and "://" in head and "/" in head.split("://", 1)[1]:
         base, ref = head, tail
     return base, ref, subdirectory
 
@@ -148,30 +153,37 @@ def _uses_workspace(pyproject: Dict) -> bool:
     return False
 
 
-def _ancestor_workspace(repo: str, commit: str, subdirectory: str) -> bool:
+def _declares_workspace(repo: str, commit: str, path: str) -> bool:
+    code, out = _local_git(["show", f"{commit}:{path}"], repo)
+    if code != 0:
+        return False
+    try:
+        uv = _uv_table(tomllib.loads(out))
+    except tomllib.TOMLDecodeError:
+        return True
+    return not isinstance(uv, dict) or "workspace" in uv or "sources" in uv
+
+
+def _ancestor_workspace(repo: str, commit: str, subdirectory: str, cache: Dict) -> bool:
     """A pyproject.toml above the package, up to the repo root, declares a uv
     workspace or sources (members can then build from anywhere in it)."""
     parent = subdirectory
     while parent:
         parent = posixpath.dirname(parent)
         path = f"{parent}/pyproject.toml" if parent else "pyproject.toml"
-        code, out = _git(["show", f"{commit}:{path}"], cwd=repo)
-        if code != 0:
-            continue
-        try:
-            uv = _uv_table(tomllib.loads(out))
-        except tomllib.TOMLDecodeError:
-            return True
-        if not isinstance(uv, dict) or "workspace" in uv or "sources" in uv:
+        key = ("workspace", repo, commit, path)
+        if key not in cache:
+            cache[key] = _declares_workspace(repo, commit, path)
+        if cache[key]:
             return True
     return False
 
 
-def _build_paths(repo: str, commit: str, subdirectory: str) -> Optional[List[str]]:
+def _build_paths(repo: str, commit: str, subdirectory: str, cache: Dict) -> Optional[List[str]]:
     """Repo paths a subdirectory package builds from: itself plus the ``../`` paths
     its pyproject.toml names (hatch force-include, path sources); None when one
     leaves the repo or the file cannot be read."""
-    code, out = _git(["show", f"{commit}:{subdirectory}/pyproject.toml"], cwd=repo)
+    code, out = _local_git(["show", f"{commit}:{subdirectory}/pyproject.toml"], repo)
     if code != 0:
         return None
     try:
@@ -193,7 +205,7 @@ def _build_paths(repo: str, commit: str, subdirectory: str) -> Optional[List[str
         ):
             found.add(value)
 
-    if _uses_workspace(data) or _ancestor_workspace(repo, commit, subdirectory):
+    if _uses_workspace(data) or _ancestor_workspace(repo, commit, subdirectory, cache):
         return None
     walk(data)
     paths = [subdirectory]
@@ -205,6 +217,85 @@ def _build_paths(repo: str, commit: str, subdirectory: str) -> Optional[List[str
     return paths
 
 
+CURRENT, BEHIND, UNKNOWN = "current", "behind", "unknown"
+
+
+def _local_status(pkg: str, parsed: tuple, tool_dir: str, cache: Dict) -> tuple[str, str]:
+    """(status, detail) of an installed ``git+file://`` package against its checkout.
+
+    BEHIND: files it builds from differ between the two commits, or that cannot be
+    narrowed down; an upgrade then makes the commits equal. UNKNOWN: the install
+    or the checkout cannot be read, or the checkout lacks the installed commit."""
+    key = ("status", pkg)
+    if key not in cache:
+        cache[key] = _compare_local(pkg, parsed, tool_dir, cache)
+    return cache[key]
+
+
+def _compare_local(pkg: str, parsed: tuple, tool_dir: str, cache: Dict) -> tuple[str, str]:
+    url, ref, subdirectory = parsed
+    installed = _installed_commit(pkg, tool_dir, url, subdirectory)
+    if not installed:
+        return UNKNOWN, "no installed commit recorded for this source"
+    repo = _local_repo(url)
+    key = ("file", repo, ref)
+    if key not in cache:
+        code, out = _local_git(["rev-parse", "--verify", f"{ref or 'HEAD'}^{{commit}}"], repo)
+        cache[key] = out.strip() if code == 0 else ""
+    target = cache[key]
+    if not target:
+        return UNKNOWN, f"cannot read {ref or 'HEAD'} in {repo}"
+    if installed == target:
+        return CURRENT, ""
+    paths = _build_paths(repo, target, subdirectory, cache) if subdirectory else None
+    if paths is None:
+        # An empty subdirectory names the commit's root tree.
+        for name, what in (
+            (f"{installed}^{{commit}}", f"commit {installed[:7]}"),
+            (f"{target}:{subdirectory}", f"{subdirectory} at {target[:7]}"),
+        ):
+            if _local_git(["cat-file", "-e", name], repo)[0] != 0:
+                return UNKNOWN, f"no {what} in {repo}"
+    else:
+        code, _ = _local_git(["diff", "--quiet", installed, target, "--", *paths], repo)
+        if code == 0:
+            return CURRENT, ""
+        if code != 1:
+            return UNKNOWN, f"cannot compare {installed[:7]} with {target[:7]} in {repo}"
+    return BEHIND, f"{installed[:7]} -> {target[:7]}"
+
+
+def _local_repo(url: str) -> str:
+    return unquote(urlsplit(url).path)
+
+
+def _pinned_ref(repo: str, ref: str, cache: Dict) -> bool:
+    """``ref`` is a tag or a commit, not a branch."""
+    key = ("pinned", repo, ref)
+    if key not in cache:
+        code, out = _local_git(["rev-parse", "--symbolic-full-name", ref], repo)
+        cache[key] = code == 0 and (not out.strip() or out.startswith("refs/tags/"))
+    return cache[key]
+
+
+def follow_status(
+    pkg: str, pkg_info: Dict, tool_dir: Optional[str], cache: Dict
+) -> Optional[tuple[str, str]]:
+    """`_local_status` of a package `updates: follow` covers, else None: other
+    sources need the network, and a pinned one stays where it is."""
+    parsed = _split_git_source(get_pkg_source(pkg_info))
+    if not parsed or not tool_dir or not pkg_unpinned(pkg_info):
+        return None
+    url, ref, _ = parsed
+    if not url.startswith("file://") or (ref and _pinned_ref(_local_repo(url), ref, cache)):
+        return None
+    return _local_status(pkg, parsed, tool_dir, cache)
+
+
+def follows(uv_config) -> bool:
+    return isinstance(uv_config, dict) and uv_config.get("updates") == "follow"
+
+
 def _git_source_unchanged(pkg: str, pkg_info: Dict, tool_dir: str, cache: Dict) -> bool:
     """The git source's commit (for a local checkout, the files its subdirectory
     builds from) matches what uv installed; False whenever that is unknown.
@@ -213,25 +304,11 @@ def _git_source_unchanged(pkg: str, pkg_info: Dict, tool_dir: str, cache: Dict) 
     if not parsed or not tool_dir:
         return False
     url, ref, subdirectory = parsed
+    if url.startswith("file://"):
+        return _local_status(pkg, parsed, tool_dir, cache)[0] == CURRENT
     installed = _installed_commit(pkg, tool_dir, url, subdirectory)
     if not installed:
         return False
-    if url.startswith("file://"):
-        repo = unquote(urlsplit(url).path)
-        key = ("file", repo, ref)
-        if key not in cache:
-            code, out = _git(["rev-parse", "--verify", f"{ref or 'HEAD'}^{{commit}}"], cwd=repo)
-            cache[key] = out.strip() if code == 0 else ""
-        target = cache[key]
-        if not target:
-            return False
-        if installed == target:
-            return True
-        paths = _build_paths(repo, target, subdirectory) if subdirectory else None
-        if paths is None:
-            return False
-        code, _ = _git(["diff", "--quiet", installed, target, "--", *paths], cwd=repo)
-        return code == 0
     key = ("remote", url, ref)
     if key not in cache:
         cache[key] = _remote_commit(url, ref)
@@ -343,11 +420,14 @@ def plan_installs(
     state: Dict,
     update: bool = False,
     files_declared: Optional[files_section.Declared] = None,
+    follow: bool = False,
+    git_cache: Optional[Dict] = None,
 ) -> Dict:
     """Run after removals: a removal can take a binary another package declares."""
     _, _, state_packages = _context(paths, state)
     actions = []
-    git_cache: Dict = {}
+    git_cache = {} if git_cache is None else git_cache
+    tool_dir = paths.get("uvToolDir")
     for pkg, pkg_info in packages.items():
         if pkg not in state_packages:
             actions.append((pkg, "install"))
@@ -360,7 +440,13 @@ def plan_installs(
         elif (
             update
             and pkg_unpinned(pkg_info)
-            and not _git_source_unchanged(pkg, pkg_info, paths.get("uvToolDir"), git_cache)
+            and not _git_source_unchanged(pkg, pkg_info, tool_dir, git_cache)
+        ):
+            actions.append((pkg, "upgrade"))
+        elif (
+            follow
+            and not update
+            and (follow_status(pkg, pkg_info, tool_dir, git_cache) or ("",))[0] == BEHIND
         ):
             actions.append((pkg, "upgrade"))
     units, unit_errors = secrets_flow.parse_package_units("uv", packages)
@@ -376,12 +462,25 @@ def plan(
     state: Dict,
     update: bool = False,
     files_declared: Optional[files_section.Declared] = None,
+    follow: bool = False,
+    git_cache: Optional[Dict] = None,
 ) -> Dict:
     """What deploy does with uv packages; the preview renders the same plan."""
     return {
         **plan_removals(packages, paths, state),
-        **plan_installs(packages, paths, state, update, files_declared),
+        **plan_installs(packages, paths, state, update, files_declared, follow, git_cache),
     }
+
+
+def local_statuses(packages: Dict, paths: Dict, actions, git_cache: Dict) -> Dict:
+    """`follow_status` of each installed package that ``actions`` upgrades or leaves alone."""
+    kinds = dict(actions)
+    found = {
+        pkg: follow_status(pkg, pkg_info, paths.get("uvToolDir"), git_cache)
+        for pkg, pkg_info in packages.items()
+        if kinds.get(pkg, "upgrade") == "upgrade"
+    }
+    return {pkg: status for pkg, status in found.items() if status}
 
 
 def install_uv_packages(
@@ -390,9 +489,11 @@ def install_uv_packages(
     state: Dict,
     update: bool = False,
     files_declared: Optional[files_section.Declared] = None,
+    follow: bool = False,
 ):
     """``files_declared``: `files.declared_targets` of the full config, or None
-    (--only) to leave stale `files` copies alone."""
+    (--only) to leave stale `files` copies alone. ``follow``: upgrade the packages
+    `follow_status` finds behind, without ``update``."""
     packages, ok = checked_packages("uv", packages)
     if not ok:
         return False
@@ -457,7 +558,7 @@ def install_uv_packages(
     # Install missing packages, reinstall on version change or when a declared
     # binary is gone. Persist each success so a later failure does not discard
     # progress.
-    p = plan_installs(packages, paths, state, update, files_declared)
+    p = plan_installs(packages, paths, state, update, files_declared, follow)
     to_install = [pkg for pkg, kind in p["actions"] if kind != "upgrade"]
     units = p["units"]
     for err in p["unit_errors"].values():
@@ -519,17 +620,16 @@ def install_uv_packages(
         debug("All UV packages already installed", Color.BLUE)
 
     # Sequential: `uv tool upgrade` takes the tool-dir lock before resolving.
-    if update:
-        for pkg in (pkg for pkg, kind in p["actions"] if kind == "upgrade"):
-            if pkg in units:
-                log(f"Upgrading UV package: {pkg}", Color.BLUE)
-                cmd = [f"{paths['uv']}/uv", "tool", "upgrade", pkg]
-                returncode, _, stderr = run_command(cmd, env)
-                if returncode != 0:
-                    log(f"Failed to upgrade UV package {pkg}: {stderr}", Color.RED)
-                    success = False
-                else:
-                    secrets_flow.owe_restarts(state, units[pkg], f"uv/{pkg}")
+    for pkg in (pkg for pkg, kind in p["actions"] if kind == "upgrade"):
+        if pkg in units:
+            log(f"Upgrading UV package: {pkg}", Color.BLUE)
+            cmd = [f"{paths['uv']}/uv", "tool", "upgrade", pkg]
+            returncode, _, stderr = run_command(cmd, env)
+            if returncode != 0:
+                log(f"Failed to upgrade UV package {pkg}: {stderr}", Color.RED)
+                success = False
+            else:
+                secrets_flow.owe_restarts(state, units[pkg], f"uv/{pkg}")
 
     # Refresh metadata for desired packages already installed and unchanged
     # (drops any legacy fields such as the old "binary").

@@ -260,7 +260,8 @@ def parse_on_change(value, label: str, key: str = "onChange") -> Optional[str]:
 
 
 # Diff rows starting with this are notes, not changes: they never prompt.
-SKIPPED_ROW = "  = skip "
+NOTE_ROW = "  = "
+SKIPPED_ROW = f"{NOTE_ROW}skip "
 
 
 def skipped_row(target: str) -> str:
@@ -284,6 +285,10 @@ PACKAGE_SECTION_KEYS = {
     section: ("packages", "configFile") if section in ("npm", "bun") else ("packages",)
     for section in PACKAGE_ENTRY_KEYS
 }
+PACKAGE_SECTION_KEYS["uv"] += ("updates",)
+# When a new version of an installed package arrives: `manual` (default) on
+# --update only, `follow` on every deploy.
+UPDATE_MODES = ("manual", "follow")
 
 
 def package_section_errors(section: str, section_config) -> List[str]:
@@ -296,6 +301,11 @@ def package_section_errors(section: str, section_config) -> List[str]:
     unknown = sorted((k for k in section_config if k not in allowed), key=str)
     if unknown:
         return [f"{section}: unknown keys {unknown} (expected {list(allowed)})"]
+    if "updates" in section_config and section_config["updates"] not in UPDATE_MODES:
+        return [
+            f"{section}.updates must be one of {list(UPDATE_MODES)}, "
+            f"got {section_config['updates']!r}"
+        ]
     return []
 
 

@@ -96,6 +96,7 @@ from tools.user.skills import install_skills
 from tools.user.skills import source_root as skills_source_root
 from tools.user.users import has_work as users_has_work
 from tools.user.users import install_users
+from tools.user.uv import follows as uv_follows
 from tools.user.uv import install_uv_packages
 from tools.util import PACKAGE_SECTION_KEYS, checked_section
 from tools.validate import section_errors
@@ -1181,7 +1182,9 @@ def _run_sections(
                 if view or "files" in null
                 else files_declared_targets(full.get("files"), config_dir, conflicts)
             )
-            success &= install_uv_packages(uv_packages, paths, state, update, files_declared)
+            success &= install_uv_packages(
+                uv_packages, paths, state, update, files_declared, uv_follows(config.get("uv"))
+            )
 
     if "go" in active and "go" not in bad:
         go_packages = config.get("go", {}).get("packages", {})

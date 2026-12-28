@@ -58,6 +58,7 @@ from tools.user.skills import has_work as skills_has_work
 from tools.user.users import diff_users
 from tools.user.users import has_work as users_has_work
 from tools.util import (
+    NOTE_ROW,
     SKIPPED_ROW,
     format_diff_bytes,
     get_pkg_post_install,
@@ -140,7 +141,8 @@ def _action_rows(section: str, p: Dict, packages: Dict, pkg: str, kind: str, by_
     elif kind == "relocate":
         row = f"  ~ reinstall {pkg} ({section} install dir changed)"
     else:
-        row = f"  ~ upgrade {pkg}"
+        status, detail = p.get("local", {}).get(pkg, ("", ""))
+        row = f"  ~ upgrade {pkg}" + (f" ({detail})" if status == uv_section.BEHIND else "")
     return [row] + _notify_rows(pkg_info)
 
 
@@ -228,9 +230,12 @@ def _diff_uv(
     update: bool = False,
     files_declared=None,
     taken_over: Optional[set] = None,
+    follow: bool = False,
 ):
     """``taken_over`` collects the `files` copies uv takes over, for `_diff_files`."""
-    p = uv_section.plan(packages, paths, state, update, files_declared)
+    git_cache: Dict = {}
+    p = uv_section.plan(packages, paths, state, update, files_declared, follow, git_cache)
+    p["local"] = uv_section.local_statuses(packages, paths, p["actions"], git_cache)
     if taken_over is not None:
         taken_over.update(p["takeover"].values())
     changes: List[str] = []
@@ -243,7 +248,21 @@ def _diff_uv(
     ]
     changes += _package_rows("uv", p, packages)
     changes += [f"  - remove {pkg}" for pkg in p["remove"]]
-    return changes
+    return changes + _uv_notes(p)
+
+
+def _uv_notes(p: Dict) -> List[str]:
+    """Rows for installed packages that differ from their checkout but stay as they are."""
+    acted = dict(p["actions"])
+    idle = {pkg: status for pkg, status in p["local"].items() if pkg not in acted}
+    rows = [
+        f"{NOTE_ROW}{status} {pkg} ({detail})"
+        for pkg, (status, detail) in idle.items()
+        if status != uv_section.CURRENT
+    ]
+    if any(status == uv_section.BEHIND for status, _ in idle.values()):
+        rows.append(f"{NOTE_ROW}deploy --update upgrades what is behind")
+    return rows
 
 
 def _diff_go(packages: Dict, paths: Dict, state: Dict, update: bool = False):
@@ -740,6 +759,7 @@ def show_diff(
                 if view or "files" in null
                 else files_declared_targets(full.get("files"), config_dir, registry()),
                 taken_over,
+                uv_section.follows(config.get("uv")),
             )
             if changes:
                 sections.append(("uv", changes))
@@ -1127,11 +1147,11 @@ def _root_sections(
 
 
 def _is_change(item) -> bool:
-    return not (isinstance(item, str) and item.startswith(SKIPPED_ROW))
+    return not (isinstance(item, str) and item.startswith(NOTE_ROW))
 
 
 def _print_sections(sections: list) -> bool:
-    """Print every row; only rows other than `skip: true` notes count as changes."""
+    """Print every row; only rows other than notes (`NOTE_ROW`) count as changes."""
     has_changes = any(_is_change(item) for _, items in sections for item in items)
     if sections:
         for i, (title, items) in enumerate(sections):

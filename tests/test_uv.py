@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from tools import cli
-from tools.diff import _diff_uv, show_diff
+from tools.diff import _diff_uv, _print_sections, show_diff
 from tools.user import files
 from tools.user import uv as uv_section
 from tools.user.uv import _uv_commit_spec, install_uv_packages, plan_installs
@@ -196,9 +196,7 @@ class UvUpdateTest(unittest.TestCase):
             self.assertEqual([c.args[0] for c in run.call_args_list], expected)
 
 
-class UvUpgradeUnchangedGitTest(unittest.TestCase):
-    """--update upgrades a git source only when the commit uv installed is stale."""
-
+class LocalCheckoutTest(unittest.TestCase):
     UNIT = "launchd:org.example.svc"
 
     def setUp(self):
@@ -237,6 +235,9 @@ class UvUpgradeUnchangedGitTest(unittest.TestCase):
         self.git("commit", "-q", "-m", "c")
         return self.git("rev-parse", "HEAD")
 
+    def head(self):
+        return self.git("rev-parse", "HEAD")
+
     def source(self, subdirectory="packages/a"):
         base = f"git+file://{self.repo}"
         return f"{base}#subdirectory={subdirectory}" if subdirectory else base
@@ -258,6 +259,10 @@ class UvUpgradeUnchangedGitTest(unittest.TestCase):
             for pkg, info in packages.items()
         }
         return {"uv": {"context": f"/bin|{self.tool_dir}", "packages": tracked}}
+
+
+class UvUpgradeUnchangedGitTest(LocalCheckoutTest):
+    """--update upgrades a git source only when the commit uv installed is stale."""
 
     def actions(self, packages):
         return plan_installs(packages, self.paths, self.state(packages), True)["actions"]
@@ -292,7 +297,10 @@ class UvUpgradeUnchangedGitTest(unittest.TestCase):
         state = self.state(packages)
         self.assertEqual(
             _diff_uv(packages, self.paths, copy.deepcopy(state), True),
-            ["  ~ upgrade a", f"    notify: {self.UNIT}"],
+            [
+                f"  ~ upgrade a ({self.installed[:7]} -> {self.head()[:7]})",
+                f"    notify: {self.UNIT}",
+            ],
         )
         with mock.patch("tools.user.uv.run_command", return_value=(0, "", "")) as run:
             with contextlib.redirect_stdout(io.StringIO()):
@@ -391,6 +399,160 @@ class UvUpgradeUnchangedGitTest(unittest.TestCase):
                 )
                 self.installed = self.commit()
                 self.assertEqual(self._sibling_change_actions(), [("a", "upgrade")])
+
+
+class UvFollowTest(LocalCheckoutTest):
+    """Installed packages behind their local checkout: a note, or with
+    `updates: follow` an upgrade on a plain deploy."""
+
+    HINT = "  = deploy --update upgrades what is behind"
+
+    def move_checkout(self):
+        self.record("a", self.installed)
+        self.write("packages/a/a.py", "a = 2\n")
+        self.commit()
+        return f"({self.installed[:7]} -> {self.head()[:7]})"
+
+    def rows(self, packages, follow=False):
+        return _diff_uv(packages, self.paths, self.state(packages), follow=follow)
+
+    def deploy(self, packages, follow, rc=0):
+        state = self.state(packages)
+        with mock.patch("tools.user.uv.run_command", return_value=(rc, "", "")) as run:
+            with contextlib.redirect_stdout(io.StringIO()):
+                ok = install_uv_packages(packages, self.paths, state, follow=follow)
+        return ok, [c.args[0][1:] for c in run.call_args_list], state
+
+    def test_behind_is_a_note_and_nothing_runs(self):
+        commits = self.move_checkout()
+        packages = {"a": {"source": self.source()}}
+        rows = self.rows(packages)
+        self.assertEqual(rows, [f"  = behind a {commits}", self.HINT])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(_print_sections([("uv", rows)]))
+        ok, commands, state = self.deploy(packages, False)
+        self.assertTrue(ok)
+        self.assertEqual(commands, [])
+        self.assertEqual(state, self.state(packages))
+
+    def test_plain_deploy_without_follow_runs_no_git(self):
+        self.move_checkout()
+        with mock.patch.object(uv_section, "_git_run") as git:
+            self.deploy({"a": {"source": self.source()}}, False)
+        git.assert_not_called()
+
+    def test_follow_upgrades_what_is_behind_and_owes_restart(self):
+        commits = self.move_checkout()
+        packages = {"a": {"source": self.source(), "restartUnits": [self.UNIT]}}
+        rows = self.rows(packages, follow=True)
+        self.assertEqual(rows, [f"  ~ upgrade a {commits}", f"    notify: {self.UNIT}"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(_print_sections([("uv", rows)]))
+        ok, commands, state = self.deploy(packages, True)
+        self.assertTrue(ok)
+        self.assertEqual(commands, [["tool", "upgrade", "a"]])
+        self.assertEqual(state["restartUnits"][self.UNIT]["sources"], ["uv/a"])
+        self.assertFalse(self.deploy(packages, True, rc=1)[0])
+
+    def test_commit_outside_the_package_is_not_behind(self):
+        self.record("a", self.installed)
+        self.write("packages/b/b.py", "b = 2\n")
+        self.commit()
+        packages = {"a": {"source": self.source()}}
+        self.assertEqual(self.rows(packages), [])
+        self.assertEqual(self.rows(packages, follow=True), [])
+
+    def test_unreadable_is_unknown_and_never_pending(self):
+        self.record("a", self.installed)
+        self.record("moved", self.installed, url="file:///elsewhere")
+        self.record("gone", self.installed, url="file:///nonexistent")
+        self.record("dropped", self.installed, subdirectory="packages/zz")
+        self.record("rewritten", "0" * 40)
+        self.record("rewritten-root", "0" * 40, subdirectory="")
+        self.write("packages/a/a.py", "a = 2\n")
+        self.commit()
+        cases = {
+            "none": self.source(),
+            "moved": self.source(),
+            "rewritten": self.source(),
+            "rewritten-root": self.source(subdirectory=""),
+            "gone": "git+file:///nonexistent#subdirectory=packages/a",
+            "dropped": self.source("packages/zz"),
+            "a": f"git+file://{self.repo}@nope#subdirectory=packages/a",
+        }
+        for pkg, source in cases.items():
+            with self.subTest(pkg):
+                packages = {pkg: {"source": source}}
+                for follow in (False, True):
+                    rows = self.rows(packages, follow)
+                    self.assertEqual(len(rows), 1, rows)
+                    self.assertTrue(rows[0].startswith(f"  = unknown {pkg} ("), rows)
+                self.assertEqual(self.deploy(packages, True)[:2], (True, []))
+
+    def test_pinned_is_never_followed(self):
+        self.move_checkout()
+        self.git("update-ref", "refs/tags/v1", "HEAD")
+        base = f"git+file://{self.repo}"
+        for info in (
+            {"source": self.source(), "commit": self.installed},
+            {"source": self.source(), "version": "1.0"},
+            {"source": f"{base}@v1#subdirectory=packages/a"},
+            {"source": f"{base}@{self.head()}#subdirectory=packages/a"},
+            {"source": f"{base}@{self.head()[:10]}#subdirectory=packages/a"},
+        ):
+            with self.subTest(info):
+                state = {"uv": {"context": f"/bin|{self.tool_dir}", "packages": {"a": info}}}
+                for follow in (False, True):
+                    self.assertEqual(_diff_uv({"a": info}, self.paths, state, follow=follow), [])
+
+    def test_branch_ref_is_followed(self):
+        commits = self.move_checkout()
+        for branch in ("trunk", "release/stable"):
+            self.git("branch", "-M", branch)
+            packages = {"a": {"source": f"git+file://{self.repo}@{branch}#subdirectory=packages/a"}}
+            with self.subTest(branch):
+                self.assertEqual(self.rows(packages, follow=True), [f"  ~ upgrade a {commits}"])
+
+    def test_split_git_source_ref(self):
+        for url, ref in (
+            ("https://h/o/r", ""),
+            ("https://h/o/r", "feat/x"),
+            ("ssh://git@h/o/r", ""),
+            ("ssh://git@h/o/r", "v1"),
+        ):
+            source = f"git+{url}" + (f"@{ref}" if ref else "")
+            with self.subTest(source):
+                self.assertEqual(uv_section._split_git_source(source), (url, ref, ""))
+
+    def test_remote_and_registry_sources_are_left_to_update(self):
+        url = "https://example.invalid/o/r"
+        self.record("r", "a" * 40, url=url, subdirectory="")
+        packages = {"r": {"source": f"git+{url}"}, "ruff": {"source": None}, "jq": {"source": ""}}
+        with mock.patch.object(uv_section, "_git_run") as git:
+            self.assertEqual(self.rows(packages, follow=True), [])
+        git.assert_not_called()
+
+    def test_show_diff_reads_the_setting(self):
+        self.move_checkout()
+        packages = {"a": {"source": self.source()}}
+        state_file = Path(self._tmp.name) / "state.json"
+        state_file.write_text(json.dumps(self.state(packages)))
+        for updates, clean in ((None, True), ("manual", True), ("follow", False)):
+            with self.subTest(updates):
+                uv = {"packages": packages, **({"updates": updates} if updates else {})}
+                config = {"stateFile": str(state_file), "paths": self.paths, "uv": uv}
+                for only in (None, {"uv": frozenset({"a"})}):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(
+                            show_diff(config, self._tmp.name, ("uv",), only=only), clean
+                        )
+
+    def test_deploy_reads_the_setting(self):
+        for updates, follow in ((None, False), ("manual", False), ("follow", True)):
+            uv = {"packages": {"x": {}}, **({"updates": updates} if updates else {})}
+            with mock.patch.object(cli, "install_uv_packages", return_value=True) as install:
+                cli._run_sections({"uv": uv}, "/nonexistent", {}, {}, {"uv"})
+            self.assertEqual(install.call_args.args[5], follow)
 
 
 class UvGitEnvTest(unittest.TestCase):

@@ -159,6 +159,10 @@ uv:
 A plain deploy installs what is missing. Only `--update` upgrades, though
 Homebrew may upgrade packages that share something with a new one.
 
+`tools diff` also lists `uv` packages installed from a local checkout
+(`git+file://`) that are behind it. `uv: { updates: follow }` makes a plain deploy
+upgrade those. Pinned packages stay where they are.
+
 - **`brew`** (macOS only, an error on Linux): `onActivation: { cleanup: uninstall }`
   also removes packages that aren't in the config, even if you installed them by
   hand. `zap` deletes app data too. Run `tools diff` before the first deploy with it.
