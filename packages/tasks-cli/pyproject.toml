@@ -16,4 +16,5 @@ tasks = "tasks:main"
 [tool.hatch.build.targets.wheel]
 only-include = [
     "tasks.py",
+    "tasks_rems.py",
 ]

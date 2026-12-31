@@ -23,6 +23,9 @@ Usage:
 Subcommands select which tasks to show (default `pending`); options follow the
 subcommand name. A bare `tasks` (or `tasks` with only options) runs `pending`,
 which lists dated tasks first (due, else scheduled, else start), soonest on top.
+
+`tasks rems` compares open dated tasks with Apple Reminders (macOS only);
+`--apply` copies them there, `--delete-done` removes ticked, finished ones.
 """
 
 from __future__ import annotations
@@ -32,9 +35,12 @@ import re
 import shutil
 import unicodedata
 from dataclasses import dataclass, field, asdict
+from datetime import date as Date
 from pathlib import Path
 
 import click
+
+import tasks_rems
 
 CONFIG_PATH = Path.home() / ".config/tools/tasks-cli.json"
 
@@ -173,6 +179,7 @@ PAREN_KV_RE = re.compile(
     re.IGNORECASE,
 )
 DATE_VALUE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[T ]*")
+TASK_ID_RE = re.compile(r"\s*(?:🆔|⛔)\ufe0f?\s*[\w-]+(?:\s*,\s*[\w-]+)*")
 FENCE_RE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)$")
 LIST_ITEM_RE = re.compile(r" {0,3}(?:[-*+]|\d{1,9}[.)])(?: |$)")
 FM_DELIM = "---"
@@ -188,6 +195,8 @@ class Task:
     file: str = ""
     line: int = 0
     extra: dict = field(default_factory=dict)
+    # Title with its ` — ` notes. Not a dataclass field, so JSON leaves it out.
+    full_title = ""
 
 
 @dataclass
@@ -469,6 +478,7 @@ def parse_file(path: Path, root: Path) -> list[Task]:
             file=str(path),
             line=scan_offset + i + 1,
         )
+        t.full_title = TASK_ID_RE.sub("", cleaned).strip()
         if tags:
             t.extra["tags"] = ",".join(tags)
         # Precedence: inline emoji meta > sub-bullet meta > legacy paren tail.
@@ -677,8 +687,7 @@ def _execute(
         click.echo(render_simple(tasks, totals, show_dates=args.pending))
 
 
-def shared_options(f):
-    """Options common to every subcommand. Live after the subcommand name."""
+def root_options(f):
     f = click.option(
         "--root",
         type=click.Path(path_type=Path, file_okay=False, dir_okay=True),
@@ -700,6 +709,12 @@ def shared_options(f):
             "--root is passed explicitly."
         ),
     )(f)
+    return f
+
+
+def shared_options(f):
+    """Options common to every listing. Live after the subcommand name."""
+    f = root_options(f)
     f = click.option(
         "--limit",
         type=click.IntRange(min=0),
@@ -770,6 +785,61 @@ def cmd_done(root, archive_root, limit, output_format):
 @shared_options
 def cmd_cancelled(root, archive_root, limit, output_format):
     _execute("cancelled", root, archive_root, limit, output_format)
+
+
+def rem_tasks(roots: list[Path], vault: Path) -> list[dict]:
+    """Dated tasks in the shape `tasks_rems` compares.
+
+    Open ones only from the first root (the others hold archives), undated too:
+    they keep a ticked rem of the same name from being deleted.
+    """
+    out = []
+    for t in gather([r for r in roots if r.is_relative_to(vault)]):
+        date, time = task_when(t)
+        archived = not Path(t.file).is_relative_to(roots[0])
+        finished = t.status in COMPLETED_STATUSES
+        if (finished and not date) or (archived and not finished):
+            continue
+        rel = Path(t.file).relative_to(vault).as_posix()
+        try:
+            valid = not date or Date.fromisoformat(date).year >= 1970
+        except ValueError:
+            valid = False
+        if not valid:
+            click.echo(f"no such date, skipped: {date} ({rel}:{t.line})", err=True)
+            if finished:
+                continue
+            date = time = ""
+        out.append(
+            {
+                "name": t.full_title or t.title,
+                "date": date,
+                "time": "" if time == "00:00" else time,
+                "body": tasks_rems.rem_body(rel, vault.name),
+                "status": t.status,
+                "repeats": bool(t.extra.get("recurrence")),
+                "where": f"{rel}:{t.line}",
+            }
+        )
+    return out
+
+
+@main.command(name="rems", help="Compare open dated tasks with Apple Reminders.")
+@click.option("--apply", is_flag=True, help="Add missing rems, update changed ones.")
+@click.option(
+    "--delete-done", is_flag=True, help="Delete ticked rems whose task is finished."
+)
+@root_options
+def cmd_rems(root, archive_root, apply, delete_done):
+    roots = [r.resolve() for r in resolve_roots(root, archive_root)]
+    vault = next((p for p in roots[0].parents if (p / ".obsidian").is_dir()), None)
+    if vault is None:
+        raise click.UsageError(f"{roots[0]} is not inside an Obsidian vault")
+    prefix = roots[0].relative_to(vault).as_posix() + "/"
+    if not tasks_rems.sync(
+        lambda: rem_tasks(roots, vault), prefix, vault.name, apply, delete_done
+    ):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

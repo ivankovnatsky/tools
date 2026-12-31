@@ -5,5 +5,5 @@ pkgs.writeShellScriptBin "tasks" ''
     pkgs.python3.withPackages (ps: [
       ps.click
     ])
-  }/bin/python3 ${./tasks.py} "$@"
+  }/bin/python3 ${./.}/tasks.py "$@"
 ''
