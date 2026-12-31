@@ -5,6 +5,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import time
 import unicodedata
 import unittest
 from unittest import mock
@@ -35,6 +36,7 @@ class InlineMetaTest(unittest.TestCase):
             ("10:00 pm", "22:00"),
             ("12:00PM", "12:00"),
             ("12:30AM", "00:30"),
+            ("10:00 p.m.", "22:00"),
         ):
             with self.subTest(raw):
                 self.check(f"Call ⏰ {raw}", "Call", dueTime=want)
@@ -64,6 +66,9 @@ class InlineMetaTest(unittest.TestCase):
             recurrence="every week",
         )
 
+    def test_seconds_are_dropped(self):
+        self.check("Call ⏰ 10:00:30", "Call", dueTime="10:00")
+
     def test_time_next_to_other_metadata(self):
         self.check("Call ⏰ 10:00⏫", "Call", dueTime="10:00", priority="high")
         self.check("Call ⏰ 10:00   PM", "Call", dueTime="22:00")
@@ -81,9 +86,26 @@ class InlineMetaTest(unittest.TestCase):
             "every month on the 2nd last Friday",
             "every January on the 15th",
             "every April and December on the 1st and 24th when done",
+            "every week until January 1, 2031",
+            "every week on Monday and Fridays",
+            "Every Wednesday at 9",
+            "every 3 hours",
+            "every 2nd week",
+            "every weekend",
+            "everyday",
+            "every week (not in July)",
         ):
-            with self.subTest(rule):
-                self.check(f"Play 🔁 {rule} now", "Play now", recurrence=rule)
+            for end in ("", " ⏫", " #tag", " ⏰ 9:00", " 🆔 abc", " ^id-1", " — note"):
+                with self.subTest(rule + end):
+                    title, extras, _ = tasks.parse_inline_meta(f"Play 🔁 {rule}{end}")
+                    self.assertEqual(extras["recurrence"], rule)
+                    self.assertTrue(title.startswith("Play"))
+                    self.assertNotIn("every", title.lower())
+
+    def test_tag_ends_a_recurrence_rule(self):
+        self.check(
+            "Play 🔁 every week #a on Monday", "Play on Monday", recurrence="every week"
+        )
 
     def test_repeat_emoji_without_a_rule_stays(self):
         self.check("Fix 🔁 icon in the player", "Fix 🔁 icon in the player")
@@ -96,15 +118,10 @@ class InlineMetaTest(unittest.TestCase):
             recurrence="every week",
         )
         self.check(
-            "🔁 every day Water the plants 📅 2030-01-01",
+            "🔁 every day 📅 2030-01-01 Water the plants",
             "Water the plants",
             recurrence="every day",
             due="2030-01-01",
-        )
-        self.check(
-            "Read 🔁 every week on the road",
-            "Read on the road",
-            recurrence="every week",
         )
 
 
@@ -247,6 +264,224 @@ class PendingOrderTest(VaultTest):
             self.run_cli().splitlines()[:4],
             ["nine", "ten", "at", "begun"],
         )
+
+
+class RemTest(VaultTest):
+    LINK = "obsidian://open?vault=My%20Vault&file=Tasks%2FHome%2FMain"
+
+    def setUp(self):
+        super().setUp()
+        self.vault = self.root.resolve() / "My Vault"
+        self.root = self.vault / "Tasks"
+        (self.root / "Home").mkdir(parents=True)
+        (self.vault / ".obsidian").mkdir()
+
+    def rems(self, text, *args):
+        self.write(text, "Home/Main.md")
+        env = {"TASKS_ROOT": str(self.root)}
+        result = CliRunner().invoke(
+            tasks.main, ["all", "--format", "json", *args], env=env
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.stderr = result.stderr
+        return [t.get("rem") for t in json.loads(result.stdout)]
+
+    def test_all_fields(self):
+        [rem] = self.rems(
+            "- [ ] Gift: Книга — red one #tag ⏰ 9:00 🔁 every other week"
+            " 📅 2030-01-02 🆔 abc12\n  - a detail\n"
+        )
+        self.assertEqual(
+            rem,
+            {
+                "title": "Gift: Книга — red one",
+                "date": "2030-01-02",
+                "time": "09:00",
+                "notes": f"Tasks/Home/Main.md\n{self.LINK}",
+                "repeat": "every 2 weeks",
+            },
+        )
+
+    def test_due_then_scheduled_then_start(self):
+        rems = self.rems(
+            "- [ ] a 🛫 2030-01-01 ⏳ 2030-01-02 🎯 10:00 📅 2030-01-03\n"
+            "- [ ] b 🛫 2030-01-01 ⏳ 2030-01-02 🎯 10:00\n"
+            "- [ ] c 🛫 2030-01-01 ⏱️ 00:00\n"
+        )
+        self.assertEqual(
+            [(r["date"], r["time"]) for r in rems],
+            [("2030-01-03", None), ("2030-01-02", "10:00"), ("2030-01-01", None)],
+        )
+
+    def test_each_date_can_have_its_time(self):
+        [rem] = self.rems("- [ ] a 🎯 10:00 ⏳ 2030-01-01 ⏰ 12:00 📅 2030-01-02\n")
+        self.assertEqual((rem["date"], rem["time"]), ("2030-01-02", "12:00"))
+
+    def test_title_drops_fields_but_no_words(self):
+        for text, want in (
+            ("A 🆔 abc12", "A"),
+            ("A ⛔ id1, id2 🆔 abc", "A"),
+            ("A 🏁 delete", "A"),
+            ("A 🆔 abc — note", "A — note"),
+            ("⛔ Stop smoking", "⛔ Stop smoking"),
+            ("Paint ⛔ Stop sign", "Paint ⛔ Stop sign"),
+            ("🏁 Keep going", "🏁 Keep going"),
+            ("Solve x^2", "Solve x^2"),
+        ):
+            with self.subTest(text):
+                [rem] = self.rems(f"- [ ] {text} 📅 2030-01-02 ^block-1\n")
+                self.assertEqual(rem["title"], want)
+
+    def test_no_rem_without_a_date_or_when_finished(self):
+        text = "- [ ] a\n- [x] b 📅 2030-01-02\n- [-] c 📅 2030-01-02\n"
+        self.assertEqual(self.rems(text), [None] * 3)
+        self.assertEqual(self.stderr, "")
+
+    def test_no_rem_when_metadata_would_be_lost(self):
+        for text, problem in (
+            ("a 📅 2030-02-31", "2030-02-31"),
+            ("a 📅 0030-01-02", "0030-01-02"),
+            ("a 📅 2030-1-2", "📅 2030-1-2"),
+            ("a 📅 2030-01-02T10:00", "📅 2030-01-02T10:00"),
+            ("a 📅 2030-1-2 ⏳ 2030-01-01", "📅 2030-1-2"),
+            ("a (due: 2030-1-2) ⏳ 2030-01-01", "2030-1-2"),
+            ("a 📅 2030-01-02 ⏳ 2030-02-31", "2030-02-31"),
+            ("a ⏰ 10:00 ⏳ 2030-01-02", "dueTime 10:00"),
+            ("a 🎯 10:00 📅 2030-01-02", "scheduledTime 10:00"),
+            ("a ⏰ 10:00", "dueTime 10:00"),
+            ("a ⏰ 25:00 📅 2030-01-02", "⏰ 25:00"),
+            ("a ⏰ 10:00+02:00 📅 2030-01-02", "⏰ 10:00+02:00"),
+            ("a ⏱️ noon 🛫 2030-01-02", "⏱️ noon"),
+            ("a 🔁 weekly 📅 2030-01-02", "🔁 weekly"),
+            ("📅 2030-01-02", "no title"),
+            ("🆔 abc12 📅 2030-01-02", "no title"),
+            ("🔁 every day 📅 2030-01-02 ^id", "no title"),
+        ):
+            with self.subTest(text):
+                self.assertEqual(self.rems(f"- [ ] {text}\n"), [None])
+                self.assertEqual(
+                    self.stderr, f"no rem: {problem} (Tasks/Home/Main.md:1)\n"
+                )
+
+    def test_tasknote_does_not_fall_back_to_the_next_date(self):
+        self.write(
+            "---\ntitle: a\nstatus: todo\ndue: 2030-1-05\nscheduled: 2030-01-02\n---\n",
+            "Note.md",
+        )
+        self.assertEqual(self.rems(""), [None])
+        self.assertEqual(self.stderr, "no rem: 2030-1-05 (Tasks/Note.md:1)\n")
+
+    def when(self, due):
+        [rem] = self.rems(f"- [ ] a\n  - due: {due}\n")
+        return rem and (rem["date"], rem["time"])
+
+    def test_seconds_and_offsets(self):
+        self.addCleanup(time.tzset)
+        env = mock.patch.dict(os.environ, {"TZ": "UTC-2"})  # POSIX for +02:00
+        env.start()
+        self.addCleanup(env.stop)
+        time.tzset()
+        for due, want in (
+            ("2030-01-05T12:00:00", ("2030-01-05", "12:00")),
+            ("2030-01-05 12:00:00.000", ("2030-01-05", "12:00")),
+            ("2030-01-05T12:00:00.000+02:00", ("2030-01-05", "12:00")),
+            ("2030-01-05T12:00+0500", ("2030-01-05", "09:00")),
+            ("2030-01-05T12:00-05:00", ("2030-01-05", "19:00")),
+            ("2030-01-05T23:30:00Z", ("2030-01-06", "01:30")),
+            ("2030-01-05T22:00:00Z", ("2030-01-06", "00:00")),
+            ("2030-01-05T00:00:00", ("2030-01-05", None)),
+            ("2030-01-05\n  - dueTime: 9:00", ("2030-01-05", "09:00")),
+        ):
+            with self.subTest(due):
+                self.assertEqual(self.when(due), want)
+                self.assertEqual(self.stderr, "")
+
+    def test_unreadable_time_is_reported(self):
+        for clock in (
+            "12:00 UTC",
+            "15:00-16:00",
+            "12:00+02:00",
+            "evening",
+            "12:00\n  - dueTime: 9:00",
+        ):
+            with self.subTest(clock):
+                self.assertIsNone(self.when(f"2030-01-05 {clock}"))
+                self.assertIn("no rem: 2030-01-05 ", self.stderr)
+
+    def test_outside_a_vault(self):
+        (self.vault / ".obsidian").rmdir()
+        self.assertEqual(self.rems("- [ ] a 📅 2030-01-02\n"), [None])
+
+    def test_open_task_of_an_archive_has_none(self):
+        archive = self.vault / "Archive"
+        archive.mkdir()
+        (archive / "Old.md").write_text("- [ ] old 📅 2030-01-02\n")
+        rems = self.rems("- [ ] a 📅 2030-01-02\n", "--archive-root", str(archive))
+        self.assertEqual(sorted(r["title"] if r else "" for r in rems), ["", "a"])
+
+    def test_tasknote(self):
+        self.write(
+            "---\ntitle: note\nstatus: todo\ndue: 2030-01-05T12:00\n"
+            "recurrence: [FREQ=DAILY]\n---\n",
+            "Note.md",
+        )
+        [rem] = self.rems("")
+        self.assertEqual((rem["title"], rem["time"]), ("note", "12:00"))
+        self.assertEqual(rem["repeatUnsupported"], ["FREQ=DAILY"])
+
+    def test_repeat(self):
+        # 2030-01-02 is a Wednesday.
+        for rule, want in (
+            ("every day", "every day"),
+            ("Every 1 day", "every day"),
+            ("every 999 days", "every 999 days"),
+            ("every other month", "every 2 months"),
+            ("every year", "every year"),
+            ("every weekday", "every weekday"),
+            ("every Wed", "every week on wednesday"),
+            ("every Thurs, Wednesday", "every week on wednesday, thursday"),
+            (
+                "every 2 weeks on Tues, Wed and Sat",
+                "every 2 weeks on tuesday, wednesday, saturday",
+            ),
+        ):
+            with self.subTest(rule):
+                [rem] = self.rems(f"- [ ] a 🔁 {rule} 📅 2030-01-02\n")
+                self.assertEqual(rem["repeat"], want)
+                self.assertNotIn("repeatUnsupported", rem)
+
+    def test_unsupported_repeat(self):
+        for rule, date in (
+            ("every day when done", "2030-01-02"),
+            ("every 0 days", "2030-01-02"),
+            ("every 1000 days", "2030-01-02"),
+            ("every 2 weekdays", "2030-01-02"),
+            ("every other Wednesday", "2030-01-02"),
+            ("every day on Wednesday", "2030-01-02"),
+            ("every month on the 2nd", "2030-01-02"),
+            ("every month on the last Friday", "2030-01-25"),
+            ("every January", "2030-01-02"),
+            ("every week on Monday", "2030-01-02"),
+            ("every Monday, Friday", "2030-01-02"),
+            ("every weekday", "2030-01-05"),
+            ("every month", "2030-01-31"),
+            ("every year", "2032-02-29"),
+            ("every week until January 1, 2031", "2030-01-02"),
+            ("every week for 3 times", "2030-01-02"),
+            ("every week on weekdays", "2030-01-02"),
+            ("every month on the first Monday", "2030-01-07"),
+            ("every week on Wednesday and Fridays", "2030-01-02"),
+            ("Every Wednesday at 9", "2030-01-02"),
+            ("every 3 hours", "2030-01-02"),
+            ("every second week", "2030-01-02"),
+            ("every 2nd week", "2030-01-02"),
+            ("every weekend", "2030-01-05"),
+        ):
+            with self.subTest(rule):
+                [rem] = self.rems(f"- [ ] a 🔁 {rule} 📅 {date}\n")
+                self.assertEqual(rem["title"], "a")
+                self.assertIsNone(rem["repeat"])
+                self.assertEqual(rem["repeatUnsupported"], rule)
 
 
 class WidthTest(VaultTest):

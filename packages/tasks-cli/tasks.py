@@ -25,8 +25,10 @@ subcommand name. A bare `tasks` (or `tasks` with only options) runs `pending`,
 which lists dated tasks first (due, else scheduled, else start), soonest on top.
 The listing is titles only; `--format json` adds dates, times and status.
 
-`tasks rems` compares open dated tasks with Apple Reminders (macOS only);
-`--apply` copies them there, `--delete-done` removes ticked, finished ones.
+In JSON an open dated task of an Obsidian vault has a `rem` key: the reminder
+it should have, with `repeat` in the words `rems --repeat` takes. A rule that
+can't be said that way is in `repeatUnsupported`. A task with a date or time that
+can't be used, or no title, gets no `rem` and a warning on stderr.
 """
 
 from __future__ import annotations
@@ -35,13 +37,13 @@ import json
 import re
 import shutil
 import unicodedata
+from contextlib import suppress
 from dataclasses import dataclass, field, asdict
-from datetime import date as Date
+from datetime import date as Date, datetime
 from pathlib import Path
+from urllib.parse import quote
 
 import click
-
-import tasks_rems
 
 CONFIG_PATH = Path.home() / ".config/tools/tasks-cli.json"
 
@@ -140,7 +142,7 @@ INLINE_TIME_EMOJI = {
     "\u23f1": "startTime",  # ⏱
 }
 
-CLOCK = r"([01]?\d|2[0-3]):([0-5]\d)(?:\s*([AP])M\b)?(?![\w:–-])"
+CLOCK = r"([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d(?:\.\d+)?)?(?:\s*([AP])\.?\s?M\b\.?)?(?![\w:+–-])"
 CLOCK_RE = re.compile(CLOCK, re.IGNORECASE)
 INLINE_TIME_RE = re.compile(
     "(" + "|".join(INLINE_TIME_EMOJI) + r")\ufe0f?\s*(" + CLOCK + ")", re.IGNORECASE
@@ -152,17 +154,12 @@ def _list_of(item: str) -> str:
 
 
 WEEKDAY = r"(?:mon|tue(?:s)?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?"
-MONTH = (
-    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
-    r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
-)
-NTH = rf"(?:the\s+)?(?:\d+(?:st|nd|rd|th)(?:\s+last)?|last)(?:\s+(?:{WEEKDAY}|day)\b)?"
-# The rules Obsidian Tasks accepts, e.g. `every 2 weeks on Sunday when done`.
+# As in Obsidian Tasks, everything after 🔁 is the rule, up to the next metadata.
 INLINE_RECURRENCE_RE = re.compile(
-    r"🔁\ufe0f?\s*(every\s+(?:(?:\d+|other)\s+)?"
-    rf"(?:(?:weekday|day|week|month|year)s?\b|{_list_of(WEEKDAY + '|' + MONTH)})"
-    rf"(?:\s+(?:on|in)\s+{_list_of(NTH + '|' + WEEKDAY + '|' + MONTH)})*"
-    r"(?:\s+when\s+done\b)?)",
+    r"🔁\ufe0f?\s*(every(?:day)?\b.*?)\s*(?=["
+    + "".join([*INLINE_DATE_EMOJI, *PRIORITY_EMOJI, *INLINE_TIME_EMOJI])
+    + r"🔁🆔⛔🏁]|\s#\S|\s\^[\w-]+\s*$|\s—\s|\[\["
+    r"|\((?:created|completed|due|cancelled|started|scheduled):|$)",
     re.IGNORECASE,
 )
 INLINE_DATE_RE = re.compile(
@@ -180,7 +177,14 @@ PAREN_KV_RE = re.compile(
     re.IGNORECASE,
 )
 DATE_VALUE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[T ]*")
-TASK_ID_RE = re.compile(r"\s*(?:🆔|⛔)\ufe0f?\s*[\w-]+(?:\s*,\s*[\w-]+)*")
+# Task fields a reminder's title leaves out. ⛔ and 🏁 can also be part of a title.
+TITLE_META_RE = re.compile(
+    r"\s*🆔\ufe0f?\s*[\w-]+|(?:^|\s)\^[\w-]+$"
+    r"|(?<=\S)\s*(?:⛔\ufe0f?\s*[\w-]+(?:\s*,\s*[\w-]+)*|🏁\ufe0f?\s*\w+)"
+    r"(?=\s*(?:$|[🆔⛔🏁^—]))"
+)
+# Still in a title after parsing, one of these is metadata that was not read.
+MARKER_RE = re.compile(r"[🛫⏳📅⏰🎯⏱🔁]\ufe0f?\s*\S*")
 FENCE_RE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)$")
 LIST_ITEM_RE = re.compile(r" {0,3}(?:[-*+]|\d{1,9}[.)])(?: |$)")
 FM_DELIM = "---"
@@ -197,7 +201,7 @@ class Task:
     line: int = 0
     extra: dict = field(default_factory=dict)
     # Title with its ` — ` notes. Not a dataclass field, so JSON leaves it out.
-    full_title = ""
+    full_title = None
 
 
 @dataclass
@@ -218,8 +222,8 @@ def _strip_quotes(s: str) -> str:
 
 
 def _clock(text: str) -> str:
-    """The time `text` starts with as 24h HH:MM, or an empty string."""
-    m = CLOCK_RE.match(text)
+    """`text` as 24h HH:MM, or an empty string if it is not a time."""
+    m = CLOCK_RE.fullmatch(text)
     if not m:
         return ""
     hour, meridiem = int(m.group(1)), (m.group(3) or "").upper()
@@ -236,17 +240,17 @@ def parse_inline_meta(text: str) -> tuple[str, dict, list[str]]:
     extras: dict = {}
     tags: list[str] = []
 
-    def tag_sub(m: re.Match) -> str:
-        tags.append(m.group(1))
-        return " "
-
-    text = TAG_RE.sub(tag_sub, text)
-
     def recurrence_sub(m: re.Match) -> str:
         extras.setdefault("recurrence", " ".join(m.group(1).split()))
         return " "
 
     text = INLINE_RECURRENCE_RE.sub(recurrence_sub, text)
+
+    def tag_sub(m: re.Match) -> str:
+        tags.append(m.group(1))
+        return " "
+
+    text = TAG_RE.sub(tag_sub, text)
 
     def time_sub(m: re.Match) -> str:
         extras.setdefault(INLINE_TIME_EMOJI[m.group(1)], _clock(m.group(2)))
@@ -479,7 +483,7 @@ def parse_file(path: Path, root: Path) -> list[Task]:
             file=str(path),
             line=scan_offset + i + 1,
         )
-        t.full_title = TASK_ID_RE.sub("", cleaned).strip()
+        t.full_title = TITLE_META_RE.sub("", cleaned).strip()
         if tags:
             t.extra["tags"] = ",".join(tags)
         # Precedence: inline emoji meta > sub-bullet meta > legacy paren tail.
@@ -533,20 +537,138 @@ def gather(roots: list[Path]) -> list[Task]:
     return pending + done + other
 
 
+WHEN_KEYS = {
+    "due": "dueTime",
+    "dueAt": "dueTime",
+    "scheduled": "scheduledTime",
+    "start": "startTime",
+    "started": "startTime",
+}
+
+
+def when_fields(t: Task) -> list[tuple[str, str]]:
+    """(time key, date with its time as written) of a task, the one to use first."""
+    return [
+        (time_key, f"{t.extra[key]} {t.extra.get(time_key, '')}".strip())
+        for key, time_key in WHEN_KEYS.items()
+        if t.extra.get(key)
+    ]
+
+
+def read_when(value: str) -> tuple[str, str]:
+    """(date, time) in `value`, no time at a plain midnight.
+
+    A time with an offset becomes local, an unreadable one is returned as written.
+    """
+    with suppress(ValueError, OverflowError):
+        moment = datetime.fromisoformat(value)
+        # After a space `15:00-16:00` is a range, not an offset.
+        if moment.tzinfo and "T" in value:
+            local = moment.astimezone()
+            return local.date().isoformat(), f"{local:%H:%M}"
+    m = DATE_VALUE_RE.match(value)
+    if not m:
+        return "", ""
+    time = _clock(value[m.end() :]) or value[m.end() :]
+    return m.group(1), "" if time == "00:00" else time
+
+
 def task_when(t: Task) -> tuple[str, str]:
     """(date, time) of a task: due, else scheduled, else start. Empty if unset."""
-    for key, time_key in (
-        ("due", "dueTime"),
-        ("dueAt", "dueTime"),
-        ("scheduled", "scheduledTime"),
-        ("start", "startTime"),
-        ("started", "startTime"),
+    whens = (read_when(value) for _, value in when_fields(t))
+    return next((when for when in whens if when[0]), ("", ""))
+
+
+def unused_meta(t: Task) -> str:
+    """The first date, time or repeat marker a reminder would lose, if any."""
+    fields = when_fields(t)
+    for _, value in fields:
+        day, time = read_when(value)
+        try:
+            usable = Date.fromisoformat(day).year >= 1970
+        except ValueError:
+            usable = False
+        if not usable or (time and not _clock(time)):
+            return value
+    for time_key in INLINE_TIME_EMOJI.values():
+        if t.extra.get(time_key) and time_key not in dict(fields):
+            return f"{time_key} {t.extra[time_key]}"
+    m = MARKER_RE.search(t.full_title or "")
+    return m.group() if m else ""
+
+
+WEEKDAYS = "monday tuesday wednesday thursday friday saturday sunday".split()
+REPEAT_RE = re.compile(
+    rf"every\s+(?:(?P<workdays>weekdays?)|(?P<days>{_list_of(WEEKDAY)})"
+    r"|(?:(?P<count>\d{1,3}|other)\s+)?(?P<unit>day|week|month|year)s?"
+    rf"(?:\s+on\s+(?P<on>{_list_of(WEEKDAY)}))?)",
+    re.IGNORECASE,
+)
+
+
+def rem_repeat(rule: str, date: Date) -> str | None:
+    """`rule` as a phrase for `rems --repeat`, None if it can't say the same."""
+    m = REPEAT_RE.fullmatch(rule.strip())
+    if not m:
+        return None
+    if m["workdays"]:
+        return "every weekday" if date.weekday() < 5 else None
+
+    count = (m["count"] or "1").lower()
+    n = 2 if count == "other" else int(count)
+    unit = (m["unit"] or "week").lower()
+    named = re.findall(WEEKDAY, (m["days"] or m["on"] or "").lower())
+    days = [d for d in WEEKDAYS if d[:3] in {name[:3] for name in named}]
+    if n == 0 or (days and (unit != "week" or WEEKDAYS[date.weekday()] not in days)):
+        return None
+    # Obsidian moves a day the next month lacks to its last day, a reminder skips it.
+    if (unit == "month" and date.day > 28) or (
+        unit == "year" and (date.month, date.day) == (2, 29)
     ):
-        value = str(t.extra.get(key, ""))
-        if m := DATE_VALUE_RE.match(value):
-            time = _clock(value[m.end() :]) or _clock(t.extra.get(time_key, ""))
-            return m.group(1), time
-    return "", ""
+        return None
+    phrase = f"every {unit}" if n == 1 else f"every {n} {unit}s"
+    return f"{phrase} on {', '.join(days)}" if days else phrase
+
+
+def make_rem(t: Task, root: Path, vault: Path | None) -> dict | None:
+    """The reminder an open dated task under `root` should have."""
+    path = Path(t.file)
+    if not vault or t.status not in PENDING_STATUSES or not path.is_relative_to(root):
+        return None
+    rel = path.relative_to(vault).as_posix()
+    title = t.title if t.full_title is None else t.full_title
+    day, time = task_when(t)
+    problem = unused_meta(t) or ("no title" if day and not title else "")
+    if problem:
+        click.echo(f"no rem: {problem} ({rel}:{t.line})", err=True)
+    if problem or not day:
+        return None
+
+    link = quote(rel.removesuffix(".md"), safe="")
+    rem = {
+        "title": title,
+        "date": day,
+        "time": time or None,
+        "notes": f"{rel}\nobsidian://open?vault={quote(vault.name)}&file={link}",
+        "repeat": None,
+    }
+    if rule := t.extra.get("recurrence"):
+        rem["repeat"] = rem_repeat(str(rule), Date.fromisoformat(day))
+        if rem["repeat"] is None:
+            rem["repeatUnsupported"] = rule
+    return rem
+
+
+def to_json(tasks: list[Task], root: Path) -> str:
+    """`root` is the active one: open tasks of an archive get no `rem`."""
+    vault = next((p for p in (root, *root.parents) if (p / ".obsidian").is_dir()), None)
+    out = []
+    for t in tasks:
+        item = asdict(t)
+        if rem := make_rem(t, root, vault):
+            item["rem"] = rem
+        out.append(item)
+    return json.dumps(out, indent=2, ensure_ascii=False)
 
 
 def sort_pending(tasks: list[Task]) -> list[Task]:
@@ -643,7 +765,8 @@ def _execute(
     scan_roots = resolve_roots(
         root, archive_root, include_default_archive=mode != "pending"
     )
-    all_tasks = gather([r.resolve() for r in scan_roots])
+    scan_roots = [r.resolve() for r in scan_roots]
+    all_tasks = gather(scan_roots)
     tasks = filter_tasks(all_tasks, args)
     totals = {
         "total": len(all_tasks),
@@ -652,12 +775,13 @@ def _execute(
         "cancelled": sum(1 for t in all_tasks if t.status == "cancelled"),
     }
     if output_format == "json":
-        click.echo(json.dumps([asdict(t) for t in tasks], indent=2, ensure_ascii=False))
+        click.echo(to_json(tasks, scan_roots[0]))
     else:
         click.echo(render_simple(tasks, totals))
 
 
-def root_options(f):
+def shared_options(f):
+    """Options common to every listing. Live after the subcommand name."""
     f = click.option(
         "--root",
         type=click.Path(path_type=Path, file_okay=False, dir_okay=True),
@@ -679,12 +803,6 @@ def root_options(f):
             "--root is passed explicitly."
         ),
     )(f)
-    return f
-
-
-def shared_options(f):
-    """Options common to every listing. Live after the subcommand name."""
-    f = root_options(f)
     f = click.option(
         "--limit",
         type=click.IntRange(min=0),
@@ -755,61 +873,6 @@ def cmd_done(root, archive_root, limit, output_format):
 @shared_options
 def cmd_cancelled(root, archive_root, limit, output_format):
     _execute("cancelled", root, archive_root, limit, output_format)
-
-
-def rem_tasks(roots: list[Path], vault: Path) -> list[dict]:
-    """Dated tasks in the shape `tasks_rems` compares.
-
-    Open ones only from the first root (the others hold archives), undated too:
-    they keep a ticked rem of the same name from being deleted.
-    """
-    out = []
-    for t in gather([r for r in roots if r.is_relative_to(vault)]):
-        date, time = task_when(t)
-        archived = not Path(t.file).is_relative_to(roots[0])
-        finished = t.status in COMPLETED_STATUSES
-        if (finished and not date) or (archived and not finished):
-            continue
-        rel = Path(t.file).relative_to(vault).as_posix()
-        try:
-            valid = not date or Date.fromisoformat(date).year >= 1970
-        except ValueError:
-            valid = False
-        if not valid:
-            click.echo(f"no such date, skipped: {date} ({rel}:{t.line})", err=True)
-            if finished:
-                continue
-            date = time = ""
-        out.append(
-            {
-                "name": t.full_title or t.title,
-                "date": date,
-                "time": "" if time == "00:00" else time,
-                "body": tasks_rems.rem_body(rel, vault.name),
-                "status": t.status,
-                "repeats": bool(t.extra.get("recurrence")),
-                "where": f"{rel}:{t.line}",
-            }
-        )
-    return out
-
-
-@main.command(name="rems", help="Compare open dated tasks with Apple Reminders.")
-@click.option("--apply", is_flag=True, help="Add missing rems, update changed ones.")
-@click.option(
-    "--delete-done", is_flag=True, help="Delete ticked rems whose task is finished."
-)
-@root_options
-def cmd_rems(root, archive_root, apply, delete_done):
-    roots = [r.resolve() for r in resolve_roots(root, archive_root)]
-    vault = next((p for p in roots[0].parents if (p / ".obsidian").is_dir()), None)
-    if vault is None:
-        raise click.UsageError(f"{roots[0]} is not inside an Obsidian vault")
-    prefix = roots[0].relative_to(vault).as_posix() + "/"
-    if not tasks_rems.sync(
-        lambda: rem_tasks(roots, vault), prefix, vault.name, apply, delete_done
-    ):
-        raise SystemExit(1)
 
 
 if __name__ == "__main__":
