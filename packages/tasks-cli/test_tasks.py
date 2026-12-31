@@ -219,21 +219,20 @@ class PendingOrderTest(VaultTest):
         self.assertEqual(self.titles("pending", "--limit", "2"), want[:2])
         self.assertEqual(
             self.run_cli("pending", "--limit", "6").splitlines()[:6],
-            [
-                "2030-01-05 09:00  earlier",
-                "2030-01-05 12:00  note",
-                "2030-01-05 18:00  later",
-                "2030-02-01        due wins",
-                "2030-03-01        start",
-                "                  plain a",
-            ],
+            want[:6],
         )
 
-    def test_all_keeps_file_order_without_dates(self):
+    def test_all_keeps_file_order(self):
         self.assertLess(
             self.titles("all").index("plain a"), self.titles("all").index("earlier")
         )
-        self.assertNotIn("2030", self.run_cli("all"))
+
+    def test_listing_is_titles_only(self):
+        for command in ("pending", "all"):
+            out = self.run_cli(command)
+            self.assertNotIn("2030", out)
+            self.assertNotIn("in-progress", out)
+        self.assertIn("\nplain b\n", self.run_cli())
 
     def test_alias_dates_and_sub_bullet_times(self):
         self.write(
@@ -246,12 +245,7 @@ class PendingOrderTest(VaultTest):
         )
         self.assertEqual(
             self.run_cli().splitlines()[:4],
-            [
-                "2029-01-01 09:00  nine",
-                "2029-01-01 10:00  ten",
-                "2029-01-02 08:00  at",
-                "2029-01-03        begun",
-            ],
+            ["nine", "ten", "at", "begun"],
         )
 
 
@@ -262,7 +256,7 @@ class WidthTest(VaultTest):
         for line in self.run_cli(columns=60).splitlines()[:2]:
             self.assertTrue(line.endswith(".."))
             self.assertLessEqual(len(line), 60)
-            self.assertEqual(line.index("Дуже"), 25)
+            self.assertTrue(line.startswith("Дуже"))
 
     def test_width_counts_cells(self):
         decomposed = unicodedata.normalize("NFD", "йй")
@@ -272,10 +266,6 @@ class WidthTest(VaultTest):
         self.assertEqual(tasks._truncate("⚙️⚙️", 4), "⚙️⚙️")
         self.assertEqual(tasks._truncate("a👩‍💻bcd", 5), "a👩‍💻..")
         self.assertEqual(tasks._truncate("a👩‍💻bcd", 4), "a..")
-
-    def test_narrow_terminal_drops_the_date_column(self):
-        self.write(f"- [ ] {'word ' * 10}📅 2030-01-05\n")
-        self.assertEqual(len(self.run_cli(columns=25).splitlines()[0]), 25)
 
 
 if __name__ == "__main__":

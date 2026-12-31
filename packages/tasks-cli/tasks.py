@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Table view of markdown task files.
+"""List of markdown task files.
 
 Recursively scans `--root` for `*.md` files and parses multiple task
 formats simultaneously. By default it scans `root`, plus `archiveRoot` for
@@ -23,6 +23,7 @@ Usage:
 Subcommands select which tasks to show (default `pending`); options follow the
 subcommand name. A bare `tasks` (or `tasks` with only options) runs `pending`,
 which lists dated tasks first (due, else scheduled, else start), soonest on top.
+The listing is titles only; `--format json` adds dates, times and status.
 
 `tasks rems` compares open dated tasks with Apple Reminders (macOS only);
 `--apply` copies them there, `--delete-done` removes ticked, finished ones.
@@ -572,14 +573,6 @@ def filter_tasks(tasks: list[Task], args) -> list[Task]:
     return out
 
 
-def _show_status_column(tasks: list[Task]) -> bool:
-    return any(t.status != "todo" for t in tasks)
-
-
-def _status_cell(t: Task) -> str:
-    return "" if t.status == "todo" else t.status
-
-
 # A character with its modifiers, or a whole emoji joined by U+200D.
 CLUSTER_RE = re.compile(
     r".(?:[\u0300-\u036f\u20e3\ufe0f\U0001f3fb-\U0001f3ff]|\u200d.)*", re.DOTALL
@@ -605,36 +598,13 @@ def _truncate(text: str, width: int) -> str:
     return out.rstrip() + ".."
 
 
-def render_simple(
-    tasks: list[Task], totals: dict | None = None, show_dates: bool = False
-) -> str:
-    """Bare list of titles, one per line, truncated to terminal width.
-
-    A `status  ` prefix is prepended only when some task is not plain `todo`,
-    and a date column only with `show_dates` and when some task has a date.
-    No header or separator — the trailing totals line summarizes the set.
-    """
-    show_status = _show_status_column(tasks)
-    sep = "  "
-    status_width = (
-        max((len(_status_cell(t)) for t in tasks), default=0) if show_status else 0
-    )
-    prefix_width = status_width + len(sep) if show_status else 0
-    dates = [" ".join(task_when(t)).strip() if show_dates else "" for t in tasks]
-    date_width = max(map(len, dates), default=0)
-    term_width = shutil.get_terminal_size((100, 24)).columns
-    if prefix_width + date_width + len(sep) + 20 > term_width:
-        date_width = 0
-    if date_width:
-        prefix_width += date_width + len(sep)
-    title_width = max(20, term_width - prefix_width)
+def render_simple(tasks: list[Task], totals: dict | None = None) -> str:
+    """Titles only, one per line, cut to the terminal width, then a totals line."""
+    width = max(20, shutil.get_terminal_size((100, 24)).columns)
 
     out: list[str] = []
-    for t, date in zip(tasks, dates):
-        prefix = _status_cell(t).ljust(status_width) + sep if show_status else ""
-        if date_width:
-            prefix += date.ljust(date_width) + sep
-        line = (prefix + _truncate(t.title, title_width)).rstrip()
+    for t in tasks:
+        line = _truncate(t.title, width)
         if t.status in COMPLETED_STATUSES:
             line = f"\033[2m{line}\033[0m"
         out.append(line)
@@ -684,7 +654,7 @@ def _execute(
     if output_format == "json":
         click.echo(json.dumps([asdict(t) for t in tasks], indent=2, ensure_ascii=False))
     else:
-        click.echo(render_simple(tasks, totals, show_dates=args.pending))
+        click.echo(render_simple(tasks, totals))
 
 
 def root_options(f):
@@ -728,7 +698,7 @@ def shared_options(f):
         type=click.Choice(["simple", "json"]),
         default="simple",
         show_default=True,
-        help="Output format. simple is a plain title list. json carries full metadata.",
+        help="Output format. simple is titles only. json adds dates, times, status and the rest.",
     )(f)
     return f
 
