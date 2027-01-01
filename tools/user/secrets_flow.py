@@ -321,9 +321,8 @@ def ownership_conflicts(
     env_raw=None,
     fetch_raw=None,
     system: bool = False,
-    nix_raw=None,
 ) -> Ownership:
-    """Paths every file-writing section (files, sops, templates, env, fetch, nix) refuses.
+    """Paths every file-writing section (files, sops, templates, env, fetch) refuses.
 
     A path claimed by more than one of them, declared now or tracked in
     state, is refused by all, so two owners never overwrite each other. A
@@ -396,10 +395,6 @@ def ownership_conflicts(
         claim(path, "fetch")
     for path in state.get("fetch") or {}:
         claim(path, "fetch")
-    from tools.user import nix
-
-    if nix.owns_settings(nix_raw, state):
-        claim(nix.CUSTOM_CONF, "nix")
     exact = {
         spelled[path]: "claimed by " + " and ".join(sorted(sections))
         for path, sections in claims.items()
@@ -817,7 +812,6 @@ def root_conflicts(config: Mapping, config_dir: str, state: Dict) -> Ownership:
         state=state,
         config_dir=config_dir,
         system=True,
-        nix_raw=config.get("nix"),
     )
     own.root = True
     return own

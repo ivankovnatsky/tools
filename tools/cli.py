@@ -81,9 +81,6 @@ from tools.user.links import has_work as links_has_work
 from tools.user.links import install_links
 from tools.user.links import resolve as links_resolve
 from tools.user.mcp import config_errors, install_mcp_servers
-from tools.user.nix import from_pacman as nix_from_pacman
-from tools.user.nix import has_work as nix_has_work
-from tools.user.nix import install_nix
 from tools.user.npm import install_npm_packages
 from tools.user.ollama_models import install_ollama_models
 from tools.user.pacman import has_work as pacman_has_work
@@ -950,16 +947,6 @@ def _run_root_sections(
                 defer=hooks,
             ),
         ),
-        "nix": (
-            lambda: nix_has_work(config.get("nix"), state),
-            lambda: install_nix(
-                config.get("nix"),
-                state,
-                persist=persist,
-                # Taken again: `files` may have just dropped the path.
-                conflicts=registry().for_files(),
-            ),
-        ),
         "users": (
             lambda: users_has_work(config.get("users"), state),
             lambda: install_users(config.get("users"), state),
@@ -1293,14 +1280,6 @@ def _run_sections(
             update,
             root=False,
             config_dir=config_dir,
-        )
-
-    if "nix" in active and nix_has_work(config.get("nix"), root_state):
-        success &= install_nix(
-            config.get("nix"),
-            root_state,
-            root=False,
-            pacman="pacman" in active and nix_from_pacman(config),
         )
 
     # After brew, which installs the apps whose files these are. Gated on state

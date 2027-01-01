@@ -34,7 +34,6 @@ USER_CLEANUP = {
     "ollamaModels": ({"ollamaModels": {"models": ["m"]}}, "install_ollama_models"),
     "flatpak": ({"flatpak": {"packages": ["p"]}}, "install_flatpak_packages"),
     "pacman": ({ROOT_KEY: {"pacman": {"installed": ["p"]}}}, "install_pacman"),
-    "nix": ({ROOT_KEY: {"nix": {"hashes": []}}}, "install_nix"),
     "settingsctl": ({"settingsctl": {"fullDiskAccess": ["/A.app"]}}, "install_settingsctl"),
     "users": ({ROOT_KEY: {"users": {"created": {"g": {}}}}}, "install_users"),
     "plist": ({"plist": {"/p": {}}}, "install_plist"),
@@ -53,7 +52,6 @@ ROOT_CLEANUP = {
     "pacman": ({"pacman": {"installed": ["p"]}}, "install_pacman"),
     "files": ({"files": {"/etc/f": {}}}, "install_files"),
     "users": ({"users": {"created": {"g": {}}}}, "install_users"),
-    "nix": ({"nix": {"hashes": []}}, "install_nix"),
     "sops": ({"sops": {"installed": {"/etc/s": {}}}}, "secrets_flow.deploy_system"),
     "templates": ({"templates": {"installed": {"/etc/t": {}}}}, "secrets_flow.deploy_system"),
     "settingsctl": (

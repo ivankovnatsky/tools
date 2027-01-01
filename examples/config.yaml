@@ -194,15 +194,6 @@ flatpak:
   remotes: {}
   packages: []
 
-# Nix, needs sudo. Experimental, not tested on a real machine yet. An existing Nix is kept. The settings go to
-# /etc/nix/nix.custom.conf, which every user can read: no tokens here.
-# nix:
-#   installer: # from the release page, for a machine without Nix
-#     version: v3.25.0
-#     sha256: 275c0a23ecad306d7a27628c6668b9470d6db1d22220180d1b39cbfb0d8231ab # aarch64-darwin
-#   settings:
-#     trusted-users: [root, "@admin"]
-
 # macOS launchd jobs, like nix-config's local.launchd.
 # `tools deploy` manages agents; daemons need `sudo "$(command -v tools)" deploy`.
 launchd:
