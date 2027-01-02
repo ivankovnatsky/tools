@@ -187,6 +187,12 @@ class BeszelTest(Case):
         ]
         self.assertEqual([s["name"] for s in client.list_systems()], ["a", "b"])
 
+    def test_invalid_webhook_url_is_not_printed(self):
+        client = self.client_mod.BeszelClient.__new__(self.client_mod.BeszelClient)
+        with self.assertRaises(Exception) as raised:
+            client.setup_discord_notification("https://example.invalid/fake-token")
+        self.assertNotIn("fake-token", str(raised.exception))
+
     def test_sync_reads_secret_files_and_base_url_files(self):
         from click.testing import CliRunner
 

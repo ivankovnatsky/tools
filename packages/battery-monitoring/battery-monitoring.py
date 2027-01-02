@@ -73,7 +73,7 @@ def _notify(webhook, message):
     try:
         send_discord(webhook, message, source="battery-monitoring")
     except Exception as err:  # noqa: BLE001 - a failed alert must not break the loop
-        LOG.warning("discord notify failed: %s", err)
+        LOG.warning("discord notify failed: %s", type(err).__name__)
 
 
 def _load_secrets(path):

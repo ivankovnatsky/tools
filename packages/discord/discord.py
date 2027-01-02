@@ -7,10 +7,16 @@ in this module too.
 
 from __future__ import annotations
 
+import logging
 import platform
 import sys
 
 from discord_webhook import DiscordWebhook
+
+# The webhook URL holds its token: urllib3 logs the path, and the library logs
+# response bodies, which can repeat it.
+logging.getLogger("urllib3").setLevel(logging.ERROR)
+logging.getLogger("discord_webhook").setLevel(logging.CRITICAL)
 
 
 def send_discord(
@@ -41,14 +47,15 @@ def send_discord(
     try:
         response = webhook.execute()
     except Exception as e:
-        print(f"Discord notification failed: {e}", file=sys.stderr)
+        # The message of a requests exception holds the webhook URL.
+        print(f"Discord notification failed: {type(e).__name__}", file=sys.stderr)
         return False
 
     if response is None:
         return False
     if hasattr(response, "ok") and not response.ok:
         print(
-            f"Discord notification failed: HTTP {response.status_code} {response.text!r}",
+            f"Discord notification failed: HTTP {response.status_code}",
             file=sys.stderr,
         )
         return False

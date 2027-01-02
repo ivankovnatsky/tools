@@ -95,7 +95,7 @@ class BeszelClient:
         pattern = r"https://discord\.com/api/webhooks/(\d+)/([A-Za-z0-9_-]+)"
         match = re.match(pattern, webhook_url)
         if not match:
-            raise ValueError(f"Invalid Discord webhook URL format: {webhook_url}")
+            raise ValueError("Invalid Discord webhook URL format")
         webhook_id, token = match.groups()
         return f"discord://{token}@{webhook_id}"
 
