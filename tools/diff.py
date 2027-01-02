@@ -20,7 +20,7 @@ from tools.user import git_repos as git_repos_section
 from tools.user import go as go_section
 from tools.user import npm as npm_section
 from tools.user import pi as pi_section
-from tools.user import secrets_flow
+from tools.user import pins, secrets_flow
 from tools.user import sops as sops_section
 from tools.user import systemd as systemd_section
 from tools.user import templates as templates_section
@@ -171,7 +171,8 @@ def _diff_bun(packages: Dict, paths: Dict, state: Dict, bun_config: Dict, update
         return [f"  ! {CONFIG_FILE_REMOVED}"]
     p = bun_section.plan(packages, paths, state, update)
     changes = _diff_js("bun", p, packages, paths, "bunBin")
-    return changes + _package_rows("bun", p, packages, by_source=False)
+    changes += _package_rows("bun", p, packages, by_source=False)
+    return changes + pins.notes("bun", packages, paths, state, p["actions"])
 
 
 def _diff_npm(packages: Dict, paths: Dict, state: Dict, npm_config: Dict, update: bool = False):
@@ -220,7 +221,7 @@ def _diff_npm(packages: Dict, paths: Dict, state: Dict, npm_config: Dict, update
         if specs:
             changes.append(f"  + install subpackages for {pkg}: {', '.join(specs)}")
 
-    return changes
+    return changes + pins.notes("npm", packages, paths, state, p["actions"])
 
 
 def _diff_uv(
@@ -248,7 +249,7 @@ def _diff_uv(
     ]
     changes += _package_rows("uv", p, packages)
     changes += [f"  - remove {pkg}" for pkg in p["remove"]]
-    return changes + _uv_notes(p)
+    return changes + _uv_notes(p) + pins.notes("uv", packages, paths, state, p["actions"])
 
 
 def _uv_notes(p: Dict) -> List[str]:
@@ -275,7 +276,7 @@ def _diff_go(packages: Dict, paths: Dict, state: Dict, update: bool = False):
             changes.append(f"  ~ forget {pkg} (install path unknown, binary not removed)")
         else:
             changes.append(f"  - remove {pkg}")
-    return changes
+    return changes + pins.notes("go", packages, paths, state, p["actions"])
 
 
 def _diff_cargo(packages: Dict, paths: Dict, state: Dict, update: bool = False):
@@ -292,7 +293,7 @@ def _diff_cargo(packages: Dict, paths: Dict, state: Dict, update: bool = False):
             changes.append(f"  ~ forget {pkg} (not in cargo's install record)")
         else:
             changes.append(f"  - remove {pkg}")
-    return changes
+    return changes + pins.notes("cargo", packages, paths, state, p["actions"])
 
 
 def _diff_pi(packages: Dict, paths: Dict, state: Dict):
@@ -303,7 +304,7 @@ def _diff_pi(packages: Dict, paths: Dict, state: Dict):
             changes.append(f"  + install {get_pkg_source(packages[pkg]) or pkg}")
         else:
             changes.append(f"  ~ update {pkg}")
-    return changes
+    return changes + pins.notes("pi", packages, paths, state, p["actions"])
 
 
 def _diff_mcp(servers: Dict, paths: Dict, state: Dict):

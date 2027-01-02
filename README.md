@@ -163,6 +163,10 @@ Homebrew may upgrade packages that share something with a new one.
 (`git+file://`) that are behind it. `uv: { updates: follow }` makes a plain deploy
 upgrade those. Pinned packages stay where they are.
 
+If a pinned package was upgraded by hand, `tools diff` shows
+`= pinned x (pin 1.0, installed 1.1)`. This is only a warning: the exit code stays 0
+and a deploy doesn't put the pinned version back.
+
 - **`brew`** (macOS only, an error on Linux): `onActivation: { cleanup: uninstall }`
   also removes packages that aren't in the config, even if you installed them by
   hand. `zap` deletes app data too. Run `tools diff` before the first deploy with it.

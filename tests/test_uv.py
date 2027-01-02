@@ -16,6 +16,7 @@ from tools import cli
 from tools.diff import _diff_uv, _print_sections, show_diff
 from tools.user import files
 from tools.user import uv as uv_section
+from tools.user.pins import PINNED_ROW
 from tools.user.uv import _uv_commit_spec, install_uv_packages, plan_installs
 
 REPO = "git+https://github.com/ivankovnatsky/tools"
@@ -503,7 +504,8 @@ class UvFollowTest(LocalCheckoutTest):
             with self.subTest(info):
                 state = {"uv": {"context": f"/bin|{self.tool_dir}", "packages": {"a": info}}}
                 for follow in (False, True):
-                    self.assertEqual(_diff_uv({"a": info}, self.paths, state, follow=follow), [])
+                    rows = _diff_uv({"a": info}, self.paths, state, follow=follow)
+                    self.assertEqual([r for r in rows if not r.startswith(PINNED_ROW)], [])
 
     def test_branch_ref_is_followed(self):
         commits = self.move_checkout()
