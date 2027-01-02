@@ -2,6 +2,7 @@
 
 Subcommands:
   battery        Send current battery state to a Discord webhook.
+  send           Send the text on stdin to a Discord webhook.
   digest-flush   Post all pending digest notifications (run daily at 21:00).
 """
 
@@ -86,6 +87,35 @@ def battery(webhook, webhook_file, dry_run):
         sys.exit(1)
 
     click.echo(f"Sent: {message}")
+
+
+@cli.command()
+@click.option(
+    "--webhook-file",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, readable=True),
+    help="Path to a file containing the Discord webhook URL.",
+)
+@click.option("--source", default="notifications", help="Name shown before the text.")
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Print the message instead of sending it.",
+)
+def send(webhook_file, source, dry_run):
+    """Send the text on stdin to a Discord webhook. Empty text sends nothing."""
+    # Discord rejects messages over 2000 characters; the rest is for the prefix.
+    message = sys.stdin.read().strip()[:1900]
+    if not message:
+        return
+
+    if dry_run:
+        click.echo(message)
+        return
+
+    url = read_webhook(None, webhook_file)
+    if not url or not send_discord(url, message, source=source):
+        sys.exit(1)
 
 
 @cli.command(name="digest-flush")
